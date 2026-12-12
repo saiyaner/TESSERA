@@ -1,0 +1,16 @@
+[package]
+name = "shared-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "TESSERA v3.1 shared binary WebSocket framing, 15 REST API v1 contracts, and Tsify TS type generation."
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+wasm-bindgen.workspace = true
+tsify.workspace = true

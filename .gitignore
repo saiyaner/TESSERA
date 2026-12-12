@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+
+# Node & Frontend build artifacts
+node_modules/
+apps/web/dist/
+*.tsbuildinfo
+
+# Playwright test outputs
+apps/web/test-results/
+apps/web/playwright-report/
+blob-report/
+playwright/.cache/
+
+# Local dev runtime storage & secrets
+.tessera-data/
+.env
+.env.local
+.env.*.local
+
+# OS & Editor junk
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

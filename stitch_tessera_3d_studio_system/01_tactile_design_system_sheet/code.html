@@ -1,0 +1,306 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TESSERA — Tactile Design System Sheet</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'canvas': '#111113',
+        'surface': '#161619',
+        'surface-elevated': '#1A1A1E',
+        'surface-hover': '#1E1E22',
+        'hairline': '#242429',
+        'hairline-elevated': '#2C2C32',
+        'graphite-600': '#2A2A30',
+        'ink': '#EDEDEC',
+        'ink-secondary': '#9898A0',
+        'ink-muted': '#5C5C64',
+        'accent': '#F2542D',
+        'on-accent': '#111113',
+        'sage': '#34D399',
+        'ochre': '#FBBF24',
+        'crimson': '#F87171',
+      },
+      borderRadius: {
+        'none': '0px',
+        'sm': '4px',
+        'DEFAULT': '4px',
+        'md': '6px',
+        'lg': '12px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+        'topbar': '42px',
+        'header-mobile': '44px',
+      },
+      fontFamily: {
+        'display': ['"Inter"', 'sans-serif'],
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-md': ['28px', { lineHeight: '34px', letterSpacing: '-0.56px', fontWeight: '600' }],
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.4px', fontWeight: '600' }],
+        'headline-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-sm': ['13px', { lineHeight: '18px', letterSpacing: '-0.13px', fontWeight: '500' }],
+        'body-md': ['13px', { lineHeight: '19px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '17px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.22px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '15px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'drawer-enter': '200ms',
+        'drawer-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'drawer-enter': '0ms',
+        'drawer-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'drawer-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'drawer-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-canvas text-ink font-body antialiased">
+  <div class="min-h-[884px] w-full bg-canvas border border-hairline" data-stitch-vh="min-h-[884px]===min-h-screen">
+    <!-- Sheet Header -->
+    <header class="flex items-center justify-between px-6 py-4 bg-surface border-b border-hairline">
+      <div class="flex items-center gap-3">
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="7" height="7" stroke="#EDEDEC" stroke-width="1.5"></rect>
+          <rect x="11" y="2" width="7" height="7" stroke="#5C5C64" stroke-width="1.5"></rect>
+          <rect x="2" y="11" width="7" height="7" stroke="#5C5C64" stroke-width="1.5"></rect>
+          <rect x="11" y="11" width="7" height="7" fill="#F2542D"></rect>
+        </svg>
+        <span data-design-text-token="headline-md" class="font-headline text-headline-md text-ink tracking-tight">TESSERA</span>
+        <span class="text-ink-muted font-mono text-mono-sm">/</span>
+        <span data-design-text-token="label-md" class="font-label text-label-md text-ink-secondary">Tactile Graphite Design System v1.0</span>
+      </div>
+      <div class="flex items-center gap-4">
+        <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">4PX GRID • 1PX HAIRLINES</span>
+        <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage" aria-label="System active"></span>
+      </div>
+    </header>
+
+    <!-- Main 2-Column Architectural Grid -->
+    <main class="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-hairline">
+      <!-- Left Column: Color System & Status Dots -->
+      <section class="lg:col-span-6 p-6 space-y-6">
+        <div>
+          <div class="flex items-baseline justify-between mb-3">
+            <h2 data-design-text-token="title-sm" class="font-title text-title-sm text-ink">Warm Graphite Scale &amp; Signal Tokens</h2>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">01 / SURFACE &amp; INK</span>
+          </div>
+          <div class="grid grid-cols-3 gap-2">
+            <div class="border border-hairline rounded-sm overflow-hidden">
+              <div class="h-12 bg-canvas border-b border-hairline"></div>
+              <div class="p-2 bg-surface">
+                <div data-design-text-token="label-sm" class="font-label text-label-sm text-ink">Canvas</div>
+                <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">#111113</div>
+              </div>
+            </div>
+            <div class="border border-hairline rounded-sm overflow-hidden">
+              <div class="h-12 bg-surface border-b border-hairline"></div>
+              <div class="p-2 bg-surface">
+                <div data-design-text-token="label-sm" class="font-label text-label-sm text-ink">Docked Pane</div>
+                <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">#161619</div>
+              </div>
+            </div>
+            <div class="border border-hairline rounded-sm overflow-hidden">
+              <div class="h-12 bg-surface-elevated border-b border-hairline"></div>
+              <div class="p-2 bg-surface">
+                <div data-design-text-token="label-sm" class="font-label text-label-sm text-ink">Glass HUD</div>
+                <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">#1A1A1E</div>
+              </div>
+            </div>
+            <div class="border border-hairline rounded-sm overflow-hidden">
+              <div class="h-12 bg-surface-hover border-b border-hairline"></div>
+              <div class="p-2 bg-surface">
+                <div data-design-text-token="label-sm" class="font-label text-label-sm text-ink">Active Row</div>
+                <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">#1E1E22</div>
+              </div>
+            </div>
+            <div class="border border-hairline rounded-sm overflow-hidden">
+              <div class="h-12 bg-hairline border-b border-hairline"></div>
+              <div class="p-2 bg-surface">
+                <div data-design-text-token="label-sm" class="font-label text-label-sm text-ink">Hairline</div>
+                <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">#242429</div>
+              </div>
+            </div>
+            <div class="border border-hairline rounded-sm overflow-hidden">
+              <div class="h-12 bg-graphite-600 border-b border-hairline"></div>
+              <div class="p-2 bg-surface">
+                <div data-design-text-token="label-sm" class="font-label text-label-sm text-ink">Graphite 600</div>
+                <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">#2A2A30</div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Ink & Signature Accent -->
+        <div class="grid grid-cols-3 gap-2">
+          <div class="border border-hairline rounded-sm overflow-hidden">
+            <div class="h-10 bg-ink"></div>
+            <div class="p-2 bg-surface">
+              <div data-design-text-token="label-sm" class="font-label text-label-sm text-ink">Bone Ink</div>
+              <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">#EDEDEC</div>
+            </div>
+          </div>
+          <div class="border border-hairline rounded-sm overflow-hidden">
+            <div class="h-10 bg-ink-secondary"></div>
+            <div class="p-2 bg-surface">
+              <div data-design-text-token="label-sm" class="font-label text-label-sm text-ink">Secondary</div>
+              <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">#9898A0</div>
+            </div>
+          </div>
+          <div class="border border-hairline rounded-sm overflow-hidden">
+            <div class="h-10 bg-accent"></div>
+            <div class="p-2 bg-surface">
+              <div data-design-text-token="label-sm" class="font-label text-label-sm text-ink">Signal Vermilion</div>
+              <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">#F2542D</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Restrained 6px Semantic Dots -->
+        <div class="pt-2 border-t border-hairline">
+          <div class="flex items-baseline justify-between mb-3">
+            <h3 data-design-text-token="title-sm" class="font-title text-title-sm text-ink">Restrained Semantic Dots (6px)</h3>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">NO PILLS</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-6 bg-surface border border-hairline rounded-sm px-4 py-3">
+            <div class="flex items-center gap-2">
+              <span data-component-id="badge-dot-sage" data-component-type="badge" data-component-variant="success" role="status" aria-label="Synced" class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+              <span data-design-text-token="label-md" class="font-label text-label-md text-ink">Synced</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">#34D399</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span data-component-id="badge-dot-ochre" data-component-type="badge" data-component-variant="warning" role="status" aria-label="In Review" class="inline-block w-1.5 h-1.5 rounded-full bg-ochre"></span>
+              <span data-design-text-token="label-md" class="font-label text-label-md text-ink">Client Review</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">#FBBF24</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span data-component-id="badge-dot-crimson" data-component-type="badge" data-component-variant="error" role="status" aria-label="Blocker" class="inline-block w-1.5 h-1.5 rounded-full bg-crimson"></span>
+              <span data-design-text-token="label-md" class="font-label text-label-md text-ink">Blocker</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">#F87171</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Typography, Controls & Hairline Telemetry -->
+      <section class="lg:col-span-6 p-6 space-y-6">
+        <!-- Typography Hierarchy -->
+        <div>
+          <div class="flex items-baseline justify-between mb-3">
+            <h2 data-design-text-token="title-sm" class="font-title text-title-sm text-ink">Typography Hierarchy</h2>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">INTER / JETBRAINS MONO</span>
+          </div>
+          <div class="bg-surface border border-hairline rounded-sm divide-y divide-hairline">
+            <div class="px-4 py-3 flex items-baseline justify-between gap-4">
+              <span data-design-text-token="display-md" class="font-display text-display-md text-ink">Hero-Chassis Assembly</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary shrink-0">28px / -0.02em</span>
+            </div>
+            <div class="px-4 py-2.5 flex items-baseline justify-between gap-4">
+              <span data-design-text-token="headline-md" class="font-headline text-headline-md text-ink">Active Spatial Pin Thread</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary shrink-0">15px / -0.02em</span>
+            </div>
+            <div class="px-4 py-2.5 flex items-baseline justify-between gap-4">
+              <span data-design-text-token="body-md" class="font-body text-body-md text-ink-secondary">Caliper clearance looks tight at full steering lock.</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary shrink-0">13px / Regular</span>
+            </div>
+            <div class="px-4 py-2.5 flex items-baseline justify-between gap-4">
+              <span data-design-text-token="mono-md" class="font-mono text-mono-md text-ink tabular-nums">118,400 / 150,000 TRIS</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary shrink-0">12px / tabular-nums</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Crisp 4px-Radius Controls -->
+        <div>
+          <div class="flex items-baseline justify-between mb-3">
+            <h2 data-design-text-token="title-sm" class="font-title text-title-sm text-ink">Crisp 4px Controls &amp; Tabs</h2>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">RADIUS 4PX</span>
+          </div>
+          <div class="flex flex-wrap items-center gap-3 bg-surface border border-hairline rounded-sm p-4">
+            <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="inline-flex items-center justify-center px-3 py-1.5 rounded-sm bg-accent text-on-accent font-label text-label-md">
+              <span data-design-text-token="label-md">Release Gate 5/6</span>
+            </button>
+            <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="inline-flex items-center justify-center px-3 py-1.5 rounded-sm bg-transparent border border-hairline text-ink font-label text-label-md">
+              <span data-design-text-token="label-md">Share</span>
+            </button>
+            <button data-component-id="button-with-icon" data-component-type="button" data-component-variant="with-icon" type="button" class="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-sm bg-surface-hover border border-hairline-elevated text-ink font-label text-label-md">
+              <span class="material-symbols-outlined text-[15px] text-accent" aria-hidden="true">add_location_alt</span>
+              <span data-design-text-token="label-md">Drop Pin</span>
+            </button>
+            <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded-sm bg-surface-hover text-ink-secondary font-mono text-mono-sm">
+              Raka • #42
+            </span>
+          </div>
+        </div>
+
+        <!-- Hairline Key-Value Data Rows -->
+        <div>
+          <div class="flex items-baseline justify-between mb-3">
+            <h2 data-design-text-token="title-sm" class="font-title text-title-sm text-ink">Hairline Key-Value Telemetry</h2>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">NO NESTED CARDS</span>
+          </div>
+          <div class="bg-surface border border-hairline rounded-sm px-4">
+            <ul data-component-id="list-single" data-component-type="list" data-component-variant="single-line" class="divide-y divide-hairline">
+              <li class="py-2.5 space-y-1.5">
+                <div class="flex items-center justify-between">
+                  <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Triangles</span>
+                  <span data-design-text-token="mono-md" class="font-mono text-mono-md text-ink tabular-nums">118,400 / 150,000</span>
+                </div>
+                <div class="w-full h-0.5 bg-hairline overflow-hidden">
+                  <div class="h-full bg-ink-secondary w-[79%]"></div>
+                </div>
+              </li>
+              <li class="flex items-center justify-between py-2.5">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Draw Calls</span>
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-ink tabular-nums">34 / 50</span>
+              </li>
+              <li class="flex items-center justify-between py-2.5">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Est. VRAM</span>
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-ink tabular-nums">94.2 / 128 MB</span>
+              </li>
+              <li class="flex items-center justify-between py-2.5">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Checksum</span>
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-ink-secondary tabular-nums">8f94e2...c91a</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+
+</body></html>

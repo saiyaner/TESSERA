@@ -1,0 +1,39 @@
+[package]
+name = "sync-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "TESSERA v3.1 Modular Monolith REST governance and real-time Yrs WebSocket sync server."
+
+[dependencies]
+shared-protocol.workspace = true
+axum.workspace = true
+axum-extra.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+yrs.workspace = true
+redis.workspace = true
+reqwest.workspace = true
+argon2.workspace = true
+jsonwebtoken.workspace = true
+ed25519-dalek.workspace = true
+aes-gcm.workspace = true
+hmac.workspace = true
+sha1.workspace = true
+data-encoding.workspace = true
+base64.workspace = true
+rand.workspace = true
+sha2.workspace = true
+hex.workspace = true
+dashmap.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tower.workspace = true
+tower-http.workspace = true

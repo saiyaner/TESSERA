@@ -1,0 +1,541 @@
+-- =============================================================================
+-- TESSERA v3.1 — PostgreSQL 16+ Verification Suite (`AC-02` & `AC-03`)
+-- Target: tessera_db (run as migrator `postgres` via `psql -v ON_ERROR_STOP=1`)
+--
+-- Proves:
+--   1. Schema completeness: 23 entities, 22 ENUMs, 2 sequences, 7 partial indexes,
+--      quarterly partitions, 3 non-superuser roles, & audit privilege revocations.
+--   2. AC-02: Per-org `chain_sequence` remains contiguous without gaps across
+--      explicit transaction ROLLBACKs, canonical 15-attribute SHA-256 hash
+--      recomputation matches `event_hash`, and 1-char tamper is detected.
+--   3. AC-03: Queries as `tessera_app_role` without `SET LOCAL app.current_org_id`
+--      return 0 rows across all 22 tenant tables; cross-org reads return 0 rows;
+--      cross-org Composite FK inserts are rejected (`23503`).
+--   4. Guard triggers: asset_versions immutability, branch parent cycle check,
+--      locked branch mutation guard, and exclusive actor CHECK constraints.
+-- =============================================================================
+
+\set ON_ERROR_STOP on
+\pset pager off
+
+\echo '=== [1/6] Verifying Extension, Roles, 23 Tables, FORCE RLS, & Partial Indexes ==='
+DO $$
+DECLARE
+    v_count INT;
+    v_bad_roles TEXT;
+BEGIN
+    -- Extension pgcrypto
+    SELECT COUNT(*) INTO v_count FROM pg_extension WHERE extname = 'pgcrypto';
+    IF v_count <> 1 THEN
+        RAISE EXCEPTION 'FAIL: pgcrypto extension is not installed';
+    END IF;
+
+    -- Non-superuser roles
+    SELECT string_agg(rolname, ', ') INTO v_bad_roles
+    FROM pg_roles
+    WHERE rolname IN ('tessera_app_role', 'tessera_worker_role', 'tessera_auditor_role')
+      AND (rolsuper OR rolbypassrls OR rolcreatedb OR rolcreaterole);
+
+    IF v_bad_roles IS NOT NULL THEN
+        RAISE EXCEPTION 'FAIL: Runtime roles have elevated privileges: %', v_bad_roles;
+    END IF;
+
+    SELECT COUNT(*) INTO v_count
+    FROM pg_roles
+    WHERE rolname IN ('tessera_app_role', 'tessera_worker_role', 'tessera_auditor_role');
+    IF v_count <> 3 THEN
+        RAISE EXCEPTION 'FAIL: Expected 3 runtime roles, found %', v_count;
+    END IF;
+
+    -- Verify all 23 entities have ENABLE + FORCE RLS and are owned by migrator (`postgres`)
+    SELECT COUNT(*) INTO v_count
+    FROM pg_class c
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    JOIN pg_roles r ON r.oid = c.relowner
+    WHERE n.nspname = 'public'
+      AND c.relname IN (
+          'users',
+          'organizations', 'organization_members', 'workspaces', 'workspace_members',
+          'scenes', 'scene_branches', 'guest_share_links', 'asset_upload_sessions',
+          'asset_versions', 'asset_artifacts', 'asset_processing_jobs',
+          'crdt_snapshots', 'crdt_update_log', 'scene_node_locks',
+          'branch_merge_requests', 'spatial_annotations', 'annotation_comments',
+          'release_approvals', 'outbox_events', 'audit_chain_heads',
+          'audit_hash_checkpoints', 'audit_logs'
+      )
+      AND c.relrowsecurity = TRUE
+      AND c.relforcerowsecurity = TRUE
+      AND r.rolname = current_user
+      AND r.rolname NOT IN ('tessera_app_role', 'tessera_worker_role', 'tessera_auditor_role');
+
+    IF v_count <> 23 THEN
+        RAISE EXCEPTION 'FAIL: Expected 23 tables with FORCE RLS owned by migrator (%), found %', current_user, v_count;
+    END IF;
+
+    -- Verify all 7 required partial indexes exist
+    SELECT COUNT(*) INTO v_count
+    FROM pg_indexes
+    WHERE schemaname = 'public'
+      AND indexname IN (
+          'uq_partial_scenes_single_main_branch',
+          'idx_partial_jobs_runnable',
+          'idx_partial_jobs_expired_leases',
+          'idx_partial_outbox_pending',
+          'idx_partial_annotations_open_blockers',
+          'idx_partial_node_locks_expires',
+          'idx_partial_upload_sessions_expiring'
+      );
+
+    IF v_count <> 7 THEN
+        RAISE EXCEPTION 'FAIL: Expected 7 required partial indexes, found %', v_count;
+    END IF;
+
+    RAISE NOTICE 'PASS [1/6]: pgcrypto, 3 non-superuser roles, 23 FORCE RLS tables, & 7 partial indexes verified.';
+END
+$$;
+
+\echo '=== [2/6] Seeding Isolated Test Fixtures (Org A & Org B) ==='
+CREATE TEMP TABLE _test_ids (
+    key TEXT PRIMARY KEY,
+    val UUID NOT NULL
+);
+GRANT SELECT ON _test_ids TO tessera_app_role;
+
+DO $$
+DECLARE
+    v_run_tag       TEXT := substr(md5(clock_timestamp()::text || random()::text), 1, 8);
+    v_user_a        UUID := gen_random_uuid();
+    v_user_b        UUID := gen_random_uuid();
+    v_org_a         UUID := gen_random_uuid();
+    v_org_b         UUID := gen_random_uuid();
+    v_ws_a          UUID := gen_random_uuid();
+    v_ws_b          UUID := gen_random_uuid();
+    v_scene_a       UUID := gen_random_uuid();
+    v_scene_b       UUID := gen_random_uuid();
+    v_branch_a      UUID := gen_random_uuid();
+    v_branch_a2     UUID := gen_random_uuid();
+    v_branch_b      UUID := gen_random_uuid();
+    v_asset_a       UUID := gen_random_uuid();
+    v_guest_a       UUID := gen_random_uuid();
+BEGIN
+    INSERT INTO users (id, email, display_name, password_hash) VALUES
+        (v_user_a, 'artist_a_' || v_run_tag || '@tessera.local', 'Artist A', '$argon2id$v=19$m=19456,t=2,p=1$stubA'),
+        (v_user_b, 'artist_b_' || v_run_tag || '@tessera.local', 'Artist B', '$argon2id$v=19$m=19456,t=2,p=1$stubB');
+
+    INSERT INTO organizations (id, name, slug, tier) VALUES
+        (v_org_a, 'Studio Alpha ' || v_run_tag, 'studio-alpha-' || v_run_tag, 'ENTERPRISE'),
+        (v_org_b, 'Studio Beta '  || v_run_tag, 'studio-beta-'  || v_run_tag, 'PRO');
+
+    INSERT INTO organization_members (org_id, user_id, role) VALUES
+        (v_org_a, v_user_a, 'ORG_OWNER'),
+        (v_org_b, v_user_b, 'ORG_OWNER');
+
+    INSERT INTO workspaces (id, org_id, name, slug, created_by) VALUES
+        (v_ws_a, v_org_a, 'WS Alpha', 'ws-alpha', v_user_a),
+        (v_ws_b, v_org_b, 'WS Beta',  'ws-beta',  v_user_b);
+
+    INSERT INTO workspace_members (org_id, workspace_id, user_id, role, can_approve_release) VALUES
+        (v_org_a, v_ws_a, v_user_a, 'ADMIN', TRUE),
+        (v_org_b, v_ws_b, v_user_b, 'ADMIN', TRUE);
+
+    INSERT INTO scenes (id, org_id, workspace_id, name, slug, created_by) VALUES
+        (v_scene_a, v_org_a, v_ws_a, 'Chassis V8', 'chassis-v8', v_user_a),
+        (v_scene_b, v_org_b, v_ws_b, 'Drone X1',   'drone-x1',   v_user_b);
+
+    INSERT INTO scene_branches (id, org_id, scene_id, name, is_main, created_by) VALUES
+        (v_branch_a,  v_org_a, v_scene_a, 'main',        TRUE,  v_user_a),
+        (v_branch_a2, v_org_a, v_scene_a, 'feat-wheels', FALSE, v_user_a),
+        (v_branch_b,  v_org_b, v_scene_b, 'main',        TRUE,  v_user_b);
+
+    UPDATE scene_branches SET parent_branch_id = v_branch_a WHERE id = v_branch_a2;
+
+    INSERT INTO guest_share_links (id, org_id, scene_id, branch_id, token_hash, label, watermark_text, allow_commenting, max_views, expires_at, created_by)
+    VALUES (v_guest_a, v_org_a, v_scene_a, v_branch_a, encode(digest('guest_' || v_run_tag, 'sha256'), 'hex'), 'Client Preview', 'CONFIDENTIAL', TRUE, 10, NOW() + INTERVAL '7 days', v_user_a);
+
+    INSERT INTO asset_versions (id, org_id, scene_id, branch_id, version_number, raw_storage_key, actual_size_bytes, sha256_hash, triangle_count, vertex_count, draw_calls, max_texture_dimension, estimated_vram_mb, created_by)
+    VALUES (v_asset_a, v_org_a, v_scene_a, v_branch_a, 1, 'raw/' || v_run_tag || '/chassis.glb', 10485760, repeat('a', 64), 95000, 110000, 42, 2048, 64.50, v_user_a);
+
+    INSERT INTO _test_ids (key, val) VALUES
+        ('user_a', v_user_a), ('user_b', v_user_b),
+        ('org_a', v_org_a),   ('org_b', v_org_b),
+        ('ws_a', v_ws_a),     ('ws_b', v_ws_b),
+        ('scene_a', v_scene_a), ('scene_b', v_scene_b),
+        ('branch_a', v_branch_a), ('branch_a2', v_branch_a2), ('branch_b', v_branch_b),
+        ('asset_a', v_asset_a), ('guest_a', v_guest_a);
+END
+$$;
+
+\echo '=== [3/6] Verifying AC-02: Audit Chain Continuity Across Explicit Transaction ROLLBACK ==='
+-- Event #1 committed as tessera_app_role in Org A
+BEGIN;
+SET LOCAL ROLE tessera_app_role;
+SELECT set_config('app.current_org_id', (SELECT val::text FROM _test_ids WHERE key = 'org_a'), true);
+INSERT INTO audit_logs (org_id, actor_type, actor_user_id, action, resource_type, resource_id, branch_id, after_state)
+VALUES (
+    (SELECT val FROM _test_ids WHERE key = 'org_a'),
+    'USER',
+    (SELECT val FROM _test_ids WHERE key = 'user_a'),
+    'SCENE_CREATED',
+    'scene',
+    (SELECT val FROM _test_ids WHERE key = 'scene_a'),
+    (SELECT val FROM _test_ids WHERE key = 'branch_a'),
+    '{"step":1}'::jsonb
+);
+COMMIT;
+
+-- Simulated failed transaction: inserts Audit Event #2 then explicitly ROLLS BACK
+BEGIN;
+SET LOCAL ROLE tessera_app_role;
+SELECT set_config('app.current_org_id', (SELECT val::text FROM _test_ids WHERE key = 'org_a'), true);
+INSERT INTO audit_logs (org_id, actor_type, actor_user_id, action, resource_type, resource_id, branch_id, after_state)
+VALUES (
+    (SELECT val FROM _test_ids WHERE key = 'org_a'),
+    'USER',
+    (SELECT val FROM _test_ids WHERE key = 'user_a'),
+    'ROLLED_BACK_MUTATION',
+    'scene',
+    (SELECT val FROM _test_ids WHERE key = 'scene_a'),
+    (SELECT val FROM _test_ids WHERE key = 'branch_a'),
+    '{"step":"rollback"}'::jsonb
+);
+ROLLBACK;
+
+-- Next committed event for Org A MUST receive chain_sequence = 2 (zero gap!)
+BEGIN;
+SET LOCAL ROLE tessera_app_role;
+SELECT set_config('app.current_org_id', (SELECT val::text FROM _test_ids WHERE key = 'org_a'), true);
+INSERT INTO audit_logs (org_id, actor_type, actor_user_id, action, resource_type, resource_id, branch_id, after_state)
+VALUES (
+    (SELECT val FROM _test_ids WHERE key = 'org_a'),
+    'USER',
+    (SELECT val FROM _test_ids WHERE key = 'user_a'),
+    'ASSET_UPLOADED',
+    'asset_version',
+    (SELECT val FROM _test_ids WHERE key = 'asset_a'),
+    (SELECT val FROM _test_ids WHERE key = 'branch_a'),
+    '{"step":2}'::jsonb
+);
+COMMIT;
+
+-- Independent Org B chain MUST start at chain_sequence = 1 with genesis prev_hash
+BEGIN;
+SET LOCAL ROLE tessera_app_role;
+SELECT set_config('app.current_org_id', (SELECT val::text FROM _test_ids WHERE key = 'org_b'), true);
+INSERT INTO audit_logs (org_id, actor_type, actor_user_id, action, resource_type, resource_id, branch_id, after_state)
+VALUES (
+    (SELECT val FROM _test_ids WHERE key = 'org_b'),
+    'USER',
+    (SELECT val FROM _test_ids WHERE key = 'user_b'),
+    'SCENE_CREATED',
+    'scene',
+    (SELECT val FROM _test_ids WHERE key = 'scene_b'),
+    (SELECT val FROM _test_ids WHERE key = 'branch_b'),
+    '{"org":"B"}'::jsonb
+);
+COMMIT;
+
+-- Verify contiguity, hash chaining, canonical 15-attr SHA-256 recomputation, and 1-char tamper detection
+DO $$
+DECLARE
+    v_org_a         UUID := (SELECT val FROM _test_ids WHERE key = 'org_a');
+    v_org_b         UUID := (SELECT val FROM _test_ids WHERE key = 'org_b');
+    v_seqs          BIGINT[];
+    v_rec           RECORD;
+    v_expected_prev CHAR(64) := repeat('0', 64);
+    v_canonical     TEXT;
+    v_recomputed    CHAR(64);
+    v_tampered      CHAR(64);
+BEGIN
+    SELECT array_agg(chain_sequence ORDER BY chain_sequence)
+    INTO v_seqs
+    FROM audit_logs
+    WHERE org_id = v_org_a;
+
+    IF v_seqs IS DISTINCT FROM ARRAY[1::BIGINT, 2::BIGINT] THEN
+        RAISE EXCEPTION 'FAIL AC-02: Expected contiguous chain_sequence {1,2} after ROLLBACK, got %', v_seqs;
+    END IF;
+
+    FOR v_rec IN
+        SELECT * FROM audit_logs WHERE org_id = v_org_a ORDER BY chain_sequence ASC
+    LOOP
+        IF v_rec.prev_hash <> v_expected_prev THEN
+            RAISE EXCEPTION 'FAIL AC-02: Broken prev_hash at seq %', v_rec.chain_sequence;
+        END IF;
+
+        v_canonical := jsonb_build_object(
+            'id',                   v_rec.id::TEXT,
+            'org_id',               v_rec.org_id::TEXT,
+            'chain_sequence',       v_rec.chain_sequence,
+            'prev_hash',            v_rec.prev_hash::TEXT,
+            'actor_type',           v_rec.actor_type::TEXT,
+            'actor_user_id',        v_rec.actor_user_id::TEXT,
+            'actor_guest_link_id',  v_rec.actor_guest_link_id::TEXT,
+            'actor_session_id',     v_rec.actor_session_id::TEXT,
+            'action',               v_rec.action,
+            'resource_type',        v_rec.resource_type,
+            'resource_id',          v_rec.resource_id::TEXT,
+            'branch_id',            v_rec.branch_id::TEXT,
+            'before_state',         v_rec.before_state,
+            'after_state',          v_rec.after_state,
+            'created_at',           to_char(v_rec.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')
+        )::TEXT;
+
+        v_recomputed := encode(public.digest(convert_to(v_canonical, 'UTF8'), 'sha256'), 'hex');
+        IF v_recomputed <> v_rec.event_hash THEN
+            RAISE EXCEPTION 'FAIL AC-02: SHA-256 mismatch at seq % (expected %, got %)',
+                v_rec.chain_sequence, v_recomputed, v_rec.event_hash;
+        END IF;
+
+        -- 1-character tamper detection check
+        v_tampered := encode(public.digest(convert_to(replace(v_canonical, v_rec.action, v_rec.action || 'X'), 'UTF8'), 'sha256'), 'hex');
+        IF v_tampered = v_rec.event_hash THEN
+            RAISE EXCEPTION 'FAIL AC-02: 1-char tamper was not detected!';
+        END IF;
+
+        v_expected_prev := v_rec.event_hash;
+    END LOOP;
+
+    -- Confirm Org B independent head
+    IF (SELECT last_chain_sequence FROM audit_chain_heads WHERE org_id = v_org_b) <> 1 THEN
+        RAISE EXCEPTION 'FAIL AC-02: Org B chain head mismatch';
+    END IF;
+
+    RAISE NOTICE 'PASS [3/6] AC-02: Contiguous chain_sequence {1,2} after ROLLBACK, canonical 15-attr SHA-256 & 1-char tamper check verified.';
+END
+$$;
+
+\echo '=== [4/6] Verifying AC-03: FORCE RLS Zero-Row Guard (22 Tenant Tables) & Cross-Org Composite FK Rejection ==='
+BEGIN;
+SET LOCAL ROLE tessera_app_role;
+-- Explicitly ensure app.current_org_id is NOT set
+RESET app.current_org_id;
+RESET app.current_user_id;
+
+DO $$
+DECLARE
+    v_tbl TEXT;
+    v_cnt BIGINT;
+    v_tenant_tables TEXT[] := ARRAY[
+        'organizations', 'organization_members', 'workspaces', 'workspace_members',
+        'scenes', 'scene_branches', 'guest_share_links', 'asset_upload_sessions',
+        'asset_versions', 'asset_artifacts', 'asset_processing_jobs',
+        'crdt_snapshots', 'crdt_update_log', 'scene_node_locks',
+        'branch_merge_requests', 'spatial_annotations', 'annotation_comments',
+        'release_approvals', 'outbox_events', 'audit_chain_heads',
+        'audit_hash_checkpoints', 'audit_logs'
+    ];
+BEGIN
+    FOREACH v_tbl IN ARRAY v_tenant_tables LOOP
+        EXECUTE format('SELECT COUNT(*) FROM %I', v_tbl) INTO v_cnt;
+        IF v_cnt <> 0 THEN
+            RAISE EXCEPTION 'FAIL AC-03: Table % returned % rows without app.current_org_id!', v_tbl, v_cnt;
+        END IF;
+    END LOOP;
+
+    -- Also verify `users` returns 0 rows without user/org context
+    SELECT COUNT(*) INTO v_cnt FROM users;
+    IF v_cnt <> 0 THEN
+        RAISE EXCEPTION 'FAIL AC-03: Table users returned % rows without session context!', v_cnt;
+    END IF;
+
+    RAISE NOTICE 'PASS [4a/6] AC-03: tessera_app_role without SET LOCAL app.current_org_id saw 0 rows across all 22 tenant tables + users.';
+END
+$$;
+
+-- Now bind to Org A and verify zero visibility into Org B
+SELECT set_config('app.current_org_id', (SELECT val::text FROM _test_ids WHERE key = 'org_a'), true);
+
+DO $$
+DECLARE
+    v_org_b   UUID := (SELECT val FROM _test_ids WHERE key = 'org_b');
+    v_org_a   UUID := (SELECT val FROM _test_ids WHERE key = 'org_a');
+    v_ws_b    UUID := (SELECT val FROM _test_ids WHERE key = 'ws_b');
+    v_scene_b UUID := (SELECT val FROM _test_ids WHERE key = 'scene_b');
+    v_user_a  UUID := (SELECT val FROM _test_ids WHERE key = 'user_a');
+    v_cnt     BIGINT;
+    v_rejected BOOLEAN := FALSE;
+BEGIN
+    SELECT COUNT(*) INTO v_cnt FROM organizations WHERE id = v_org_b;
+    IF v_cnt <> 0 THEN
+        RAISE EXCEPTION 'FAIL AC-03: Org A session leaked Org B organization row!';
+    END IF;
+
+    SELECT COUNT(*) INTO v_cnt FROM scenes WHERE org_id = v_org_b;
+    IF v_cnt <> 0 THEN
+        RAISE EXCEPTION 'FAIL AC-03: Org A session leaked Org B scene row!';
+    END IF;
+
+    SELECT COUNT(*) INTO v_cnt FROM audit_logs WHERE org_id = v_org_b;
+    IF v_cnt <> 0 THEN
+        RAISE EXCEPTION 'FAIL AC-03: Org A session leaked Org B audit_logs row!';
+    END IF;
+
+    -- Cross-org Composite FK test #1: Org A scene pointing to Org B workspace
+    BEGIN
+        INSERT INTO scenes (org_id, workspace_id, name, slug, created_by)
+        VALUES (v_org_a, v_ws_b, 'Cross Tenant Scene', 'cross-tenant-scene', v_user_a);
+    EXCEPTION WHEN foreign_key_violation THEN
+        v_rejected := TRUE;
+    END;
+    IF NOT v_rejected THEN
+        RAISE EXCEPTION 'FAIL AC-03: Cross-org Composite FK (scenes -> workspaces) was NOT rejected!';
+    END IF;
+
+    -- Cross-org Composite FK test #2: Org A branch pointing to Org B scene
+    v_rejected := FALSE;
+    BEGIN
+        INSERT INTO scene_branches (org_id, scene_id, name, is_main, created_by)
+        VALUES (v_org_a, v_scene_b, 'evil-branch', FALSE, v_user_a);
+    EXCEPTION WHEN foreign_key_violation THEN
+        v_rejected := TRUE;
+    END;
+    IF NOT v_rejected THEN
+        RAISE EXCEPTION 'FAIL AC-03: Cross-org Composite FK (scene_branches -> scenes) was NOT rejected!';
+    END IF;
+
+    RAISE NOTICE 'PASS [4b/6] AC-03: Org A isolation verified and cross-org Composite FK inserts rejected (SQLSTATE 23503).';
+END
+$$;
+COMMIT;
+
+\echo '=== [5/6] Verifying Audit Immutability Revocations (UPDATE/DELETE/TRUNCATE) ==='
+BEGIN;
+SET LOCAL ROLE tessera_app_role;
+SELECT set_config('app.current_org_id', (SELECT val::text FROM _test_ids WHERE key = 'org_a'), true);
+
+DO $$
+DECLARE
+    v_denied BOOLEAN;
+BEGIN
+    v_denied := FALSE;
+    BEGIN
+        UPDATE audit_logs SET action = 'TAMPERED' WHERE chain_sequence = 1;
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'FAIL: tessera_app_role was able to UPDATE audit_logs!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
+        DELETE FROM audit_logs WHERE chain_sequence = 1;
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'FAIL: tessera_app_role was able to DELETE from audit_logs!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
+        DELETE FROM audit_chain_heads;
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'FAIL: tessera_app_role was able to DELETE from audit_chain_heads!';
+    END IF;
+
+    v_denied := FALSE;
+    BEGIN
+        TRUNCATE audit_hash_checkpoints;
+    EXCEPTION WHEN insufficient_privilege THEN
+        v_denied := TRUE;
+    END;
+    IF NOT v_denied THEN
+        RAISE EXCEPTION 'FAIL: tessera_app_role was able to TRUNCATE audit_hash_checkpoints!';
+    END IF;
+
+    RAISE NOTICE 'PASS [5/6]: REVOKE UPDATE/DELETE/TRUNCATE on audit_logs, audit_chain_heads, and audit_hash_checkpoints enforced (SQLSTATE 42501).';
+END
+$$;
+COMMIT;
+
+\echo '=== [6/6] Verifying Domain Triggers & Exclusive Actor CHECK Constraints ==='
+BEGIN;
+SET LOCAL ROLE tessera_app_role;
+SELECT set_config('app.current_org_id', (SELECT val::text FROM _test_ids WHERE key = 'org_a'), true);
+
+DO $$
+DECLARE
+    v_org_a     UUID := (SELECT val FROM _test_ids WHERE key = 'org_a');
+    v_scene_a   UUID := (SELECT val FROM _test_ids WHERE key = 'scene_a');
+    v_branch_a  UUID := (SELECT val FROM _test_ids WHERE key = 'branch_a');
+    v_branch_a2 UUID := (SELECT val FROM _test_ids WHERE key = 'branch_a2');
+    v_asset_a   UUID := (SELECT val FROM _test_ids WHERE key = 'asset_a');
+    v_user_a    UUID := (SELECT val FROM _test_ids WHERE key = 'user_a');
+    v_guest_a   UUID := (SELECT val FROM _test_ids WHERE key = 'guest_a');
+    v_rejected  BOOLEAN;
+BEGIN
+    -- 1. Exclusive actor CHECK on spatial_annotations (reject both user + guest)
+    v_rejected := FALSE;
+    BEGIN
+        INSERT INTO spatial_annotations (
+            org_id, scene_id, branch_id, asset_version_id, pin_number,
+            pos_x, pos_y, pos_z, norm_x, norm_y, norm_z,
+            cam_pos_x, cam_pos_y, cam_pos_z, cam_target_x, cam_target_y, cam_target_z,
+            title, body, author_user_id, author_guest_link_id, guest_display_name
+        ) VALUES (
+            v_org_a, v_scene_a, v_branch_a, v_asset_a, 1,
+            0, 1, 0, 0, 1, 0, 3, 2, 3, 0, 0, 0,
+            'Bad Actor', 'Both user and guest set', v_user_a, v_guest_a, 'Guest'
+        );
+    EXCEPTION WHEN check_violation THEN
+        v_rejected := TRUE;
+    END;
+    IF NOT v_rejected THEN
+        RAISE EXCEPTION 'FAIL: Exclusive actor CHECK on spatial_annotations did not reject dual actor!';
+    END IF;
+
+    -- 2. fn_guard_asset_version_immutability: allow status transition, reject sha256 mutation
+    UPDATE asset_versions SET validation_status = 'VALIDATED' WHERE id = v_asset_a;
+
+    v_rejected := FALSE;
+    BEGIN
+        UPDATE asset_versions SET sha256_hash = repeat('b', 64) WHERE id = v_asset_a;
+    EXCEPTION WHEN raise_exception THEN
+        v_rejected := TRUE;
+    END;
+    IF NOT v_rejected THEN
+        RAISE EXCEPTION 'FAIL: fn_guard_asset_version_immutability allowed sha256_hash mutation!';
+    END IF;
+
+    -- 3. fn_guard_branch_parent_cycle: reject making main a child of its own child feat-wheels
+    v_rejected := FALSE;
+    BEGIN
+        UPDATE scene_branches SET parent_branch_id = v_branch_a2 WHERE id = v_branch_a;
+    EXCEPTION WHEN raise_exception THEN
+        v_rejected := TRUE;
+    END;
+    IF NOT v_rejected THEN
+        RAISE EXCEPTION 'FAIL: fn_guard_branch_parent_cycle allowed cycle main -> feat-wheels -> main!';
+    END IF;
+
+    -- 4. fn_guard_locked_branch_mutations: lock branch_a2 then verify write rejection
+    UPDATE scene_branches
+    SET is_release_locked = TRUE, release_locked_at = NOW(), review_status = 'APPROVED'
+    WHERE id = v_branch_a2;
+
+    v_rejected := FALSE;
+    BEGIN
+        INSERT INTO crdt_update_log (
+            org_id, scene_id, branch_id, branch_sequence, client_op_id,
+            payload_hash, update_payload, actor_user_id, actor_session_id
+        ) VALUES (
+            v_org_a, v_scene_a, v_branch_a2, 1, gen_random_uuid(),
+            repeat('c', 64), '\x010203'::bytea, v_user_a, gen_random_uuid()
+        );
+    EXCEPTION WHEN raise_exception THEN
+        v_rejected := TRUE;
+    END;
+    IF NOT v_rejected THEN
+        RAISE EXCEPTION 'FAIL: fn_guard_locked_branch_mutations allowed CRDT write on locked branch!';
+    END IF;
+
+    RAISE NOTICE 'PASS [6/6]: Exclusive actor CHECK, asset_versions immutability, branch cycle guard, & locked branch guard all verified.';
+END
+$$;
+ROLLBACK;
+
+\echo '=== ALL SINGLE-SESSION VERIFICATION CHECKS PASSED ==='

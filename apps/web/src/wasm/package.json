@@ -1,0 +1,20 @@
+{
+  "name": "wasm-inspector",
+  "type": "module",
+  "collaborators": [
+    "TESSERA Engineering"
+  ],
+  "description": "TESSERA v3.1 client-side Rust WASM glTF 2.0 pre-flight inspector, VRAM estimator, and SHA-256 auditor.",
+  "version": "0.1.0",
+  "license": "PROPRIETARY",
+  "files": [
+    "wasm_inspector_bg.wasm",
+    "wasm_inspector.js",
+    "wasm_inspector.d.ts"
+  ],
+  "main": "wasm_inspector.js",
+  "types": "wasm_inspector.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}

@@ -1,0 +1,20 @@
+[package]
+name = "wasm-inspector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "TESSERA v3.1 client-side Rust WASM glTF 2.0 pre-flight inspector, VRAM estimator, and SHA-256 auditor."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+shared-protocol.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+hex.workspace = true
+gltf.workspace = true
+wasm-bindgen.workspace = true
+serde-wasm-bindgen.workspace = true

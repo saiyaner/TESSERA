@@ -1,0 +1,598 @@
+//! Durable `Yrs` CRDT Hub, 11-Step Mutation Pipeline, Ephemeral Cursor Broadcast,
+//! Redis Pub/Sub Fan-Out, and Binary WebSocket Framing (`AC-01`, `AC-08`, `AC-10`).
+
+use crate::collab::locks::validate_node_operations_in_tx;
+use crate::db::begin_tenant_tx;
+use crate::error::AppError;
+use crate::AppState;
+use axum::extract::ws::{Message, WebSocket};
+use axum::extract::{Path, Query, State, WebSocketUpgrade};
+use axum::response::IntoResponse;
+use dashmap::DashMap;
+use futures_util::{SinkExt, StreamExt};
+use redis::aio::ConnectionManager;
+use redis::AsyncCommands;
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use shared_protocol::ws::{
+    decode_frame, encode_frame, frame_flags, FrameAck, NodeLockProof, ReplayFromSequence, WsEvent,
+    WsFrame, WsMessageType,
+};
+use sqlx::PgPool;
+use std::sync::{Arc, RwLock};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+use yrs::updates::decoder::Decode;
+use yrs::{Doc, ReadTxn, StateVector, Transact, Update};
+
+/// GLB binary container magic (`"glTF"` in little-endian) — strictly forbidden over WebSocket.
+const GLB_MAGIC_BYTES: &[u8; 4] = b"glTF";
+
+/// Result returned after executing the 11-step durable CRDT mutation pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CrdtCommitResult {
+    pub branch_sequence: u64,
+    pub idempotent_replay: bool,
+    pub ack: FrameAck,
+}
+
+/// Historical delta entry returned by `replay_from_sequence`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReplayDelta {
+    pub branch_sequence: u64,
+    pub client_op_id: Uuid,
+    pub payload_hash: String,
+    pub update_bytes: Vec<u8>,
+}
+
+/// Per-branch collaborative room maintaining the authoritative in-memory `yrs::Doc`
+/// and local fan-out broadcast channel.
+pub struct BranchRoom {
+    pub doc: RwLock<Doc>,
+    pub tx: broadcast::Sender<Vec<u8>>,
+}
+
+impl BranchRoom {
+    fn new() -> Self {
+        let (tx, _) = broadcast::channel(512);
+        Self {
+            doc: RwLock::new(Doc::new()),
+            tx,
+        }
+    }
+
+    /// Encodes the room's full `Yrs::Doc` state as a v1 binary update snapshot.
+    pub fn encode_full_state_v1(&self) -> Vec<u8> {
+        let doc = self.doc.read().expect("yrs doc lock");
+        let txn = doc.transact();
+        txn.encode_state_as_update_v1(&StateVector::default())
+    }
+}
+
+/// Multi-branch WebSocket + Yrs CRDT Hub backed by PostgreSQL & Redis Pub/Sub.
+#[derive(Clone)]
+pub struct WsHub {
+    rooms: Arc<DashMap<Uuid, Arc<BranchRoom>>>,
+    redis: ConnectionManager,
+}
+
+impl WsHub {
+    pub fn new(redis: ConnectionManager) -> Self {
+        Self {
+            rooms: Arc::new(DashMap::new()),
+            redis,
+        }
+    }
+
+    /// Returns (or lazily initializes) the room for `branch_id`.
+    pub fn get_or_create_room(&self, branch_id: Uuid) -> Arc<BranchRoom> {
+        self.rooms
+            .entry(branch_id)
+            .or_insert_with(|| Arc::new(BranchRoom::new()))
+            .clone()
+    }
+
+    /// Rejects raw binary GLB payloads on WebSocket frames (`FR-02` / `WORKFLOW §1.1`).
+    pub fn reject_raw_glb_payload(bytes: &[u8]) -> Result<(), AppError> {
+        if bytes.len() >= 4 && &bytes[..4] == GLB_MAGIC_BYTES {
+            return Err(AppError::BadRequest {
+                code: "ERR_BINARY_GLB_FORBIDDEN_ON_WS",
+                message: "raw GLB binary uploads are forbidden over WebSocket; use presigned S3 multipart upload".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Ephemeral path (`CursorMovement` 30–60 Hz): zero DB writes, immediate room
+    /// broadcast + Redis Pub/Sub fan-out.
+    pub async fn handle_ephemeral_frame(
+        &self,
+        branch_id: Uuid,
+        frame: &WsFrame,
+    ) -> Result<(), AppError> {
+        Self::reject_raw_glb_payload(&frame.payload)?;
+        if (frame.header.flags & frame_flags::EPHEMERAL) == 0 {
+            return Err(AppError::BadRequest {
+                code: "ERR_EXPECTED_EPHEMERAL_FRAME",
+                message: "expected EPHEMERAL flag on ephemeral path".into(),
+            });
+        }
+        let encoded = encode_frame(frame).map_err(|e| AppError::BadRequest {
+            code: "ERR_INVALID_WS_FRAME",
+            message: e.to_string(),
+        })?;
+
+        let room = self.get_or_create_room(branch_id);
+        let _ = room.tx.send(encoded.clone());
+
+        let mut conn = self.redis.clone();
+        let channel = format!("tessera:branch:{branch_id}:ephemeral");
+        let _: i64 = conn.publish(channel, encoded).await?;
+        Ok(())
+    }
+
+    /// Executes the 11-step durable `CrdtUpdate` mutation pipeline (`AC-01`, `AC-08`, `AC-10`):
+    ///
+    /// 1. Reject raw GLB payload & verify `payload_hash == sha256(update_bytes)` + valid Yrs update.
+    /// 2. Open tenant-scoped DB transaction (`SET LOCAL app.current_org_id`, `app.current_user_id`).
+    /// 3. Lock `scene_branches` row (`FOR UPDATE`) & assert `is_release_locked = FALSE`.
+    /// 4. Validate all `NodeLockProof`s via `validate_node_operations_in_tx` (exact 5-point match).
+    /// 5. Check `(branch_id, client_op_id)` + `payload_hash` in `crdt_update_log`:
+    ///    - Matching hash -> return idempotent ACK with original `branch_sequence`.
+    ///    - Mismatched hash -> reject `409 ERR_IDEMPOTENCY_PAYLOAD_MISMATCH`.
+    /// 6. Increment `scene_branches.last_crdt_sequence` atomically.
+    /// 7. Insert durable row into `crdt_update_log`.
+    /// 8. Insert `CrdtUpdateCommitted` event into `outbox_events`.
+    /// 9. Commit PostgreSQL transaction.
+    /// 10. Apply decoded `yrs::Update` into in-memory `BranchRoom`'s `yrs::Doc`.
+    /// 11. Build `FrameAck` for sender and fan-out binary frame via room + Redis Pub/Sub.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn process_crdt_update(
+        &self,
+        pool: &PgPool,
+        org_id: Uuid,
+        scene_id: Uuid,
+        branch_id: Uuid,
+        actor_id: Uuid,
+        session_id: Uuid,
+        message_id: u64,
+        client_op_id: Uuid,
+        payload_hash: &str,
+        update_bytes: &[u8],
+        lock_proofs: &[NodeLockProof],
+    ) -> Result<CrdtCommitResult, AppError> {
+        // Step 1: Reject raw GLB + verify SHA-256 payload_hash + validate Yrs v1 binary update
+        Self::reject_raw_glb_payload(update_bytes)?;
+
+        let computed_hash = hex::encode(Sha256::digest(update_bytes));
+        if computed_hash != payload_hash.to_ascii_lowercase() {
+            return Err(AppError::BadRequest {
+                code: "ERR_PAYLOAD_HASH_MISMATCH",
+                message: format!(
+                    "declared payload_hash '{}' does not match actual SHA-256 '{}'",
+                    payload_hash, computed_hash
+                ),
+            });
+        }
+
+        // Validate Yrs v1 binary update synchronously and drop `!Send` Update before any `.await`
+        let _ = Update::decode_v1(update_bytes).map_err(|e| AppError::BadRequest {
+            code: "ERR_INVALID_YRS_UPDATE",
+            message: format!("failed to decode Yrs v1 update: {e}"),
+        })?;
+
+        // Step 2: Tenant-scoped DB transaction
+        let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+
+        // Step 3: Lock branch & check is_release_locked = FALSE
+        let branch_row: Option<(bool, i64)> = sqlx::query_as(
+            "SELECT is_release_locked, last_crdt_sequence
+             FROM scene_branches
+             WHERE org_id = $1 AND scene_id = $2 AND id = $3
+             FOR UPDATE",
+        )
+        .bind(org_id)
+        .bind(scene_id)
+        .bind(branch_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some((is_locked, _current_seq)) = branch_row else {
+            return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+        };
+        if is_locked {
+            return Err(AppError::Conflict {
+                code: "ERR_BRANCH_RELEASE_LOCKED",
+                message: format!("branch {branch_id} is release-locked; CRDT writes forbidden"),
+            });
+        }
+
+        // Step 4: Exact-match node lock validation (lexicographical FOR UPDATE)
+        validate_node_operations_in_tx(
+            &mut tx,
+            org_id,
+            scene_id,
+            branch_id,
+            actor_id,
+            session_id,
+            lock_proofs,
+        )
+        .await?;
+
+        // Step 5: Idempotency check on (branch_id, client_op_id) + payload_hash
+        let existing_op: Option<(i64, String)> = sqlx::query_as(
+            "SELECT branch_sequence, payload_hash
+             FROM crdt_update_log
+             WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3 AND client_op_id = $4",
+        )
+        .bind(org_id)
+        .bind(scene_id)
+        .bind(branch_id)
+        .bind(client_op_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some((existing_seq, existing_hash)) = existing_op {
+            if existing_hash.trim() == computed_hash {
+                tx.commit().await?;
+                let seq = existing_seq as u64;
+                return Ok(CrdtCommitResult {
+                    branch_sequence: seq,
+                    idempotent_replay: true,
+                    ack: FrameAck {
+                        acked_message_id: message_id,
+                        client_op_id: Some(client_op_id),
+                        branch_sequence: seq,
+                        accepted: true,
+                        error_code: None,
+                    },
+                });
+            }
+            return Err(AppError::Conflict {
+                code: "ERR_IDEMPOTENCY_PAYLOAD_MISMATCH",
+                message: format!(
+                    "client_op_id {} was previously committed with a different payload_hash",
+                    client_op_id
+                ),
+            });
+        }
+
+        // Step 6: Increment `scene_branches.last_crdt_sequence`
+        let (next_seq_i64,): (i64,) = sqlx::query_as(
+            "UPDATE scene_branches
+             SET last_crdt_sequence = last_crdt_sequence + 1,
+                 updated_at = NOW()
+             WHERE org_id = $1 AND scene_id = $2 AND id = $3
+             RETURNING last_crdt_sequence",
+        )
+        .bind(org_id)
+        .bind(scene_id)
+        .bind(branch_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let next_seq = next_seq_i64 as u64;
+
+        // Step 7: Insert durable record into `crdt_update_log`
+        let proofs_json = serde_json::to_value(lock_proofs)
+            .map_err(|e| AppError::Internal(format!("serialize lock proofs: {e}")))?;
+
+        sqlx::query(
+            "INSERT INTO crdt_update_log (
+                org_id, scene_id, branch_id, branch_sequence,
+                client_op_id, payload_hash, update_payload,
+                actor_user_id, actor_session_id, fencing_tokens
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .bind(org_id)
+        .bind(scene_id)
+        .bind(branch_id)
+        .bind(next_seq_i64)
+        .bind(client_op_id)
+        .bind(&computed_hash)
+        .bind(update_bytes)
+        .bind(actor_id)
+        .bind(session_id)
+        .bind(&proofs_json)
+        .execute(&mut *tx)
+        .await?;
+
+        // Step 8: Insert outbox event
+        sqlx::query(
+            "INSERT INTO outbox_events (org_id, aggregate_type, aggregate_id, event_type, payload)
+             VALUES ($1, 'scene_branch', $2, 'CrdtUpdateCommitted', $3)",
+        )
+        .bind(org_id)
+        .bind(branch_id)
+        .bind(serde_json::json!({
+            "branch_id": branch_id,
+            "branch_sequence": next_seq,
+            "client_op_id": client_op_id,
+            "payload_hash": computed_hash,
+            "actor_user_id": actor_id,
+        }))
+        .execute(&mut *tx)
+        .await?;
+
+        // Step 9: Commit PostgreSQL transaction
+        tx.commit().await?;
+
+        // Step 10: Apply update to authoritative in-memory Yrs::Doc (no `.await` while `!Send` Update is live)
+        let room = self.get_or_create_room(branch_id);
+        {
+            let decoded_update = Update::decode_v1(update_bytes).map_err(|e| {
+                AppError::Internal(format!("re-decode validated Yrs update: {e}"))
+            })?;
+            let doc = room.doc.write().expect("yrs doc write lock");
+            let mut ytxn = doc.transact_mut();
+            ytxn.apply_update(decoded_update)
+                .map_err(|e| AppError::Internal(format!("apply Yrs update: {e}")))?;
+        }
+
+        // Step 11: Build ACK & fan-out binary frame via local room + Redis Pub/Sub
+        let broadcast_event = WsEvent::CrdtUpdate {
+            branch_id,
+            client_op_id,
+            payload_hash: computed_hash,
+            update_bytes: update_bytes.to_vec(),
+            lock_proofs: lock_proofs.to_vec(),
+        };
+        let event_payload = serde_json::to_vec(&broadcast_event)
+            .map_err(|e| AppError::Internal(format!("serialize crdt broadcast: {e}")))?;
+
+        if let Ok(broadcast_frame) = WsFrame::new_reliable(
+            WsMessageType::CrdtUpdate,
+            message_id,
+            0,
+            next_seq,
+            event_payload,
+            false,
+        ) {
+            if let Ok(wire_bytes) = encode_frame(&broadcast_frame) {
+                let _ = room.tx.send(wire_bytes.clone());
+                let mut conn = self.redis.clone();
+                let channel = format!("tessera:branch:{branch_id}:durable");
+                let _: Result<i64, _> = conn.publish(channel, wire_bytes).await;
+            }
+        }
+
+        Ok(CrdtCommitResult {
+            branch_sequence: next_seq,
+            idempotent_replay: false,
+            ack: FrameAck {
+                acked_message_id: message_id,
+                client_op_id: Some(client_op_id),
+                branch_sequence: next_seq,
+                accepted: true,
+                error_code: None,
+            },
+        })
+    }
+
+    /// Reconstructs a branch's authoritative in-memory `yrs::Doc` after a `sync-server`
+    /// restart by loading the latest `crdt_snapshots` row and replaying all subsequent
+    /// durable `crdt_update_log` entries ordered by `branch_sequence ASC` (`AC-07`).
+    pub async fn rehydrate_branch_doc(
+        &self,
+        pool: &PgPool,
+        org_id: Uuid,
+        scene_id: Uuid,
+        branch_id: Uuid,
+        actor_id: Uuid,
+    ) -> Result<(u64, usize), AppError> {
+        let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+
+        let latest_snap: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT branch_sequence, snapshot_payload
+             FROM crdt_snapshots
+             WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3
+             ORDER BY branch_sequence DESC, created_at DESC
+             LIMIT 1",
+        )
+        .bind(org_id)
+        .bind(scene_id)
+        .bind(branch_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let snap_seq = latest_snap.as_ref().map(|(s, _)| *s).unwrap_or(0);
+
+        let deltas: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT branch_sequence, update_payload
+             FROM crdt_update_log
+             WHERE org_id = $1
+               AND scene_id = $2
+               AND branch_id = $3
+               AND branch_sequence > $4
+             ORDER BY branch_sequence ASC",
+        )
+        .bind(org_id)
+        .bind(scene_id)
+        .bind(branch_id)
+        .bind(snap_seq)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        let room = self.get_or_create_room(branch_id);
+        let mut highest_seq = snap_seq as u64;
+        let delta_count = deltas.len();
+
+        {
+            let doc = room.doc.write().expect("yrs doc write lock");
+            let mut ytxn = doc.transact_mut();
+            if let Some((_, snap_bytes)) = latest_snap {
+                if !snap_bytes.is_empty() {
+                    let upd = Update::decode_v1(&snap_bytes).map_err(|e| {
+                        AppError::Internal(format!("rehydrate decode snapshot: {e}"))
+                    })?;
+                    ytxn.apply_update(upd)
+                        .map_err(|e| AppError::Internal(format!("rehydrate apply snapshot: {e}")))?;
+                }
+            }
+            for (seq, update_bytes) in deltas {
+                let upd = Update::decode_v1(&update_bytes).map_err(|e| {
+                    AppError::Internal(format!("rehydrate decode delta seq {seq}: {e}"))
+                })?;
+                ytxn.apply_update(upd)
+                    .map_err(|e| AppError::Internal(format!("rehydrate apply delta seq {seq}: {e}")))?;
+                highest_seq = highest_seq.max(seq as u64);
+            }
+        }
+
+        Ok((highest_seq, delta_count))
+    }
+
+    /// Reconnect catch-up (`ReplayFromSequence`): returns all durable updates strictly
+    /// after `last_acked_branch_sequence` ordered by `branch_sequence ASC` (`AC-08`).
+    pub async fn replay_from_sequence(
+        &self,
+        pool: &PgPool,
+        org_id: Uuid,
+        scene_id: Uuid,
+        actor_id: Uuid,
+        req: &ReplayFromSequence,
+    ) -> Result<Vec<ReplayDelta>, AppError> {
+        let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+
+        let rows: Vec<(i64, Uuid, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT branch_sequence, client_op_id, payload_hash, update_payload
+             FROM crdt_update_log
+             WHERE org_id = $1
+               AND scene_id = $2
+               AND branch_id = $3
+               AND branch_sequence > $4
+             ORDER BY branch_sequence ASC",
+        )
+        .bind(org_id)
+        .bind(scene_id)
+        .bind(req.branch_id)
+        .bind(req.last_acked_branch_sequence as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(seq, op_id, hash, bytes)| ReplayDelta {
+                branch_sequence: seq as u64,
+                client_op_id: op_id,
+                payload_hash: hash.trim().to_string(),
+                update_bytes: bytes,
+            })
+            .collect())
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct WsUpgradeQuery {
+    pub ticket: String,
+}
+
+/// `GET /ws/v1/branches/{branch_id}?ticket=<one-time-30s-ticket>`
+pub async fn ws_branch_handler(
+    ws: WebSocketUpgrade,
+    Path(branch_id): Path<Uuid>,
+    Query(query): Query<WsUpgradeQuery>,
+    State(state): State<AppState>,
+) -> Result<impl IntoResponse, AppError> {
+    let ticket_payload = state.auth.consume_ws_ticket(&query.ticket).await?;
+    if ticket_payload.branch_id != branch_id {
+        return Err(AppError::Forbidden {
+            code: "ERR_WS_TICKET_BRANCH_MISMATCH",
+            message: "WebSocket ticket does not match requested branch_id".into(),
+        });
+    }
+
+    // Resolve scene_id once under RLS
+    let mut tx = begin_tenant_tx(&state.db, ticket_payload.org_id, ticket_payload.user_id).await?;
+    let (scene_id,): (Uuid,) = sqlx::query_as(
+        "SELECT scene_id FROM scene_branches WHERE org_id = $1 AND id = $2",
+    )
+    .bind(ticket_payload.org_id)
+    .bind(branch_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(ws.on_upgrade(move |socket| {
+        handle_ws_connection(
+            socket,
+            state,
+            ticket_payload.org_id,
+            scene_id,
+            branch_id,
+            ticket_payload.user_id,
+            ticket_payload.session_id,
+        )
+    }))
+}
+
+async fn handle_ws_connection(
+    socket: WebSocket,
+    state: AppState,
+    org_id: Uuid,
+    scene_id: Uuid,
+    branch_id: Uuid,
+    user_id: Uuid,
+    session_id: Uuid,
+) {
+    let room = state.ws_hub.get_or_create_room(branch_id);
+    let mut rx = room.tx.subscribe();
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let send_task = tokio::spawn(async move {
+        while let Ok(bytes) = rx.recv().await {
+            if ws_tx.send(Message::Binary(bytes.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = ws_rx.next().await {
+        if let Message::Binary(raw) = msg {
+            if WsHub::reject_raw_glb_payload(&raw).is_err() {
+                break;
+            }
+            let Ok(frame) = decode_frame(&raw) else {
+                continue;
+            };
+            match frame.header.message_type {
+                WsMessageType::CursorMovement => {
+                    let _ = state.ws_hub.handle_ephemeral_frame(branch_id, &frame).await;
+                }
+                WsMessageType::CrdtUpdate => {
+                    if let Ok(WsEvent::CrdtUpdate {
+                        client_op_id,
+                        payload_hash,
+                        update_bytes,
+                        lock_proofs,
+                        ..
+                    }) = serde_json::from_slice::<WsEvent>(&frame.payload)
+                    {
+                        let _ = state
+                            .ws_hub
+                            .process_crdt_update(
+                                &state.db,
+                                org_id,
+                                scene_id,
+                                branch_id,
+                                user_id,
+                                session_id,
+                                frame.header.message_id,
+                                client_op_id,
+                                &payload_hash,
+                                &update_bytes,
+                                &lock_proofs,
+                            )
+                            .await;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    send_task.abort();
+}

@@ -1,0 +1,173 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TESSERA — Mobile Auth &amp; Tenant Switcher</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'canvas': '#111113',
+        'surface': '#161619',
+        'surface-elevated': '#1A1A1E',
+        'surface-hover': '#1E1E22',
+        'hairline': '#242429',
+        'hairline-elevated': '#2C2C32',
+        'graphite-600': '#2A2A30',
+        'ink': '#EDEDEC',
+        'ink-secondary': '#9898A0',
+        'ink-muted': '#5C5C64',
+        'accent': '#F2542D',
+        'on-accent': '#111113',
+        'sage': '#34D399',
+        'ochre': '#FBBF24',
+        'crimson': '#F87171',
+      },
+      borderRadius: {
+        'none': '0px',
+        'sm': '4px',
+        'DEFAULT': '4px',
+        'md': '6px',
+        'lg': '12px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+        'topbar': '42px',
+        'header-mobile': '44px',
+      },
+      fontFamily: {
+        'display': ['"Inter"', 'sans-serif'],
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-md': ['28px', { lineHeight: '34px', letterSpacing: '-0.56px', fontWeight: '600' }],
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.4px', fontWeight: '600' }],
+        'headline-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-sm': ['13px', { lineHeight: '18px', letterSpacing: '-0.13px', fontWeight: '500' }],
+        'body-md': ['13px', { lineHeight: '19px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '17px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.22px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '15px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'drawer-enter': '200ms',
+        'drawer-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'drawer-enter': '0ms',
+        'drawer-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'drawer-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'drawer-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-canvas text-ink font-body antialiased overflow-x-hidden">
+  <div class="min-h-[884px] w-full flex flex-col bg-surface" data-stitch-vh="min-h-[884px]===min-h-screen">
+    <!-- Top Header -->
+    <header class="h-header-mobile shrink-0 bg-surface border-b border-hairline px-4 flex items-center justify-between">
+      <div class="flex items-center gap-2">
+        <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="7" height="7" stroke="#EDEDEC" stroke-width="1.5"></rect>
+          <rect x="11" y="2" width="7" height="7" stroke="#5C5C64" stroke-width="1.5"></rect>
+          <rect x="2" y="11" width="7" height="7" stroke="#5C5C64" stroke-width="1.5"></rect>
+          <rect x="11" y="11" width="7" height="7" fill="#F2542D"></rect>
+        </svg>
+        <span data-design-text-token="title-sm" class="font-title text-title-sm text-ink">TESSERA</span>
+      </div>
+      <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">SPATIAL GOVERNANCE</span>
+    </header>
+
+    <!-- Compact Wireframe Banner -->
+    <div class="h-36 bg-canvas border-b border-hairline relative overflow-hidden flex items-center justify-center">
+      <img src="https://lh3.googleusercontent.com/aida/ALJJyrCLy3ofcY7LjZYn5rlYFZ6Ic_Yhszqd178DRmLdp2AZrqXoZeWbgnzVpCbWf2pyhd3KN2-Dadd28NqLrULQm0a_Q_hunXEf5mcszYfZfDDmaBozkwKTtohEIRQmVyLl5-CFTfCwR4x3Ni9ivuY_M0ny-t2Z6p8Pd3-hkra93-djGwZaIZijJ4wPhYZ4Lx6hXTxI8ULup7h0J9FvJ7ijTfSwhtcRDaEwZi3T2wJzgZ2a2nJtg0KymIgeWEz2dcA" alt="Architectural 3D wireframe mesh" class="w-full h-full object-cover opacity-80">
+      <div class="absolute inset-0 bg-gradient-to-t from-canvas via-transparent to-transparent"></div>
+    </div>
+
+    <!-- Main Form & Tenant Switcher -->
+    <main class="flex-1 p-5 space-y-6">
+      <div class="space-y-1">
+        <h1 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-ink">Studio Sign-In</h1>
+        <p data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Enter your 6-digit TOTP authenticator code.</p>
+      </div>
+
+      <form class="space-y-4">
+        <div class="space-y-1.5">
+          <label for="mobile-email" data-design-text-token="label-md" class="block font-label text-label-md text-ink">Work Email</label>
+          <input id="mobile-email" type="email" value="elena.vance@studioalpha.io" class="w-full bg-canvas border border-hairline rounded-sm px-3 py-2 text-body-sm text-ink focus:border-ink-secondary focus:ring-0">
+        </div>
+
+        <div class="space-y-1.5">
+          <span data-design-text-token="label-md" class="block font-label text-label-md text-ink">6-Digit TOTP Code</span>
+          <div class="grid grid-cols-6 gap-1.5">
+            <input type="text" value="4" maxlength="1" aria-label="Digit 1" class="h-10 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+            <input type="text" value="8" maxlength="1" aria-label="Digit 2" class="h-10 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+            <input type="text" value="2" maxlength="1" aria-label="Digit 3" class="h-10 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+            <input type="text" value="9" maxlength="1" aria-label="Digit 4" class="h-10 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+            <input type="text" value="1" maxlength="1" aria-label="Digit 5" class="h-10 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+            <input type="text" value="0" maxlength="1" aria-label="Digit 6" class="h-10 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+          </div>
+        </div>
+
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="w-full py-2.5 rounded-sm bg-accent text-on-accent font-label text-label-md">
+          <span data-design-text-token="label-md">Verify &amp; Enter Studio</span>
+        </button>
+      </form>
+
+      <!-- Organization Switcher -->
+      <section aria-label="Organization Switcher" class="pt-4 border-t border-hairline space-y-2.5">
+        <span data-design-text-token="label-sm" class="block font-label text-label-sm text-ink-secondary uppercase tracking-wider">Organization Switcher</span>
+        <ul class="divide-y divide-hairline border border-hairline rounded-sm bg-canvas">
+          <li class="px-3 py-2.5 flex items-center justify-between bg-surface-hover">
+            <div class="flex items-center gap-2">
+              <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+              <div>
+                <div data-design-text-token="title-sm" class="font-title text-title-sm text-ink">Studio Alpha</div>
+                <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">Owner • 68.4 / 100 GB</div>
+              </div>
+            </div>
+            <span class="material-symbols-outlined text-[16px] text-accent" aria-hidden="true">arrow_forward</span>
+          </li>
+          <li class="px-3 py-2.5 flex items-center justify-between">
+            <div class="flex items-center gap-2">
+              <span class="inline-block w-1.5 h-1.5 rounded-full bg-graphite-600"></span>
+              <div>
+                <div data-design-text-token="title-sm" class="font-title text-title-sm text-ink">Vektor Automotive</div>
+                <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">Admin • 412 / 500 GB</div>
+              </div>
+            </div>
+            <span class="material-symbols-outlined text-[16px] text-ink-secondary" aria-hidden="true">chevron_right</span>
+          </li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+
+</body></html>

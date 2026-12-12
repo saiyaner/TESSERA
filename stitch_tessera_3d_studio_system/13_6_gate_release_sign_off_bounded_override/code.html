@@ -1,0 +1,279 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TESSERA — 6-Gate Release Sign-Off &amp; Bounded Override</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'canvas': '#111113',
+        'surface': '#161619',
+        'surface-elevated': '#1A1A1E',
+        'surface-hover': '#1E1E22',
+        'hairline': '#242429',
+        'hairline-elevated': '#2C2C32',
+        'graphite-600': '#2A2A30',
+        'ink': '#EDEDEC',
+        'ink-secondary': '#9898A0',
+        'ink-muted': '#5C5C64',
+        'accent': '#F2542D',
+        'on-accent': '#111113',
+        'sage': '#34D399',
+        'ochre': '#FBBF24',
+        'crimson': '#F87171',
+      },
+      borderRadius: {
+        'none': '0px',
+        'sm': '4px',
+        'DEFAULT': '4px',
+        'md': '6px',
+        'lg': '12px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+        'topbar': '42px',
+        'header-mobile': '44px',
+      },
+      fontFamily: {
+        'display': ['"Inter"', 'sans-serif'],
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-md': ['28px', { lineHeight: '34px', letterSpacing: '-0.56px', fontWeight: '600' }],
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.4px', fontWeight: '600' }],
+        'headline-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-sm': ['13px', { lineHeight: '18px', letterSpacing: '-0.13px', fontWeight: '500' }],
+        'body-md': ['13px', { lineHeight: '19px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '17px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.22px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '15px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'drawer-enter': '200ms',
+        'drawer-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'drawer-enter': '0ms',
+        'drawer-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'drawer-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'drawer-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-canvas text-ink font-body antialiased overflow-x-hidden">
+  <div class="min-h-[1024px] w-full flex flex-col bg-canvas" data-stitch-vh="min-h-[1024px]===min-h-screen">
+    <!-- Top Bar (42px) -->
+    <header class="h-topbar shrink-0 bg-surface border-b border-hairline px-4 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-3 min-w-0">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="7" height="7" stroke="#EDEDEC" stroke-width="1.5"></rect>
+          <rect x="11" y="2" width="7" height="7" stroke="#5C5C64" stroke-width="1.5"></rect>
+          <rect x="2" y="11" width="7" height="7" stroke="#5C5C64" stroke-width="1.5"></rect>
+          <rect x="11" y="11" width="7" height="7" fill="#F2542D"></rect>
+        </svg>
+        <div class="h-4 w-px bg-hairline shrink-0"></div>
+        <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Studio Alpha / Vehicle-01 / Hero-Chassis</span>
+        <span data-design-text-token="mono-sm" class="px-2 py-0.5 rounded-sm bg-surface-hover border border-hairline font-mono text-mono-sm text-ink">main (v4)</span>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <span class="inline-block w-1.5 h-1.5 rounded-full bg-ochre"></span>
+        <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">6/6 GATES EVALUATED</span>
+      </div>
+    </header>
+
+    <!-- 60% / 40% Governance Split -->
+    <main class="flex-1 flex min-h-0">
+      <!-- Left Column (60%, #111113): Pre-Release Validation Checklist -->
+      <section aria-label="Pre-Release Validation Checklist" class="w-[60%] p-8 space-y-6 overflow-y-auto">
+        <div class="pb-4 border-b border-hairline flex items-baseline justify-between gap-4">
+          <div class="min-w-0">
+            <h1 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-ink">Pre-Release Validation Checklist — Branch: main (v4)</h1>
+            <p data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary mt-1">All six deterministic release gates must pass or carry a signed bounded override prior to atomic lock.</p>
+          </div>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-sage shrink-0 tabular-nums">READY TO SIGN</span>
+        </div>
+
+        <!-- 6 Structured Hairline Rows -->
+        <ol class="divide-y divide-hairline border-b border-hairline">
+          <!-- Gate 1 -->
+          <li class="py-4 flex items-center justify-between gap-4">
+            <div class="space-y-0.5 min-w-0">
+              <div data-design-text-token="title-sm" class="font-title text-title-sm text-ink">1. Technical Validation Passed</div>
+              <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">glTF 2.0 Server Verified • Buffer &amp; Schema OK</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink">PASSED</span>
+            </div>
+          </li>
+
+          <!-- Gate 2 -->
+          <li class="py-4 flex items-center justify-between gap-4">
+            <div class="space-y-0.5 min-w-0">
+              <div data-design-text-token="title-sm" class="font-title text-title-sm text-ink">2. Derived Optimized Artifacts Ready</div>
+              <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">MESHOPT_GLB + KTX2_PACK verified</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink">PASSED</span>
+            </div>
+          </li>
+
+          <!-- Gate 3: Bounded Override Applied -->
+          <li class="py-4 space-y-3">
+            <div class="flex items-center justify-between gap-4">
+              <div class="space-y-0.5 min-w-0">
+                <div data-design-text-token="title-sm" class="font-title text-title-sm text-ink">3. Performance Budget Met</div>
+                <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink tabular-nums">172,500 / 150,000 tris (+15.0%)</div>
+              </div>
+              <div class="flex items-center gap-2 shrink-0">
+                <span class="inline-block w-1.5 h-1.5 rounded-full bg-ochre"></span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ochre">BOUNDED OVERRIDE APPLIED</span>
+              </div>
+            </div>
+
+            <!-- Inline Expandable Admin Justification Panel -->
+            <div class="ml-4 pl-4 border-l-2 border-ochre bg-surface/60 rounded-r-sm p-3.5 space-y-1.5">
+              <div class="flex items-center justify-between">
+                <span data-design-text-token="label-sm" class="font-label text-label-sm text-ink">Admin Override Justification</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">Signed by Angga Lesmana</span>
+              </div>
+              <p data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary text-pretty">
+                &#34;Hero vehicle close-up LOD0 approved within +25% cap&#34;
+              </p>
+            </div>
+          </li>
+
+          <!-- Gate 4 -->
+          <li class="py-4 flex items-center justify-between gap-4">
+            <div class="space-y-0.5 min-w-0">
+              <div data-design-text-token="title-sm" class="font-title text-title-sm text-ink">4. Zero Open BLOCKER Annotations</div>
+              <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">0 Blockers, 1 Minor</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink">PASSED</span>
+            </div>
+          </li>
+
+          <!-- Gate 5 -->
+          <li class="py-4 flex items-center justify-between gap-4">
+            <div class="space-y-0.5 min-w-0">
+              <div data-design-text-token="title-sm" class="font-title text-title-sm text-ink">5. Reviewer Authorization Verified</div>
+              <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">can_approve_release = TRUE • TOTP Active</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink">PASSED</span>
+            </div>
+          </li>
+
+          <!-- Gate 6 -->
+          <li class="py-4 flex items-center justify-between gap-4">
+            <div class="space-y-0.5 min-w-0">
+              <div data-design-text-token="title-sm" class="font-title text-title-sm text-ink">6. Branch Merge Requirements Satisfied</div>
+              <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">0 Open Merge Requests</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink">PASSED</span>
+            </div>
+          </li>
+        </ol>
+      </section>
+
+      <!-- Right Column (40%, #161619, left 1px hairline): Atomic Release Finalization -->
+      <aside aria-label="Atomic Release Finalization" class="w-[40%] bg-surface border-l border-hairline p-8 flex flex-col justify-between">
+        <div class="space-y-6">
+          <div class="pb-4 border-b border-hairline space-y-1">
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-accent">10-STEP COMMIT</span>
+            <h2 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-ink">Atomic Release Finalization</h2>
+          </div>
+
+          <!-- Summary of Immutable Lock Effects -->
+          <div class="space-y-2">
+            <span data-design-text-token="label-sm" class="block font-label text-label-sm text-ink-secondary uppercase tracking-wider">Immutable Lock Effects</span>
+            <ul class="bg-canvas border border-hairline rounded-sm divide-y divide-hairline">
+              <li class="px-3.5 py-2.5 flex items-center justify-between">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">review_status</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-sage">-&gt; APPROVED</span>
+              </li>
+              <li class="px-3.5 py-2.5 flex items-center justify-between">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">is_release_locked</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink">-&gt; TRUE</span>
+              </li>
+              <li class="px-3.5 py-2.5 flex items-center justify-between">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">CRDT Snapshot</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink">RELEASE_LOCK (#110)</span>
+              </li>
+              <li class="px-3.5 py-2.5 flex items-center justify-between">
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">Audit Ledger</span>
+                <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink tabular-nums">Per-Org Chain Seq #893</span>
+              </li>
+            </ul>
+          </div>
+
+          <!-- 6-Digit TOTP MFA Verification Code -->
+          <div class="space-y-2">
+            <div class="flex items-center justify-between">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-ink">TOTP MFA Verification Code</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">HARDWARE TOKEN</span>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <input type="text" value="4" maxlength="1" aria-label="TOTP Digit 1" class="w-12 h-11 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+              <input type="text" value="8" maxlength="1" aria-label="TOTP Digit 2" class="w-12 h-11 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+              <input type="text" value="2" maxlength="1" aria-label="TOTP Digit 3" class="w-12 h-11 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+              <span class="text-ink-secondary font-mono">—</span>
+              <input type="text" value="9" maxlength="1" aria-label="TOTP Digit 4" class="w-12 h-11 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+              <input type="text" value="1" maxlength="1" aria-label="TOTP Digit 5" class="w-12 h-11 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+              <input type="text" value="0" maxlength="1" aria-label="TOTP Digit 6" class="w-12 h-11 text-center bg-canvas border border-hairline rounded-sm font-mono text-headline-md text-ink tabular-nums focus:border-ink-secondary focus:ring-0">
+            </div>
+          </div>
+
+          <!-- Sign-Off Notes -->
+          <div class="space-y-1.5">
+            <label for="signoff-notes" data-design-text-token="label-md" class="block font-label text-label-md text-ink">Sign-Off Notes</label>
+            <textarea id="signoff-notes" rows="3" class="w-full bg-canvas border border-hairline rounded-sm p-3 text-body-sm text-ink placeholder:text-ink-secondary focus:border-ink-secondary focus:ring-0">Approved v4 hero chassis with +15% LOD0 budget override for close-up marketing renders.</textarea>
+          </div>
+        </div>
+
+        <div class="pt-6 border-t border-hairline space-y-2.5">
+          <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="w-full py-2.5 rounded-sm bg-accent text-on-accent font-label text-label-md hover:opacity-90">
+            <span data-design-text-token="label-md">Execute Atomic Release &amp; Lock Branch</span>
+          </button>
+          <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary text-center">Irreversible operation • Protected by PostgreSQL Serializable TX</p>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+
+</body></html>

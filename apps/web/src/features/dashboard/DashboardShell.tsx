@@ -1,0 +1,281 @@
+import { useState, type ReactNode } from "react";
+import {
+  Activity,
+  Box,
+  Building2,
+  Clock,
+  Cpu,
+  ExternalLink,
+  FileClock,
+  FolderKanban,
+  HardDrive,
+  Home,
+  KeyRound,
+  LogOut,
+  Menu,
+  Palette,
+  Plus,
+  ShieldCheck,
+  Upload,
+  Users,
+  X,
+} from "lucide-react";
+import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
+import { navigateTo, type DashboardSection } from "../../router/useAppRouter";
+import { useStudioStore } from "../../store/useStudioStore";
+
+interface NavItem {
+  section: DashboardSection;
+  path: string;
+  label: string;
+  icon: typeof Clock;
+}
+
+const WORKSPACE_NAV: NavItem[] = [
+  { section: "recents", path: "/dashboard", label: "Recents", icon: Clock },
+  { section: "scenes", path: "/dashboard/scenes", label: "All 3D Scenes", icon: FolderKanban },
+  { section: "new-scene", path: "/dashboard/new-scene", label: "New Scene Wizard", icon: Plus },
+  { section: "upload", path: "/dashboard/upload", label: "WASM Asset Upload", icon: Upload },
+];
+
+const GOVERNANCE_NAV: NavItem[] = [
+  { section: "team", path: "/dashboard/team", label: "Team & Guest Links", icon: Users },
+  { section: "releases", path: "/dashboard/releases", label: "6-Gate Release", icon: ShieldCheck },
+  { section: "workers", path: "/dashboard/workers", label: "Worker & Artifacts", icon: Cpu },
+  { section: "audit", path: "/dashboard/audit", label: "Audit Ledger & WORM", icon: FileClock },
+];
+
+const ACCOUNT_NAV: NavItem[] = [
+  { section: "account", path: "/dashboard/account", label: "Security & Offline DB", icon: KeyRound },
+  { section: "tenants", path: "/dashboard/tenants", label: "Orgs & MFA Settings", icon: Building2 },
+  { section: "design-system", path: "/dashboard/design-system", label: "Design System", icon: Palette },
+];
+
+const SECTION_TITLES: Record<DashboardSection, string> = {
+  recents: "Recents & Workspace Overview",
+  scenes: "All 3D Scenes",
+  "new-scene": "New Scene & Technical Budget Wizard",
+  upload: "WASM Pre-Flight & S3 Upload",
+  team: "Team RBAC & Guest Share Links",
+  releases: "6-Gate Release Sign-Off",
+  workers: "Async Worker Lease & Artifacts",
+  audit: "Immutable Audit Ledger & WORM",
+  account: "Account Security & IndexedDB Queue",
+  tenants: "Organization Tenants & MFA",
+  "design-system": "Semantic Design System",
+};
+
+export function DashboardShell({
+  section,
+  children,
+}: {
+  section: DashboardSection;
+  children: ReactNode;
+}) {
+  const {
+    currentUser,
+    logoutAccount,
+    organizations,
+    activeOrgId,
+    setActiveOrg,
+    activeSceneId,
+    openSceneInStudio,
+    releaseGates,
+  } = useStudioStore();
+  const [sidebarOpen, setSidebarOpen] = useState(false);
+
+  const activeOrg = organizations.find((o) => o.id === activeOrgId) ?? organizations[0];
+  const usedGb = (activeOrg.storage_used_bytes / 1024 ** 3).toFixed(0);
+  const quotaGb = (activeOrg.storage_quota_bytes / 1024 ** 3).toFixed(0);
+  const quotaPct = Math.min(100, Math.round((activeOrg.storage_used_bytes / activeOrg.storage_quota_bytes) * 100));
+  const passedGates = releaseGates().filter((g) => g.passed).length;
+
+  const renderNavGroup = (title: string, items: NavItem[]) => (
+    <div className="border-b border-[#242429] py-2">
+      <div className="px-3 py-1 font-telemetry text-[10px] tracking-[0.06em] text-[#5C5C64] uppercase">
+        {title}
+      </div>
+      {items.map((item) => {
+        const Icon = item.icon;
+        const active = item.section === section;
+        return (
+          <button
+            key={item.section}
+            type="button"
+            onClick={() => {
+              navigateTo(item.path);
+              setSidebarOpen(false);
+            }}
+            className={`flex h-[34px] w-full items-center gap-2.5 px-3 text-left text-[12px] transition-colors ${
+              active
+                ? "border-l-2 border-l-[#F2542D] bg-[#1E1E22] font-medium text-[#EDEDEC]"
+                : "text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
+            }`}
+          >
+            <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? "text-[#F2542D]" : "text-[#5C5C64]"}`} />
+            <span className="truncate">{item.label}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+
+  return (
+    <div className="flex h-screen w-screen overflow-hidden bg-[#111113] text-[#EDEDEC]">
+      {/* Mobile Drawer Backdrop */}
+      {sidebarOpen ? (
+        <div
+          className="fixed inset-0 z-30 bg-black/60 md:hidden"
+          onClick={() => setSidebarOpen(false)}
+        />
+      ) : null}
+
+      {/* Figma-Style Left Workspace Sidebar */}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 flex w-[248px] shrink-0 flex-col border-r border-[#242429] bg-[#161619] transition-transform md:static md:translate-x-0 ${
+          sidebarOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
+        {/* User Account Header */}
+        <div className="flex items-center justify-between border-b border-[#242429] px-3 py-3">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[4px] font-telemetry text-[11px] font-semibold text-[#111113]"
+              style={{ backgroundColor: currentUser?.avatarColor ?? "#F2542D" }}
+            >
+              {currentUser?.initials ?? "TS"}
+            </span>
+            <div className="min-w-0">
+              <div className="truncate text-[13px] font-semibold text-[#EDEDEC]">
+                {currentUser?.displayName ?? "Studio User"}
+              </div>
+              <div className="truncate font-telemetry text-[10px] text-[#5C5C64]">
+                {currentUser?.email ?? "user@tessera.studio"}
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            className="rounded-[4px] p-1 text-[#9898A0] hover:bg-[#1E1E22] md:hidden"
+            aria-label="Close Sidebar"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Organization Tenant Switcher */}
+        <div className="border-b border-[#242429] px-3 py-2.5">
+          <label className="block font-telemetry text-[10px] tracking-[0.06em] text-[#5C5C64] uppercase">
+            Active Organization
+          </label>
+          <select
+            aria-label="Active Organization"
+            value={activeOrgId}
+            onChange={(e) => setActiveOrg(e.target.value)}
+            className="mt-1 w-full rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1.5 text-[12px] text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+          >
+            {organizations.map((org) => (
+              <option key={org.id} value={org.id}>
+                {org.name} ({org.tier})
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {/* Scrollable Navigation Groups */}
+        <nav className="flex-1 overflow-y-auto">
+          {renderNavGroup("Workspace", WORKSPACE_NAV)}
+          {renderNavGroup("Governance", GOVERNANCE_NAV)}
+          {renderNavGroup("Account", ACCOUNT_NAV)}
+        </nav>
+
+        {/* Bottom Storage Quota & Sign Out */}
+        <div className="border-t border-[#242429] p-3">
+          <div className="flex items-center justify-between font-telemetry text-[10px] text-[#9898A0]">
+            <span className="inline-flex items-center gap-1">
+              <HardDrive className="h-3 w-3 text-[#5C5C64]" />
+              S3 Quota
+            </span>
+            <span className="text-[#EDEDEC]">
+              {usedGb}/{quotaGb} GB ({quotaPct}%)
+            </span>
+          </div>
+          <div className="mt-1.5 h-[2px] w-full bg-[#242429]">
+            <div className="h-full bg-[#34D399]" style={{ width: `${quotaPct}%` }} />
+          </div>
+
+          <div className="mt-3 flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => navigateTo("/welcome")}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1.5 text-[11px] text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
+            >
+              <Home className="h-3 w-3" />
+              Welcome
+            </button>
+            <button
+              type="button"
+              onClick={logoutAccount}
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1.5 text-[11px] text-[#F87171] hover:bg-[#1E1E22]"
+            >
+              <LogOut className="h-3 w-3" />
+              Sign Out
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Dashboard Content Area */}
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {/* Top Dashboard Command Bar */}
+        <header className="flex h-[48px] shrink-0 items-center justify-between gap-3 border-b border-[#242429] bg-[#161619] px-4">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(true)}
+              className="rounded-[4px] border border-[#242429] p-1.5 text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC] md:hidden"
+              aria-label="Toggle Dashboard Menu"
+            >
+              <Menu className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateTo("/dashboard")}
+              className="flex items-center gap-1.5"
+            >
+              <span className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-[#F2542D] text-[#111113]">
+                <Box className="h-3 w-3" />
+              </span>
+              <span className="text-[12px] font-semibold tracking-[-0.02em]">TESSERA</span>
+            </button>
+            <span className="text-[#5C5C64]">/</span>
+            <span className="truncate text-[12px] text-[#9898A0]">{SECTION_TITLES[section]}</span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <div className="hidden items-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 font-telemetry text-[10px] text-[#9898A0] lg:flex">
+              <Activity className="h-3 w-3 text-[#34D399]" />
+              <StatusDot tone="sage" label={`Gates ${passedGates}/6`} />
+            </div>
+            <GhostButton onClick={() => navigateTo("/guest-preview")} className="hidden sm:inline-flex">
+              <ExternalLink className="h-3.5 w-3.5" />
+              Guest Preview
+            </GhostButton>
+            <GhostButton onClick={() => openSceneInStudio(activeSceneId)}>
+              <Box className="h-3.5 w-3.5 text-[#F2542D]" />
+              Open 3D Studio
+            </GhostButton>
+            <PrimaryButton onClick={() => navigateTo("/dashboard/new-scene")}>
+              <Plus className="h-3.5 w-3.5" />
+              New 3D Scene
+            </PrimaryButton>
+          </div>
+        </header>
+
+        {/* Active Dashboard Page Body */}
+        <main className="min-h-0 flex-1 overflow-hidden">{children}</main>
+      </div>
+    </div>
+  );
+}

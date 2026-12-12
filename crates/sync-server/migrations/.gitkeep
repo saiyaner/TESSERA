@@ -1,0 +1,2 @@
+# SQLx migrations for TESSERA v3.1 (23 entities, Composite FKs, FORCE RLS, audit_chain_heads)
+# Populated starting in Phase 1 (Slice 1.1 – 1.3).

@@ -1,0 +1,609 @@
+//! TESSERA v3.1 Client-Side Rust WASM `.glb`/`.gltf` Pre-Flight Inspector.
+//!
+//! Designed to execute inside a browser Web Worker (`wasm32-unknown-unknown`)
+//! without blocking the UI main thread, while also reusable natively on the
+//! server for deterministic validation parity.
+
+use gltf::mesh::Mode;
+use gltf::Semantic;
+use sha2::{Digest, Sha256};
+use shared_protocol::rest::{
+    BudgetStatus, CompressionRecommendation, PreFlightAuditReport, TechnicalBudgetSpec,
+};
+use std::collections::HashSet;
+use thiserror::Error;
+use wasm_bindgen::prelude::*;
+
+/// Little-Endian magic value for GLB binary container (`"glTF"` = `0x46546C67`).
+pub const GLB_MAGIC: u32 = 0x4654_6C67;
+
+/// GLB chunk type for UTF-8 JSON (`"JSON"` = `0x4E4F534A`).
+pub const GLB_CHUNK_JSON: u32 = 0x4E4F_534A;
+
+/// GLB chunk type for raw binary buffer (`"BIN\0"` = `0x004E4942`).
+pub const GLB_CHUNK_BIN: u32 = 0x004E_4942;
+
+/// Triangle threshold above which static geometry recommends Draco compression.
+pub const DRACO_TRIANGLE_THRESHOLD: u64 = 50_000;
+
+/// Mipmap chain multiplier applied to GPU texture VRAM heuristic (`+33%`).
+pub const MIPMAP_VRAM_FACTOR: f64 = 1.33;
+
+/// Default technical budget used when the caller does not pass scene-specific limits.
+pub const DEFAULT_BUDGET: TechnicalBudgetSpec = TechnicalBudgetSpec {
+    max_poly_budget: 150_000,
+    max_vram_mb: 128,
+    max_draw_calls: 120,
+    max_texture_res: 2048,
+};
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum InspectorError {
+    #[error("invalid GLB magic bytes (expected 0x46546C67 'glTF' or valid glTF 2.0 JSON)")]
+    InvalidMagic,
+
+    #[error("unsupported glTF container version: {0} (only glTF 2.0 is supported)")]
+    UnsupportedGltfVersion(u32),
+
+    #[error("corrupt GLB header or chunk bounds: {detail}")]
+    CorruptChunkBounds { detail: String },
+
+    #[error("external URI is forbidden in TESSERA pre-flight inspection: {0}")]
+    ExternalUriForbidden(String),
+
+    #[error("glTF 2.0 JSON parse error: {0}")]
+    GltfParseError(String),
+}
+
+/// Validates and extracts `(json_bytes, optional_bin_bytes)` from either a binary
+/// `.glb` container or a standalone `.gltf` JSON payload.
+fn extract_gltf_payloads(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), InspectorError> {
+    if bytes.len() < 4 {
+        return Err(InspectorError::InvalidMagic);
+    }
+
+    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    if magic == GLB_MAGIC {
+        if bytes.len() < 12 {
+            return Err(InspectorError::CorruptChunkBounds {
+                detail: format!("GLB truncated header: {} bytes < 12", bytes.len()),
+            });
+        }
+
+        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if version != 2 {
+            return Err(InspectorError::UnsupportedGltfVersion(version));
+        }
+
+        let declared_total = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        if declared_total < 20 || declared_total != bytes.len() {
+            return Err(InspectorError::CorruptChunkBounds {
+                detail: format!(
+                    "GLB declared length {} does not match actual buffer length {}",
+                    declared_total,
+                    bytes.len()
+                ),
+            });
+        }
+
+        let mut offset: usize = 12;
+        let mut json_chunk: Option<&[u8]> = None;
+        let mut bin_chunk: Option<&[u8]> = None;
+        let mut chunk_index: usize = 0;
+
+        while offset < bytes.len() {
+            if offset.checked_add(8).map_or(true, |end| end > bytes.len()) {
+                return Err(InspectorError::CorruptChunkBounds {
+                    detail: format!("truncated chunk header at byte offset {}", offset),
+                });
+            }
+
+            let chunk_len = u32::from_le_bytes([
+                bytes[offset],
+                bytes[offset + 1],
+                bytes[offset + 2],
+                bytes[offset + 3],
+            ]) as usize;
+            let chunk_type = u32::from_le_bytes([
+                bytes[offset + 4],
+                bytes[offset + 5],
+                bytes[offset + 6],
+                bytes[offset + 7],
+            ]);
+
+            if chunk_len % 4 != 0 {
+                return Err(InspectorError::CorruptChunkBounds {
+                    detail: format!(
+                        "chunk {} length {} is not 4-byte aligned",
+                        chunk_index, chunk_len
+                    ),
+                });
+            }
+
+            let data_start = offset + 8;
+            let data_end = data_start
+                .checked_add(chunk_len)
+                .ok_or_else(|| InspectorError::CorruptChunkBounds {
+                    detail: "chunk length integer overflow".into(),
+                })?;
+
+            if data_end > bytes.len() {
+                return Err(InspectorError::CorruptChunkBounds {
+                    detail: format!(
+                        "chunk {} extends to {} beyond file length {}",
+                        chunk_index,
+                        data_end,
+                        bytes.len()
+                    ),
+                });
+            }
+
+            let data = &bytes[data_start..data_end];
+            if chunk_index == 0 {
+                if chunk_type != GLB_CHUNK_JSON {
+                    return Err(InspectorError::CorruptChunkBounds {
+                        detail: format!(
+                            "first GLB chunk must be JSON (0x4E4F534A), found 0x{:08X}",
+                            chunk_type
+                        ),
+                    });
+                }
+                json_chunk = Some(data);
+            } else if chunk_type == GLB_CHUNK_BIN && bin_chunk.is_none() {
+                bin_chunk = Some(data);
+            }
+
+            offset = data_end;
+            chunk_index += 1;
+        }
+
+        let json = json_chunk.ok_or_else(|| InspectorError::CorruptChunkBounds {
+            detail: "GLB is missing mandatory JSON chunk".into(),
+        })?;
+        return Ok((json, bin_chunk));
+    }
+
+    // Standalone `.gltf` JSON check (leading ASCII whitespace followed by '{')
+    if let Some(&first_non_ws) = bytes.iter().find(|b| !b.is_ascii_whitespace()) {
+        if first_non_ws == b'{' {
+            return Ok((bytes, None));
+        }
+    }
+
+    Err(InspectorError::InvalidMagic)
+}
+
+/// Validates that no buffer or image URI references external network or local filesystem paths.
+fn reject_external_uri(uri: &str) -> Result<(), InspectorError> {
+    let trimmed = uri.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        return Ok(());
+    }
+    Err(InspectorError::ExternalUriForbidden(trimmed.to_string()))
+}
+
+/// Lightweight image header dimension & GPU bytes-per-pixel reader supporting
+/// PNG, JPEG, WebP, and KTX2 without requiring heavy full-image decoding in WASM.
+fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
+    // 1. PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24)
+    if data.len() >= 26
+        && &data[0..8] == b"\x89PNG\r\n\x1a\n"
+        && &data[12..16] == b"IHDR"
+    {
+        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        let color_type = data[25];
+        // GPU uploads RGB/RGBA as 4 bytes/pixel; single-channel grayscale as 1 bpp.
+        let bpp = match color_type {
+            0 => 1,
+            4 => 2,
+            _ => 4,
+        };
+        return Some((w, h, bpp));
+    }
+
+    // 2. KTX2: 12-byte identifier, pixelWidth @ 20..24 LE, pixelHeight @ 24..28 LE
+    if data.len() >= 28
+        && &data[0..12] == b"\xABKTX 20\xBB\r\n\x1A\n"
+    {
+        let w = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
+        let h = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
+        // GPU block-compressed KTX2 (UASTC/ETC1S) averages ~1 byte/pixel in VRAM
+        return Some((w, h, 1));
+    }
+
+    // 3. JPEG: SOI (FF D8) followed by SOF0/SOF1/SOF2 marker
+    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
+        let mut i = 2;
+        while i + 4 < data.len() {
+            if data[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            while i < data.len() && data[i] == 0xFF {
+                i += 1;
+            }
+            if i >= data.len() {
+                break;
+            }
+            let marker = data[i];
+            i += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                break;
+            }
+            if i + 2 > data.len() {
+                break;
+            }
+            let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+            if matches!(marker, 0xC0 | 0xC1 | 0xC2) && i + 7 <= data.len() {
+                let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
+                let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+                return Some((w, h, 4));
+            }
+            if seg_len < 2 {
+                break;
+            }
+            i = i.saturating_add(seg_len);
+        }
+    }
+
+    // 4. WebP: RIFF....WEBP (VP8X / VP8L / VP8 )
+    if data.len() >= 30 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        if &data[12..16] == b"VP8X" {
+            let w = 1 + (data[24] as u32 | ((data[25] as u32) << 8) | ((data[26] as u32) << 16));
+            let h = 1 + (data[27] as u32 | ((data[28] as u32) << 8) | ((data[29] as u32) << 16));
+            return Some((w, h, 4));
+        }
+        if &data[12..16] == b"VP8 " && &data[23..26] == b"\x9d\x01\x2a" {
+            let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3FFF) as u32;
+            return Some((w, h, 4));
+        }
+    }
+
+    None
+}
+
+/// Decodes a base64 `data:` URI payload (first 64 KiB max) for embedded glTF images.
+fn decode_data_uri_bytes(uri: &str) -> Option<Vec<u8>> {
+    let comma = uri.find(',')?;
+    let header = &uri[..comma];
+    if !header.to_ascii_lowercase().contains(";base64") {
+        return None;
+    }
+    let b64 = &uri[comma + 1..];
+    let mut out = Vec::with_capacity((b64.len() / 4) * 3);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+
+    for b in b64.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
+            _ => return None,
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+            if out.len() >= 65_536 {
+                break;
+            }
+        }
+    }
+    Some(out)
+}
+
+fn triangles_for_primitive(mode: Mode, element_count: u64) -> u64 {
+    match mode {
+        Mode::Triangles => element_count / 3,
+        Mode::TriangleStrip | Mode::TriangleFan => element_count.saturating_sub(2),
+        Mode::Points | Mode::Lines | Mode::LineLoop | Mode::LineStrip => 0,
+    }
+}
+
+/// Evaluates asset metrics against a [`TechnicalBudgetSpec`], returning
+/// `(BudgetStatus, warnings)`.
+fn evaluate_budget(
+    triangle_count: u64,
+    estimated_vram_mb: f64,
+    draw_calls: u32,
+    max_texture_dimension: u32,
+    budget: &TechnicalBudgetSpec,
+) -> (BudgetStatus, Vec<String>) {
+    let mut exceeded = false;
+    let mut warning = false;
+    let mut warnings = Vec::new();
+
+    // 1. Triangle budget
+    let max_poly = budget.max_poly_budget as u64;
+    if triangle_count > max_poly {
+        exceeded = true;
+        warnings.push(format!(
+            "triangle_count ({}) exceeds max_poly_budget ({})",
+            triangle_count, max_poly
+        ));
+    } else if (triangle_count as f64) >= (max_poly as f64) * 0.80 {
+        warning = true;
+        warnings.push(format!(
+            "triangle_count ({}) is >= 80% of max_poly_budget ({})",
+            triangle_count, max_poly
+        ));
+    }
+
+    // 2. VRAM budget
+    let max_vram = budget.max_vram_mb as f64;
+    if estimated_vram_mb > max_vram {
+        exceeded = true;
+        warnings.push(format!(
+            "estimated_vram_mb ({:.2} MB) exceeds max_vram_mb ({} MB)",
+            estimated_vram_mb, budget.max_vram_mb
+        ));
+    } else if estimated_vram_mb >= max_vram * 0.80 {
+        warning = true;
+        warnings.push(format!(
+            "estimated_vram_mb ({:.2} MB) is >= 80% of max_vram_mb ({} MB)",
+            estimated_vram_mb, budget.max_vram_mb
+        ));
+    }
+
+    // 3. Draw calls budget
+    if draw_calls > budget.max_draw_calls {
+        exceeded = true;
+        warnings.push(format!(
+            "draw_calls ({}) exceeds max_draw_calls ({})",
+            draw_calls, budget.max_draw_calls
+        ));
+    } else if (draw_calls as f64) >= (budget.max_draw_calls as f64) * 0.80 {
+        warning = true;
+        warnings.push(format!(
+            "draw_calls ({}) is >= 80% of max_draw_calls ({})",
+            draw_calls, budget.max_draw_calls
+        ));
+    }
+
+    // 4. Max texture resolution
+    if max_texture_dimension > budget.max_texture_res {
+        exceeded = true;
+        warnings.push(format!(
+            "max_texture_dimension ({}px) exceeds max_texture_res ({}px)",
+            max_texture_dimension, budget.max_texture_res
+        ));
+    } else if max_texture_dimension > 0
+        && (max_texture_dimension as f64) >= (budget.max_texture_res as f64) * 0.80
+        && max_texture_dimension < budget.max_texture_res
+    {
+        warning = true;
+        warnings.push(format!(
+            "max_texture_dimension ({}px) is >= 80% of max_texture_res ({}px)",
+            max_texture_dimension, budget.max_texture_res
+        ));
+    }
+
+    let status = if exceeded {
+        BudgetStatus::Exceeded
+    } else if warning {
+        BudgetStatus::Warning
+    } else {
+        BudgetStatus::Passed
+    };
+
+    (status, warnings)
+}
+
+/// Inspects raw `.glb` or `.gltf` bytes, enforcing container security checks,
+/// computing geometry/texture/VRAM telemetry, full-file SHA-256, compression
+/// recommendation, and budget evaluation.
+pub fn inspect_asset(
+    bytes: &[u8],
+    budget: Option<&TechnicalBudgetSpec>,
+) -> Result<PreFlightAuditReport, InspectorError> {
+    let (json_bytes, bin_chunk) = extract_gltf_payloads(bytes)?;
+
+    let gltf_doc = gltf::Gltf::from_slice(json_bytes)
+        .map_err(|e| InspectorError::GltfParseError(e.to_string()))?;
+
+    // Verify glTF 2.0 version
+    let version_str = gltf_doc.as_json().asset.version.trim();
+    if !version_str.starts_with("2.") {
+        let major = version_str
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0);
+        return Err(InspectorError::UnsupportedGltfVersion(major));
+    }
+
+    // Security gate: reject external URIs (`file://`, `http://`, `https://`, relative paths)
+    for buffer in gltf_doc.buffers() {
+        if let gltf::buffer::Source::Uri(uri) = buffer.source() {
+            reject_external_uri(uri)?;
+        }
+    }
+    for image in gltf_doc.images() {
+        if let gltf::image::Source::Uri { uri, .. } = image.source() {
+            reject_external_uri(uri)?;
+        }
+    }
+
+    // Full-file SHA-256
+    let sha256_hash = hex::encode(Sha256::digest(bytes));
+
+    // Collect mesh instances (respecting scene graph instancing when nodes exist)
+    let mut mesh_indices: Vec<usize> = gltf_doc
+        .nodes()
+        .filter_map(|n| n.mesh().map(|m| m.index()))
+        .collect();
+    if mesh_indices.is_empty() {
+        mesh_indices = gltf_doc.meshes().map(|m| m.index()).collect();
+    }
+
+    let meshes: Vec<gltf::Mesh<'_>> = gltf_doc.meshes().collect();
+
+    let mut triangle_count: u64 = 0;
+    let mut vertex_count: u64 = 0;
+    let mut draw_calls: u32 = 0;
+    let mut has_skinning = gltf_doc.skins().next().is_some();
+    let mut has_morph_targets = false;
+
+    // Deduplicated geometry (vertex + index) buffer regions for VRAM sum
+    let mut seen_geo_regions: HashSet<(usize, usize, usize)> = HashSet::new();
+    let mut geo_vram_bytes: u64 = 0;
+
+    for mesh_idx in mesh_indices {
+        if let Some(mesh) = meshes.get(mesh_idx) {
+            for primitive in mesh.primitives() {
+                draw_calls = draw_calls.saturating_add(1);
+
+                let pos_count = primitive
+                    .get(&Semantic::Positions)
+                    .map(|acc| acc.count() as u64)
+                    .unwrap_or(0);
+                vertex_count = vertex_count.saturating_add(pos_count);
+
+                let element_count = primitive
+                    .indices()
+                    .map(|acc| acc.count() as u64)
+                    .unwrap_or(pos_count);
+                triangle_count =
+                    triangle_count.saturating_add(triangles_for_primitive(primitive.mode(), element_count));
+
+                if primitive.morph_targets().next().is_some() {
+                    has_morph_targets = true;
+                }
+
+                // Track index buffer bytes
+                if let Some(idx_acc) = primitive.indices() {
+                    if let Some(view) = idx_acc.view() {
+                        let byte_len = idx_acc.count() * idx_acc.size();
+                        let key = (view.index(), idx_acc.offset(), byte_len);
+                        if seen_geo_regions.insert(key) {
+                            geo_vram_bytes = geo_vram_bytes.saturating_add(byte_len as u64);
+                        }
+                    }
+                }
+
+                // Track vertex attribute buffer bytes + skinning semantics
+                for (semantic, acc) in primitive.attributes() {
+                    if matches!(semantic, Semantic::Joints(_) | Semantic::Weights(_)) {
+                        has_skinning = true;
+                    }
+                    if let Some(view) = acc.view() {
+                        let byte_len = acc.count() * acc.size();
+                        let key = (view.index(), acc.offset(), byte_len);
+                        if seen_geo_regions.insert(key) {
+                            geo_vram_bytes = geo_vram_bytes.saturating_add(byte_len as u64);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Texture dimensions & mipmapped GPU VRAM heuristic: sum(w * h * bpp * 1.33)
+    let mut max_texture_dimension: u32 = 0;
+    let mut texture_vram_bytes: u64 = 0;
+
+    for image in gltf_doc.images() {
+        let dims = match image.source() {
+            gltf::image::Source::View { view, .. } => {
+                if let Some(bin) = bin_chunk {
+                    let start = view.offset();
+                    let end = start.saturating_add(view.length());
+                    if end <= bin.len() {
+                        inspect_image_header(&bin[start..end])
+                    } else {
+                        return Err(InspectorError::CorruptChunkBounds {
+                            detail: format!(
+                                "image bufferView {}..{} exceeds BIN chunk length {}",
+                                start,
+                                end,
+                                bin.len()
+                            ),
+                        });
+                    }
+                } else {
+                    None
+                }
+            }
+            gltf::image::Source::Uri { uri, .. } => decode_data_uri_bytes(uri)
+                .as_deref()
+                .and_then(inspect_image_header),
+        };
+
+        if let Some((w, h, bpp)) = dims {
+            max_texture_dimension = max_texture_dimension.max(w.max(h));
+            let est = ((w as f64) * (h as f64) * (bpp as f64) * MIPMAP_VRAM_FACTOR).round() as u64;
+            texture_vram_bytes = texture_vram_bytes.saturating_add(est);
+        }
+    }
+
+    let estimated_vram_bytes = texture_vram_bytes.saturating_add(geo_vram_bytes);
+    let estimated_vram_mb =
+        ((estimated_vram_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
+
+    let recommended_compression = if has_skinning || has_morph_targets {
+        CompressionRecommendation::MeshoptGlb
+    } else if triangle_count > DRACO_TRIANGLE_THRESHOLD {
+        CompressionRecommendation::DracoGlb
+    } else {
+        CompressionRecommendation::None
+    };
+
+    let active_budget = budget.unwrap_or(&DEFAULT_BUDGET);
+    let (budget_status, warnings) = evaluate_budget(
+        triangle_count,
+        estimated_vram_mb,
+        draw_calls,
+        max_texture_dimension,
+        active_budget,
+    );
+
+    Ok(PreFlightAuditReport {
+        byte_length: bytes.len() as u64,
+        triangle_count,
+        vertex_count,
+        draw_calls,
+        material_count: gltf_doc.materials().len() as u32,
+        texture_count: gltf_doc.textures().len() as u32,
+        max_texture_dimension,
+        has_skinning,
+        has_morph_targets,
+        estimated_vram_bytes,
+        estimated_vram_mb,
+        sha256_hash,
+        recommended_compression,
+        budget_status,
+        warnings,
+    })
+}
+
+/// WebAssembly entrypoint invoked from the browser Web Worker.
+///
+/// Accepts raw `.glb`/`.gltf` bytes (`Uint8Array`) and an optional JSON-encoded
+/// `TechnicalBudgetSpec`, returning a JS object matching `PreFlightAuditReport`.
+#[wasm_bindgen]
+pub fn inspect_glb_wasm(bytes: &[u8], budget_json: Option<String>) -> Result<JsValue, JsValue> {
+    let parsed_budget: Option<TechnicalBudgetSpec> = match budget_json {
+        Some(raw) if !raw.trim().is_empty() => Some(
+            serde_json::from_str(&raw)
+                .map_err(|e| JsValue::from_str(&format!("invalid budget JSON: {}", e)))?,
+        ),
+        _ => None,
+    };
+
+    let report = inspect_asset(bytes, parsed_budget.as_ref())
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
+
+    serde_wasm_bindgen::to_value(&report)
+        .map_err(|e| JsValue::from_str(&format!("failed to serialize audit report: {}", e)))
+}

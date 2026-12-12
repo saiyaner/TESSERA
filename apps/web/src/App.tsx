@@ -1,0 +1,185 @@
+import { useEffect } from "react";
+import { X } from "lucide-react";
+import { DesignSystemSheet } from "./components/DesignSystemSheet";
+import { AuthTenantPage } from "./features/auth/AuthTenantPage";
+import { LoginPage } from "./features/auth/LoginPage";
+import { RegisterPage } from "./features/auth/RegisterPage";
+import { SecurityOfflinePage } from "./features/auth/SecurityOfflinePage";
+import { CatalogDashboardPage } from "./features/dashboard/CatalogDashboardPage";
+import { DashboardShell } from "./features/dashboard/DashboardShell";
+import { OnboardingWizardPage } from "./features/dashboard/OnboardingWizardPage";
+import { AuditLedgerPage } from "./features/governance/AuditLedgerPage";
+import { ReleaseSignOffPage } from "./features/governance/ReleaseSignOffPage";
+import { TeamRbacGuestPage } from "./features/governance/TeamRbacGuestPage";
+import { WorkerArtifactsPage } from "./features/governance/WorkerArtifactsPage";
+import { LandingPage } from "./features/landing/LandingPage";
+import { AssetUploadPage } from "./features/studio/AssetUploadPage";
+import { BranchLineagePage } from "./features/studio/BranchLineagePage";
+import { BranchMergePage } from "./features/studio/BranchMergePage";
+import { GuestReviewPage } from "./features/studio/GuestReviewPage";
+import { StudioEditorShell } from "./features/studio/StudioEditorShell";
+import { StudioWorkspacePage } from "./features/studio/StudioWorkspacePage";
+import { useAppRouter } from "./router/useAppRouter";
+import { useStudioStore } from "./store/useStudioStore";
+
+export default function App() {
+  const { pathname, route, navigate } = useAppRouter();
+  const {
+    currentUser,
+    activeSceneId,
+    setActiveSceneId,
+    studioViewportMode,
+    toastMessage,
+    clearToast,
+  } = useStudioStore();
+
+  // Auto-dismiss transient feedback toast
+  useEffect(() => {
+    if (!toastMessage) return;
+    const t = setTimeout(() => clearToast(), 3600);
+    return () => clearTimeout(t);
+  }, [toastMessage, clearToast]);
+
+  // Route Guards:
+  // 1. Protected routes require authentication -> redirect to /login?next=...
+  // 2. Auth pages (/login, /register) redirect already signed-in users -> /dashboard
+  useEffect(() => {
+    const isProtected = route.kind === "dashboard" || route.kind === "studio";
+    if (isProtected && !currentUser) {
+      navigate(`/login?next=${encodeURIComponent(pathname)}`, true);
+      return;
+    }
+    if ((route.kind === "login" || route.kind === "register") && currentUser) {
+      navigate("/dashboard", true);
+    }
+  }, [route.kind, currentUser, pathname, navigate]);
+
+  // Keep activeSceneId synchronized with /studio/:sceneId URL
+  useEffect(() => {
+    if (route.kind === "studio" && route.sceneId && route.sceneId !== activeSceneId) {
+      setActiveSceneId(route.sceneId);
+    }
+  }, [route, activeSceneId, setActiveSceneId]);
+
+  const renderToast = () =>
+    toastMessage ? (
+      <div className="fixed right-4 bottom-4 z-50 flex max-w-md items-center gap-3 rounded-[6px] border border-[#323238] bg-[#161619] px-3.5 py-2.5 font-telemetry text-[11px] text-[#EDEDEC] shadow-2xl">
+        <span className="h-2 w-2 shrink-0 rounded-full bg-[#34D399]" />
+        <span>{toastMessage}</span>
+        <button
+          type="button"
+          onClick={clearToast}
+          aria-label="Dismiss Notification"
+          className="text-[#5C5C64] hover:text-[#EDEDEC]"
+        >
+          <X className="h-3.5 w-3.5" />
+        </button>
+      </div>
+    ) : null;
+
+  // Public Routes
+  if (route.kind === "landing") {
+    return (
+      <>
+        <LandingPage />
+        {renderToast()}
+      </>
+    );
+  }
+
+  if (route.kind === "login") {
+    return (
+      <>
+        <LoginPage />
+        {renderToast()}
+      </>
+    );
+  }
+
+  if (route.kind === "register") {
+    return (
+      <>
+        <RegisterPage />
+        {renderToast()}
+      </>
+    );
+  }
+
+  if (route.kind === "guest-preview") {
+    return (
+      <div className="h-screen w-screen overflow-hidden bg-[#111113] text-[#EDEDEC]">
+        <GuestReviewPage />
+        {renderToast()}
+      </div>
+    );
+  }
+
+  // While redirecting unauthenticated user away from protected routes
+  if (!currentUser) {
+    return <LoginPage />;
+  }
+
+  // Protected Figma-Style Account Dashboard (`/dashboard/*`)
+  if (route.kind === "dashboard") {
+    const renderDashboardBody = () => {
+      switch (route.section) {
+        case "recents":
+          return <CatalogDashboardPage mode="recents" />;
+        case "scenes":
+          return <CatalogDashboardPage mode="scenes" />;
+        case "new-scene":
+          return <OnboardingWizardPage />;
+        case "upload":
+          return <AssetUploadPage />;
+        case "team":
+          return <TeamRbacGuestPage />;
+        case "releases":
+          return <ReleaseSignOffPage />;
+        case "workers":
+          return <WorkerArtifactsPage />;
+        case "audit":
+          return <AuditLedgerPage />;
+        case "account":
+          return <SecurityOfflinePage />;
+        case "tenants":
+          return <AuthTenantPage />;
+        case "design-system":
+          return <DesignSystemSheet />;
+      }
+    };
+
+    return (
+      <>
+        <DashboardShell section={route.section}>{renderDashboardBody()}</DashboardShell>
+        {renderToast()}
+      </>
+    );
+  }
+
+  // Protected Figma-Style 3D Studio Editor (`/studio/:sceneId/*`)
+  const renderStudioBody = () => {
+    switch (route.section) {
+      case "viewport":
+        return <StudioWorkspacePage forcedMode={studioViewportMode} />;
+      case "upload":
+        return <AssetUploadPage />;
+      case "branches":
+        return <BranchLineagePage />;
+      case "merge":
+        return <BranchMergePage />;
+      case "release":
+        return <ReleaseSignOffPage />;
+      case "share":
+        return <TeamRbacGuestPage />;
+    }
+  };
+
+  return (
+    <>
+      <StudioEditorShell sceneId={route.sceneId} section={route.section}>
+        {renderStudioBody()}
+      </StudioEditorShell>
+      {renderToast()}
+    </>
+  );
+}

@@ -1,0 +1,29 @@
+[package]
+name = "asset-worker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "TESSERA v3.1 out-of-process lease-monitored 3D asset processing, outbox relay, lock reaper, and WORM audit worker."
+
+[dependencies]
+shared-protocol.workspace = true
+tokio.workspace = true
+sqlx.workspace = true
+redis.workspace = true
+reqwest.workspace = true
+gltf.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+hex.workspace = true
+base64.workspace = true
+ed25519-dalek.workspace = true
+rand.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

@@ -1,0 +1,87 @@
+//! Structured JSON `tracing` and W3C `traceparent` OpenTelemetry propagation middleware.
+
+use axum::extract::Request;
+use axum::http::header::HeaderName;
+use axum::http::HeaderValue;
+use axum::middleware::Next;
+use axum::response::Response;
+use rand::rngs::OsRng;
+use rand::RngCore;
+use tracing::Instrument;
+use tracing_subscriber::EnvFilter;
+
+pub const TRACEPARENT_HEADER: &str = "traceparent";
+
+/// Initializes structured JSON logging compatible with OpenTelemetry log collectors.
+pub fn init_json_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .json()
+        .with_current_span(true)
+        .with_span_list(true)
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("info,sync_server=debug")),
+        )
+        .try_init();
+}
+
+/// Parses a W3C `traceparent` header (`00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>`)
+/// or synthesizes a fresh 128-bit `trace_id` and 64-bit `span_id`.
+pub fn extract_or_generate_trace_context(raw: Option<&str>) -> (String, String, String) {
+    if let Some(val) = raw {
+        let parts: Vec<&str> = val.trim().split('-').collect();
+        if parts.len() == 4
+            && parts[0] == "00"
+            && parts[1].len() == 32
+            && parts[2].len() == 16
+            && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
+            && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            let mut span_bytes = [0u8; 8];
+            OsRng.fill_bytes(&mut span_bytes);
+            let span_id = hex::encode(span_bytes);
+            let trace_id = parts[1].to_ascii_lowercase();
+            let traceparent = format!("00-{trace_id}-{span_id}-{}", parts[3]);
+            return (trace_id, span_id, traceparent);
+        }
+    }
+
+    let mut trace_bytes = [0u8; 16];
+    let mut span_bytes = [0u8; 8];
+    OsRng.fill_bytes(&mut trace_bytes);
+    OsRng.fill_bytes(&mut span_bytes);
+    let trace_id = hex::encode(trace_bytes);
+    let span_id = hex::encode(span_bytes);
+    let traceparent = format!("00-{trace_id}-{span_id}-01");
+    (trace_id, span_id, traceparent)
+}
+
+/// Axum middleware propagating W3C `traceparent` into structured JSON tracing spans
+/// and response headers.
+pub async fn traceparent_middleware(req: Request, next: Next) -> Response {
+    let incoming = req
+        .headers()
+        .get(TRACEPARENT_HEADER)
+        .and_then(|v| v.to_str().ok());
+    let (trace_id, span_id, traceparent) = extract_or_generate_trace_context(incoming);
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    let span = tracing::info_span!(
+        "http_request",
+        trace_id = %trace_id,
+        span_id = %span_id,
+        traceparent = %traceparent,
+        http.method = %method,
+        http.route = %path
+    );
+
+    let mut response = next.run(req).instrument(span).await;
+    if let Ok(hv) = HeaderValue::from_str(&traceparent) {
+        response
+            .headers_mut()
+            .insert(HeaderName::from_static(TRACEPARENT_HEADER), hv);
+    }
+    response
+}

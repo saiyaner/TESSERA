@@ -1,0 +1,490 @@
+//! TESSERA v3.1 Binary WebSocket Wire Protocol & 12 Spatial Collaboration Events.
+//!
+//! ## Wire Layout (Big-Endian, Fixed Header + Variable Payload, Hard Cap = 256 KiB)
+//!
+//! | Offset | Size | Field              | Notes                                        |
+//! |--------|------|--------------------|----------------------------------------------|
+//! | `0..2` | 2 B  | `magic`            | `0x5453` (`"TS"`)                            |
+//! | `2`    | 1 B  | `protocol_version` | `1`                                          |
+//! | `3`    | 1 B  | `flags`            | `RELIABLE=1<<0`, `EPHEMERAL=1<<1`, `ACK=1<<2`|
+//! | `4..6` | 2 B  | `message_type`     | `WsMessageType` discriminant (`u16`)         |
+//! | `6..10`| 4 B  | `payload_len`      | Byte length of `payload` (`u32`)             |
+//! |`10..18`| 8 B  | `message_id`       | Sender-monotonic frame ID (`u64`)            |
+//! |`18..26`| 8 B  | `correlation_id`   | Correlates ACKs / replies (`u64`)            |
+//! |`26..34`| 8 B  | `branch_sequence`  | Authoritative branch seq (`0` for ephemeral) |
+//!
+//! Total exact Big-Endian wire header size = `2 + 1 + 1 + 2 + 4 + 8 + 8 + 8 = 34` bytes.
+//! Total frame size (`FRAME_HEADER_BYTES + payload.len()`) is strictly capped at
+//! `MAX_FRAME_BYTES = 262_144` bytes (256 KiB).
+
+use crate::rest::{AnnotationSeverity, ArtifactType, MergeStatus, ReviewStatus, Vec3};
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+use tsify::Tsify;
+use uuid::Uuid;
+
+/// Fixed magic bytes at the start of every binary WebSocket frame (`"TS"` = `0x5453`).
+pub const PROTOCOL_MAGIC: u16 = 0x5453;
+
+/// Current binary WebSocket protocol version.
+pub const PROTOCOL_VERSION: u8 = 1;
+
+/// Exact Big-Endian wire header size in bytes (`2 + 1 + 1 + 2 + 4 + 8 + 8 + 8 = 34`).
+pub const FRAME_HEADER_BYTES: usize = 34;
+
+/// Hard maximum total frame size (header + payload) = 256 KiB.
+pub const MAX_FRAME_BYTES: usize = 256 * 1024;
+
+/// Bit flags controlling delivery semantics for each WebSocket frame.
+pub mod frame_flags {
+    pub const RELIABLE: u8 = 1 << 0;
+    pub const EPHEMERAL: u8 = 1 << 1;
+    pub const ACK_REQUIRED: u8 = 1 << 2;
+    pub const KNOWN_MASK: u8 = RELIABLE | EPHEMERAL | ACK_REQUIRED;
+}
+
+/// Binary WebSocket framing and validation errors.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ProtocolError {
+    #[error("frame too short: expected at least {expected} header bytes, got {actual}")]
+    FrameTooShort { expected: usize, actual: usize },
+
+    #[error("frame exceeds 256 KiB hard cap: {size} bytes > {max} bytes")]
+    FrameTooLarge { size: usize, max: usize },
+
+    #[error("invalid protocol magic: 0x{0:04X} (expected 0x5453)")]
+    InvalidMagic(u16),
+
+    #[error("unsupported protocol version: {0} (expected 1)")]
+    UnsupportedVersion(u8),
+
+    #[error("invalid frame flags: 0x{0:02X}")]
+    InvalidFlags(u8),
+
+    #[error("unknown WebSocket message_type discriminant: {0}")]
+    UnknownMessageType(u16),
+
+    #[error("payload length mismatch: header declared {declared} bytes, actual buffer has {actual}")]
+    PayloadLengthMismatch { declared: usize, actual: usize },
+}
+
+/// Discriminant table for binary WebSocket messages (`u16` Big-Endian).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Tsify)]
+#[repr(u16)]
+pub enum WsMessageType {
+    // 12 Domain Broadcast & Collaboration Events
+    UserJoined = 1,
+    UserLeft = 2,
+    CursorMovement = 3,
+    CrdtUpdate = 4,
+    NodeLockAcquired = 5,
+    NodeLockRenewed = 6,
+    NodeLockReleased = 7,
+    NodeLockExpired = 8,
+    AssetProcessingCompleted = 9,
+    BranchUpdated = 10,
+    MergeStatusChanged = 11,
+    ReviewNotification = 12,
+
+    // Client Control, Sync Catch-Up & Ack Frames
+    ReplayFromSequence = 100,
+    AcquireNodeLock = 101,
+    RenewNodeLock = 102,
+    ReleaseNodeLock = 103,
+    FrameAck = 104,
+    ProtocolErrorNotice = 105,
+}
+
+impl TryFrom<u16> for WsMessageType {
+    type Error = ProtocolError;
+
+    fn try_from(value: u16) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::UserJoined),
+            2 => Ok(Self::UserLeft),
+            3 => Ok(Self::CursorMovement),
+            4 => Ok(Self::CrdtUpdate),
+            5 => Ok(Self::NodeLockAcquired),
+            6 => Ok(Self::NodeLockRenewed),
+            7 => Ok(Self::NodeLockReleased),
+            8 => Ok(Self::NodeLockExpired),
+            9 => Ok(Self::AssetProcessingCompleted),
+            10 => Ok(Self::BranchUpdated),
+            11 => Ok(Self::MergeStatusChanged),
+            12 => Ok(Self::ReviewNotification),
+            100 => Ok(Self::ReplayFromSequence),
+            101 => Ok(Self::AcquireNodeLock),
+            102 => Ok(Self::RenewNodeLock),
+            103 => Ok(Self::ReleaseNodeLock),
+            104 => Ok(Self::FrameAck),
+            105 => Ok(Self::ProtocolErrorNotice),
+            other => Err(ProtocolError::UnknownMessageType(other)),
+        }
+    }
+}
+
+/// Fixed Big-Endian header prefixing every binary WebSocket frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct WsFrameHeader {
+    pub magic: u16,
+    pub protocol_version: u8,
+    pub flags: u8,
+    pub message_type: WsMessageType,
+    pub payload_len: u32,
+    pub message_id: u64,
+    pub correlation_id: u64,
+    pub branch_sequence: u64,
+}
+
+/// Complete binary WebSocket frame (`header` + `payload`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WsFrame {
+    pub header: WsFrameHeader,
+    pub payload: Vec<u8>,
+}
+
+impl WsFrame {
+    /// Constructs a durable (`RELIABLE`) frame with strict size validation.
+    pub fn new_reliable(
+        message_type: WsMessageType,
+        message_id: u64,
+        correlation_id: u64,
+        branch_sequence: u64,
+        payload: Vec<u8>,
+        ack_required: bool,
+    ) -> Result<Self, ProtocolError> {
+        let total = FRAME_HEADER_BYTES.saturating_add(payload.len());
+        if total > MAX_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge {
+                size: total,
+                max: MAX_FRAME_BYTES,
+            });
+        }
+        let mut flags = frame_flags::RELIABLE;
+        if ack_required {
+            flags |= frame_flags::ACK_REQUIRED;
+        }
+        Ok(Self {
+            header: WsFrameHeader {
+                magic: PROTOCOL_MAGIC,
+                protocol_version: PROTOCOL_VERSION,
+                flags,
+                message_type,
+                payload_len: payload.len() as u32,
+                message_id,
+                correlation_id,
+                branch_sequence,
+            },
+            payload,
+        })
+    }
+
+    /// Constructs a best-effort (`EPHEMERAL`) frame (e.g. 30–60 Hz `CursorMovement`).
+    pub fn new_ephemeral(
+        message_type: WsMessageType,
+        message_id: u64,
+        correlation_id: u64,
+        payload: Vec<u8>,
+    ) -> Result<Self, ProtocolError> {
+        let total = FRAME_HEADER_BYTES.saturating_add(payload.len());
+        if total > MAX_FRAME_BYTES {
+            return Err(ProtocolError::FrameTooLarge {
+                size: total,
+                max: MAX_FRAME_BYTES,
+            });
+        }
+        Ok(Self {
+            header: WsFrameHeader {
+                magic: PROTOCOL_MAGIC,
+                protocol_version: PROTOCOL_VERSION,
+                flags: frame_flags::EPHEMERAL,
+                message_type,
+                payload_len: payload.len() as u32,
+                message_id,
+                correlation_id,
+                branch_sequence: 0,
+            },
+            payload,
+        })
+    }
+}
+
+fn validate_flags(flags: u8) -> Result<(), ProtocolError> {
+    if (flags & !frame_flags::KNOWN_MASK) != 0 {
+        return Err(ProtocolError::InvalidFlags(flags));
+    }
+    let is_reliable = (flags & frame_flags::RELIABLE) != 0;
+    let is_ephemeral = (flags & frame_flags::EPHEMERAL) != 0;
+    if is_reliable && is_ephemeral {
+        return Err(ProtocolError::InvalidFlags(flags));
+    }
+    Ok(())
+}
+
+/// Encodes a `WsFrame` into Big-Endian wire bytes while enforcing protocol invariants
+/// and the hard `256 KiB` maximum frame cap.
+pub fn encode_frame(frame: &WsFrame) -> Result<Vec<u8>, ProtocolError> {
+    let h = &frame.header;
+    if h.magic != PROTOCOL_MAGIC {
+        return Err(ProtocolError::InvalidMagic(h.magic));
+    }
+    if h.protocol_version != PROTOCOL_VERSION {
+        return Err(ProtocolError::UnsupportedVersion(h.protocol_version));
+    }
+    validate_flags(h.flags)?;
+
+    let declared = h.payload_len as usize;
+    if declared != frame.payload.len() {
+        return Err(ProtocolError::PayloadLengthMismatch {
+            declared,
+            actual: frame.payload.len(),
+        });
+    }
+
+    let total_len = FRAME_HEADER_BYTES.saturating_add(frame.payload.len());
+    if total_len > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            size: total_len,
+            max: MAX_FRAME_BYTES,
+        });
+    }
+
+    let mut buf = Vec::with_capacity(total_len);
+    buf.extend_from_slice(&h.magic.to_be_bytes());
+    buf.push(h.protocol_version);
+    buf.push(h.flags);
+    buf.extend_from_slice(&(h.message_type as u16).to_be_bytes());
+    buf.extend_from_slice(&h.payload_len.to_be_bytes());
+    buf.extend_from_slice(&h.message_id.to_be_bytes());
+    buf.extend_from_slice(&h.correlation_id.to_be_bytes());
+    buf.extend_from_slice(&h.branch_sequence.to_be_bytes());
+    buf.extend_from_slice(&frame.payload);
+    Ok(buf)
+}
+
+/// Decodes Big-Endian wire bytes into a validated `WsFrame`.
+pub fn decode_frame(bytes: &[u8]) -> Result<WsFrame, ProtocolError> {
+    if bytes.len() > MAX_FRAME_BYTES {
+        return Err(ProtocolError::FrameTooLarge {
+            size: bytes.len(),
+            max: MAX_FRAME_BYTES,
+        });
+    }
+    if bytes.len() < FRAME_HEADER_BYTES {
+        return Err(ProtocolError::FrameTooShort {
+            expected: FRAME_HEADER_BYTES,
+            actual: bytes.len(),
+        });
+    }
+
+    let magic = u16::from_be_bytes([bytes[0], bytes[1]]);
+    if magic != PROTOCOL_MAGIC {
+        return Err(ProtocolError::InvalidMagic(magic));
+    }
+
+    let protocol_version = bytes[2];
+    if protocol_version != PROTOCOL_VERSION {
+        return Err(ProtocolError::UnsupportedVersion(protocol_version));
+    }
+
+    let flags = bytes[3];
+    validate_flags(flags)?;
+
+    let raw_type = u16::from_be_bytes([bytes[4], bytes[5]]);
+    let message_type = WsMessageType::try_from(raw_type)?;
+
+    let payload_len = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
+    let message_id = u64::from_be_bytes(bytes[10..18].try_into().expect("8 bytes"));
+    let correlation_id = u64::from_be_bytes(bytes[18..26].try_into().expect("8 bytes"));
+    let branch_sequence = u64::from_be_bytes(bytes[26..34].try_into().expect("8 bytes"));
+
+    let actual_payload = &bytes[FRAME_HEADER_BYTES..];
+    if actual_payload.len() != payload_len as usize {
+        return Err(ProtocolError::PayloadLengthMismatch {
+            declared: payload_len as usize,
+            actual: actual_payload.len(),
+        });
+    }
+
+    Ok(WsFrame {
+        header: WsFrameHeader {
+            magic,
+            protocol_version,
+            flags,
+            message_type,
+            payload_len,
+            message_id,
+            correlation_id,
+            branch_sequence,
+        },
+        payload: actual_payload.to_vec(),
+    })
+}
+
+// =============================================================================
+// Exact-Match Lock Proof, Offline Replay & 12 WebSocket Event Contracts
+// =============================================================================
+
+/// Exact-match proof attached to durable CRDT mutations on locked scene nodes (`AC-01`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct NodeLockProof {
+    pub node_uuid_path: String,
+    pub fencing_token: u64,
+}
+
+/// Handshake catch-up request sent upon WebSocket reconnection (`FR-05` / `AC-08`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct ReplayFromSequence {
+    #[tsify(type = "string")]
+    pub branch_id: Uuid,
+    pub local_state_vector: Vec<u8>,
+    pub last_acked_branch_sequence: u64,
+}
+
+/// Client lock acquisition request with idempotency key `acquire_request_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct AcquireNodeLockRequest {
+    #[tsify(type = "string")]
+    pub branch_id: Uuid,
+    pub node_uuid_path: String,
+    #[tsify(type = "string")]
+    pub acquire_request_id: Uuid,
+}
+
+/// Client lock lease renewal request (sent every 5s while holding a gizmo).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct RenewNodeLockRequest {
+    #[tsify(type = "string")]
+    pub branch_id: Uuid,
+    pub node_uuid_path: String,
+    pub fencing_token: u64,
+}
+
+/// Explicit client lock release request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct ReleaseNodeLockRequest {
+    #[tsify(type = "string")]
+    pub branch_id: Uuid,
+    pub node_uuid_path: String,
+    pub fencing_token: u64,
+}
+
+/// Server acknowledgement for durable `RELIABLE | ACK_REQUIRED` frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct FrameAck {
+    pub acked_message_id: u64,
+    #[tsify(type = "string | null")]
+    pub client_op_id: Option<Uuid>,
+    pub branch_sequence: u64,
+    pub accepted: bool,
+    pub error_code: Option<String>,
+}
+
+/// All 12 canonical TESSERA v3.1 WebSocket events.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Tsify)]
+#[serde(tag = "event", content = "data")]
+pub enum WsEvent {
+    UserJoined {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        #[tsify(type = "string")]
+        user_id: Uuid,
+        #[tsify(type = "string")]
+        session_id: Uuid,
+        display_name: String,
+    },
+    UserLeft {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        #[tsify(type = "string")]
+        user_id: Uuid,
+        #[tsify(type = "string")]
+        session_id: Uuid,
+    },
+    CursorMovement {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        #[tsify(type = "string")]
+        user_id: Uuid,
+        #[tsify(type = "string")]
+        session_id: Uuid,
+        position: Vec3,
+        target: Vec3,
+    },
+    CrdtUpdate {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        #[tsify(type = "string")]
+        client_op_id: Uuid,
+        payload_hash: String,
+        update_bytes: Vec<u8>,
+        lock_proofs: Vec<NodeLockProof>,
+    },
+    NodeLockAcquired {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        node_uuid_path: String,
+        #[tsify(type = "string")]
+        holder_user_id: Uuid,
+        #[tsify(type = "string")]
+        holder_session_id: Uuid,
+        #[tsify(type = "string")]
+        acquire_request_id: Uuid,
+        fencing_token: u64,
+        expires_at_epoch_ms: u64,
+    },
+    NodeLockRenewed {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        node_uuid_path: String,
+        fencing_token: u64,
+        expires_at_epoch_ms: u64,
+    },
+    NodeLockReleased {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        node_uuid_path: String,
+        fencing_token: u64,
+    },
+    NodeLockExpired {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        node_uuid_path: String,
+        fencing_token: u64,
+    },
+    AssetProcessingCompleted {
+        #[tsify(type = "string")]
+        org_id: Uuid,
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        #[tsify(type = "string")]
+        asset_version_id: Uuid,
+        artifact_type: ArtifactType,
+        storage_key: String,
+        sha256_hash: String,
+    },
+    BranchUpdated {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        #[tsify(type = "string | null")]
+        head_snapshot_id: Option<Uuid>,
+        review_status: ReviewStatus,
+        is_release_locked: bool,
+    },
+    MergeStatusChanged {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        #[tsify(type = "string")]
+        merge_request_id: Uuid,
+        status: MergeStatus,
+        conflict_count: u32,
+    },
+    ReviewNotification {
+        #[tsify(type = "string")]
+        branch_id: Uuid,
+        #[tsify(type = "string")]
+        annotation_id: Uuid,
+        severity: AnnotationSeverity,
+        summary: String,
+    },
+}

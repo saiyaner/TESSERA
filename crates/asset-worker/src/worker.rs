@@ -1,0 +1,501 @@
+//! Lease-Monitored Worker Loop, Parallel 15s Heartbeat, Anti-Zombie Conditional
+//! Completion, and Job Reaper (`AC-04`).
+
+use crate::error::WorkerError;
+use crate::pipeline::artifacts::{
+    build_geometry_compressed_artifact, build_ktx2_pack_artifact, build_lod_manifests,
+    build_thumbnail_artifact, GeneratedArtifact,
+};
+use crate::pipeline::sanitizer::sanitize_glb_bytes;
+use crate::s3::WorkerS3Client;
+use chrono::{DateTime, Utc};
+use sqlx::postgres::PgPoolOptions;
+use sqlx::{Executor, PgPool, Postgres, Transaction};
+use std::time::Duration;
+use tokio::sync::oneshot;
+use tracing::Instrument;
+use uuid::Uuid;
+
+pub const WORKER_LEASE_SECONDS: i32 = 45;
+pub const WORKER_HEARTBEAT_SECONDS: u64 = 15;
+pub const JOB_REAPER_INTERVAL_SECONDS: u64 = 10;
+pub const WORKER_MAX_ATTEMPTS: i16 = 3;
+
+#[derive(Debug, Clone)]
+pub struct ClaimedJob {
+    pub job_id: Uuid,
+    pub org_id: Uuid,
+    pub scene_id: Uuid,
+    pub branch_id: Uuid,
+    pub asset_version_id: Uuid,
+    pub job_type: String,
+    pub attempt_count: i16,
+    pub max_attempts: i16,
+    pub worker_attempt_id: Uuid,
+    pub lease_expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReapedJob {
+    pub job_id: Uuid,
+    pub org_id: Uuid,
+    pub new_status: String,
+    pub attempt_count: i16,
+    pub next_retry_at: DateTime<Utc>,
+}
+
+/// Builds a `PgPool` connecting as non-superuser `tessera_worker_role` with
+/// `after_release("RESET ALL")` pool hygiene.
+pub async fn build_worker_pool(
+    worker_database_url: &str,
+    max_connections: u32,
+) -> Result<PgPool, WorkerError> {
+    let pool = PgPoolOptions::new()
+        .max_connections(max_connections)
+        .acquire_timeout(Duration::from_secs(10))
+        .after_release(|conn, _meta| {
+            Box::pin(async move {
+                conn.execute("RESET ALL").await?;
+                Ok(true)
+            })
+        })
+        .connect(worker_database_url)
+        .await?;
+
+    let (rolname, is_super, bypass_rls): (String, bool, bool) = sqlx::query_as(
+        "SELECT rolname, rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user",
+    )
+    .fetch_one(&pool)
+    .await?;
+
+    if is_super || bypass_rls {
+        return Err(WorkerError::UnsafeDbRole(format!(
+            "asset-worker refuses to run as privileged role '{rolname}' (rolsuper={is_super}, rolbypassrls={bypass_rls}); use WORKER_DATABASE_URL with tessera_worker_role"
+        )));
+    }
+    Ok(pool)
+}
+
+/// Begins a tenant-scoped transaction injecting `SET LOCAL app.current_org_id`
+/// so PostgreSQL `FORCE ROW LEVEL SECURITY` confines the worker to a single tenant.
+pub async fn begin_worker_org_tx(
+    pool: &PgPool,
+    org_id: Uuid,
+) -> Result<Transaction<'_, Postgres>, WorkerError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT set_config('app.current_org_id', $1, true)")
+        .bind(org_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
+/// Atomically claims the next runnable `QUEUED` job via `FOR UPDATE SKIP LOCKED`,
+/// allocating a brand-new `worker_attempt_id` and setting `lease_expires_at = NOW() + lease_seconds`.
+pub async fn claim_next_job(
+    pool: &PgPool,
+    worker_id: &str,
+    lease_seconds: i32,
+) -> Result<Option<ClaimedJob>, WorkerError> {
+    let row: Option<(
+        Uuid,
+        Uuid,
+        Uuid,
+        Uuid,
+        Uuid,
+        String,
+        i16,
+        i16,
+        Uuid,
+        DateTime<Utc>,
+    )> = sqlx::query_as(
+        "SELECT job_id, org_id, scene_id, branch_id, asset_version_id,
+                job_type::text, attempt_count, max_attempts,
+                worker_attempt_id, lease_expires_at
+         FROM fn_worker_claim_next_job($1, $2)",
+    )
+    .bind(worker_id)
+    .bind(lease_seconds)
+    .fetch_optional(pool)
+    .await?;
+
+    Ok(row.map(|r| ClaimedJob {
+        job_id: r.0,
+        org_id: r.1,
+        scene_id: r.2,
+        branch_id: r.3,
+        asset_version_id: r.4,
+        job_type: r.5,
+        attempt_count: r.6,
+        max_attempts: r.7,
+        worker_attempt_id: r.8,
+        lease_expires_at: r.9,
+    }))
+}
+
+/// Extends `lease_expires_at` by `lease_seconds` strictly while `worker_attempt_id`
+/// still matches and the job is `RUNNING` with an unexpired lease.
+pub async fn renew_job_lease(
+    pool: &PgPool,
+    org_id: Uuid,
+    job_id: Uuid,
+    worker_attempt_id: Uuid,
+    lease_seconds: i32,
+) -> Result<bool, WorkerError> {
+    let mut tx = begin_worker_org_tx(pool, org_id).await?;
+    let res = sqlx::query(
+        "UPDATE asset_processing_jobs
+         SET last_heartbeat_at = NOW(),
+             lease_expires_at  = NOW() + make_interval(secs => $1),
+             updated_at        = NOW()
+         WHERE id = $2
+           AND worker_attempt_id = $3
+           AND status = 'RUNNING'
+           AND lease_expires_at > NOW()",
+    )
+    .bind(lease_seconds)
+    .bind(job_id)
+    .bind(worker_attempt_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected() == 1)
+}
+
+/// Spawns a parallel 15-second heartbeat task that renews the job lease until
+/// the returned cancellation sender is dropped or signaled.
+pub fn spawn_lease_heartbeat(
+    pool: PgPool,
+    org_id: Uuid,
+    job_id: Uuid,
+    worker_attempt_id: Uuid,
+) -> oneshot::Sender<()> {
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(WORKER_HEARTBEAT_SECONDS));
+        ticker.tick().await; // skip immediate tick
+        loop {
+            tokio::select! {
+                _ = &mut cancel_rx => break,
+                _ = ticker.tick() => {
+                    match renew_job_lease(&pool, org_id, job_id, worker_attempt_id, WORKER_LEASE_SECONDS).await {
+                        Ok(true) => {
+                            tracing::debug!(%org_id, %job_id, %worker_attempt_id, "extended worker job lease");
+                        }
+                        Ok(false) => {
+                            tracing::warn!(%org_id, %job_id, %worker_attempt_id, "lease lost; stopping heartbeat");
+                            break;
+                        }
+                        Err(err) => {
+                            tracing::warn!(%org_id, %job_id, error = %err, "heartbeat renewal failed");
+                        }
+                    }
+                }
+            }
+        }
+    });
+    cancel_tx
+}
+
+/// Conditional completion guard (`AC-04`): rejects zombie workers whose lease
+/// expired or whose `worker_attempt_id` was superseded (`0 rows updated`).
+pub async fn complete_job_conditionally(
+    pool: &PgPool,
+    org_id: Uuid,
+    job_id: Uuid,
+    worker_attempt_id: Uuid,
+) -> Result<(), WorkerError> {
+    let mut tx = begin_worker_org_tx(pool, org_id).await?;
+    let res = sqlx::query(
+        "UPDATE asset_processing_jobs
+         SET status = 'COMPLETED',
+             completed_at = NOW(),
+             updated_at = NOW()
+         WHERE id = $1
+           AND worker_attempt_id = $2
+           AND status = 'RUNNING'
+           AND lease_expires_at > NOW()",
+    )
+    .bind(job_id)
+    .bind(worker_attempt_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(WorkerError::ZombieAttemptRejected {
+            job_id,
+            attempt_id: worker_attempt_id,
+        });
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Scans `idx_partial_jobs_expired_leases` for crashed workers, requeuing with
+/// exponential backoff + jitter (`2^attempt * 10s + jitter`) or moving to
+/// `DEAD_LETTER` after `max_attempts` while always preserving `raw_storage_key` (`AC-04`).
+pub async fn run_job_reaper_once(
+    pool: &PgPool,
+    backoff_base_seconds: f64,
+) -> Result<Vec<ReapedJob>, WorkerError> {
+    let rows: Vec<(Uuid, Uuid, String, i16, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT job_id, org_id, new_status::text, attempt_count, next_retry_at
+         FROM fn_worker_reap_expired_leases($1)",
+    )
+    .bind(backoff_base_seconds)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(rows
+        .into_iter()
+        .map(|r| ReapedJob {
+            job_id: r.0,
+            org_id: r.1,
+            new_status: r.2,
+            attempt_count: r.3,
+            next_retry_at: r.4,
+        })
+        .collect())
+}
+
+async fn persist_artifact_and_outbox(
+    tx: &mut Transaction<'_, Postgres>,
+    job: &ClaimedJob,
+    artifact: &GeneratedArtifact,
+) -> Result<(), WorkerError> {
+    sqlx::query(
+        "INSERT INTO asset_artifacts (
+            org_id, scene_id, branch_id, asset_version_id,
+            artifact_type, storage_key, size_bytes, sha256_hash,
+            compression_codec, lod_level, metadata
+        ) VALUES ($1, $2, $3, $4, $5::artifact_type_enum, $6, $7, $8, $9, $10, $11)
+        ON CONFLICT (org_id, asset_version_id, artifact_type)
+        DO UPDATE SET
+            storage_key       = EXCLUDED.storage_key,
+            size_bytes        = EXCLUDED.size_bytes,
+            sha256_hash       = EXCLUDED.sha256_hash,
+            compression_codec = EXCLUDED.compression_codec,
+            lod_level         = EXCLUDED.lod_level,
+            metadata          = EXCLUDED.metadata",
+    )
+    .bind(job.org_id)
+    .bind(job.scene_id)
+    .bind(job.branch_id)
+    .bind(job.asset_version_id)
+    .bind(artifact.db_enum_name)
+    .bind(&artifact.storage_key)
+    .bind(artifact.size_bytes as i64)
+    .bind(&artifact.sha256_hash)
+    .bind(&artifact.compression_codec)
+    .bind(artifact.lod_level)
+    .bind(&artifact.metadata)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO outbox_events (org_id, aggregate_type, aggregate_id, event_type, payload)
+         VALUES ($1, 'asset_version', $2, 'ASSET_PROCESSING_COMPLETED', $3)",
+    )
+    .bind(job.org_id)
+    .bind(job.asset_version_id)
+    .bind(serde_json::json!({
+        "org_id": job.org_id,
+        "branch_id": job.branch_id,
+        "asset_version_id": job.asset_version_id,
+        "artifact_type": artifact.db_enum_name,
+        "storage_key": artifact.storage_key,
+        "sha256_hash": artifact.sha256_hash,
+        "job_id": job.job_id,
+    }))
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(())
+}
+
+/// Executes a claimed asset processing job end-to-end with parallel 15s heartbeat,
+/// server-side GLB sanitization + decompression bomb protection, adaptive derived
+/// artifact generation, conditional anti-zombie completion, and outbox notification.
+pub async fn execute_claimed_job(
+    pool: &PgPool,
+    s3: &WorkerS3Client,
+    job: &ClaimedJob,
+) -> Result<(), WorkerError> {
+    let trace_id = hex::encode(Uuid::new_v4().as_bytes());
+    let span = tracing::info_span!(
+        "worker_job",
+        trace_id = %trace_id,
+        org_id = %job.org_id,
+        job_id = %job.job_id,
+        job_type = %job.job_type,
+        worker_attempt_id = %job.worker_attempt_id,
+        attempt = job.attempt_count
+    );
+
+    async move {
+        let _hb_cancel =
+            spawn_lease_heartbeat(pool.clone(), job.org_id, job.job_id, job.worker_attempt_id);
+
+        // 1. Read immutable source key & scene technical budgets under FORCE RLS
+        let (raw_storage_key, max_poly, max_vram, max_draw, max_tex_res) = {
+            let mut rtx = begin_worker_org_tx(pool, job.org_id).await?;
+            let row: (String, i32, i32, i32, i32) = sqlx::query_as(
+                "SELECT av.raw_storage_key, s.max_poly_budget, s.max_vram_mb,
+                        s.max_draw_calls, s.max_texture_res
+                 FROM asset_versions av
+                 JOIN scenes s ON s.org_id = av.org_id AND s.id = av.scene_id
+                 WHERE av.org_id = $1 AND av.id = $2",
+            )
+            .bind(job.org_id)
+            .bind(job.asset_version_id)
+            .fetch_one(&mut *rtx)
+            .await?;
+            rtx.commit().await?;
+            row
+        };
+
+        // 2. Download raw asset from MinIO RAW bucket & run server-side sanitizer
+        let raw_bytes = s3.get_object_bytes(&s3.buckets.raw, &raw_storage_key).await?;
+        let metrics = sanitize_glb_bytes(&raw_bytes, max_tex_res as u32)?;
+
+        // 3. Execute job-type specific pipeline step
+        let mut generated: Vec<GeneratedArtifact> = Vec::new();
+        match job.job_type.as_str() {
+            "SERVER_VALIDATE" => {}
+            "GEOMETRY_COMPRESS" => {
+                generated.push(
+                    build_geometry_compressed_artifact(
+                        s3,
+                        job.org_id,
+                        job.scene_id,
+                        job.branch_id,
+                        job.asset_version_id,
+                        &raw_bytes,
+                        &metrics,
+                    )
+                    .await?,
+                );
+            }
+            "KTX2_TRANSCODE" => {
+                generated.push(
+                    build_ktx2_pack_artifact(
+                        s3,
+                        job.org_id,
+                        job.scene_id,
+                        job.branch_id,
+                        job.asset_version_id,
+                        &metrics,
+                    )
+                    .await?,
+                );
+            }
+            "LOD_GENERATE" => {
+                generated.extend(
+                    build_lod_manifests(
+                        s3,
+                        job.org_id,
+                        job.scene_id,
+                        job.branch_id,
+                        job.asset_version_id,
+                        &metrics,
+                    )
+                    .await?,
+                );
+            }
+            "THUMBNAIL_RENDER" => {
+                generated.push(
+                    build_thumbnail_artifact(
+                        s3,
+                        job.org_id,
+                        job.scene_id,
+                        job.branch_id,
+                        job.asset_version_id,
+                        &metrics,
+                    )
+                    .await?,
+                );
+            }
+            other => {
+                return Err(WorkerError::Internal(format!("unknown job_type '{other}'")));
+            }
+        }
+
+        // 4. Atomic conditional completion + artifact persistence + outbox notification
+        let mut tx = begin_worker_org_tx(pool, job.org_id).await?;
+
+        let completed = sqlx::query(
+            "UPDATE asset_processing_jobs
+             SET status = 'COMPLETED', completed_at = NOW(), updated_at = NOW()
+             WHERE id = $1
+               AND worker_attempt_id = $2
+               AND status = 'RUNNING'
+               AND lease_expires_at > NOW()",
+        )
+        .bind(job.job_id)
+        .bind(job.worker_attempt_id)
+        .execute(&mut *tx)
+        .await?;
+
+        if completed.rows_affected() == 0 {
+            return Err(WorkerError::ZombieAttemptRejected {
+                job_id: job.job_id,
+                attempt_id: job.worker_attempt_id,
+            });
+        }
+
+        if job.job_type == "SERVER_VALIDATE" {
+            let budget_passed = metrics.triangle_count <= max_poly as u64
+                && metrics.estimated_vram_mb <= max_vram as f64
+                && metrics.draw_calls <= max_draw as u32
+                && metrics.max_texture_dimension <= max_tex_res as u32;
+            let budget_status = if budget_passed { "PASSED" } else { "EXCEEDED" };
+
+            sqlx::query(
+                "UPDATE asset_versions
+                 SET validation_status = 'VALIDATED',
+                     budget_status = $1::budget_status_enum,
+                     processing_status = 'PROCESSING'
+                 WHERE org_id = $2 AND id = $3",
+            )
+            .bind(budget_status)
+            .bind(job.org_id)
+            .bind(job.asset_version_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        for art in &generated {
+            persist_artifact_and_outbox(&mut tx, job, art).await?;
+        }
+
+        // If all jobs for this asset_version are COMPLETED, mark asset_version processing_status = 'COMPLETED'
+        let (remaining,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*)
+             FROM asset_processing_jobs
+             WHERE org_id = $1 AND asset_version_id = $2 AND status <> 'COMPLETED'",
+        )
+        .bind(job.org_id)
+        .bind(job.asset_version_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        if remaining == 0 {
+            sqlx::query(
+                "UPDATE asset_versions
+                 SET processing_status = 'COMPLETED'
+                 WHERE org_id = $1 AND id = $2",
+            )
+            .bind(job.org_id)
+            .bind(job.asset_version_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        tracing::info!("worker job completed cleanly");
+        Ok(())
+    }
+    .instrument(span)
+    .await
+}

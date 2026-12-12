@@ -1,0 +1,238 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TESSERA — Asset Upload &amp; Rust WASM Pre-Flight Auditor</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'canvas': '#111113',
+        'surface': '#161619',
+        'surface-elevated': '#1A1A1E',
+        'surface-hover': '#1E1E22',
+        'hairline': '#242429',
+        'hairline-elevated': '#2C2C32',
+        'graphite-600': '#2A2A30',
+        'ink': '#EDEDEC',
+        'ink-secondary': '#9898A0',
+        'ink-muted': '#5C5C64',
+        'accent': '#F2542D',
+        'on-accent': '#111113',
+        'sage': '#34D399',
+        'ochre': '#FBBF24',
+        'crimson': '#F87171',
+      },
+      borderRadius: {
+        'none': '0px',
+        'sm': '4px',
+        'DEFAULT': '4px',
+        'md': '6px',
+        'lg': '12px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+        'topbar': '42px',
+        'header-mobile': '44px',
+      },
+      fontFamily: {
+        'display': ['"Inter"', 'sans-serif'],
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-md': ['28px', { lineHeight: '34px', letterSpacing: '-0.56px', fontWeight: '600' }],
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.4px', fontWeight: '600' }],
+        'headline-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-sm': ['13px', { lineHeight: '18px', letterSpacing: '-0.13px', fontWeight: '500' }],
+        'body-md': ['13px', { lineHeight: '19px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '17px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.22px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '15px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'drawer-enter': '200ms',
+        'drawer-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'drawer-enter': '0ms',
+        'drawer-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'drawer-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'drawer-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-canvas text-ink font-body antialiased overflow-x-hidden">
+  <div class="min-h-[1024px] w-full flex flex-col bg-canvas" data-stitch-vh="min-h-[1024px]===min-h-screen">
+    <!-- Top Breadcrumb Bar (42px) -->
+    <header class="h-topbar shrink-0 bg-surface border-b border-hairline px-4 flex items-center justify-between gap-4">
+      <div class="flex items-center gap-2.5 min-w-0">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="7" height="7" stroke="#EDEDEC" stroke-width="1.5"></rect>
+          <rect x="11" y="2" width="7" height="7" stroke="#5C5C64" stroke-width="1.5"></rect>
+          <rect x="2" y="11" width="7" height="7" stroke="#5C5C64" stroke-width="1.5"></rect>
+          <rect x="11" y="11" width="7" height="7" fill="#F2542D"></rect>
+        </svg>
+        <div class="h-4 w-px bg-hairline shrink-0"></div>
+        <nav aria-label="Breadcrumb" class="flex items-center gap-1.5 text-body-sm">
+          <span data-design-text-token="body-sm" class="text-ink-secondary">Vehicle-01</span>
+          <span class="text-ink-secondary">/</span>
+          <span data-design-text-token="body-sm" class="text-ink-secondary">Hero-Chassis</span>
+          <span class="text-ink-secondary">/</span>
+          <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink">Branch: main</span>
+          <span class="text-ink-secondary">/</span>
+          <span data-design-text-token="title-sm" class="font-title text-title-sm text-ink">Upload New Asset Version (v4)</span>
+        </nav>
+      </div>
+      <div class="flex items-center gap-2 shrink-0">
+        <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+        <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary">WASM AUDITOR READY</span>
+      </div>
+    </header>
+
+    <!-- Main 55% / 45% Split -->
+    <main class="flex-1 flex min-h-0">
+      <!-- Left Column (55%): Dropzone + Live 3D Wireframe Preview + Multipart Progress -->
+      <section aria-label="Asset Dropzone and S3 Upload Progress" class="w-[55%] p-8 flex flex-col justify-between gap-6">
+        <!-- Tactile Dashed-Hairline Dropzone -->
+        <div class="flex-1 border border-dashed border-hairline-elevated rounded-md bg-surface/40 p-6 flex flex-col justify-between">
+          <div class="flex items-center justify-between">
+            <div class="flex items-center gap-3">
+              <div class="w-9 h-9 rounded-sm bg-surface border border-hairline flex items-center justify-center">
+                <span class="material-symbols-outlined text-[18px] text-accent" aria-hidden="true">deployed_code</span>
+              </div>
+              <div>
+                <div data-design-text-token="headline-md" class="font-headline text-headline-md text-ink">hero_chassis_v4.glb</div>
+                <div data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">48.6 MB • glTF 2.0 Binary</div>
+              </div>
+            </div>
+            <button type="button" class="px-2.5 py-1 rounded-sm border border-hairline text-ink-secondary hover:text-ink font-label text-label-sm">Replace File</button>
+          </div>
+
+          <!-- Live 3D Wireframe Bounding-Box Preview Thumbnail -->
+          <div class="my-5 flex-1 relative border border-hairline rounded-sm bg-canvas overflow-hidden flex items-center justify-center">
+            <img src="https://lh3.googleusercontent.com/aida/ALJJyrCLy3ofcY7LjZYn5rlYFZ6Ic_Yhszqd178DRmLdp2AZrqXoZeWbgnzVpCbWf2pyhd3KN2-Dadd28NqLrULQm0a_Q_hunXEf5mcszYfZfDDmaBozkwKTtohEIRQmVyLl5-CFTfCwR4x3Ni9ivuY_M0ny-t2Z6p8Pd3-hkra93-djGwZaIZijJ4wPhYZ4Lx6hXTxI8ULup7h0J9FvJ7ijTfSwhtcRDaEwZi3T2wJzgZ2a2nJtg0KymIgeWEz2dcA" alt="3D wireframe bounding-box preview of hero_chassis_v4.glb" class="w-full h-full object-cover opacity-90">
+            <div class="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-sm bg-surface-elevated/85 border border-hairline-elevated font-mono text-mono-sm text-ink-secondary tabular-nums">
+              BBOX: 4.18m × 1.92m × 1.14m
+            </div>
+          </div>
+
+          <!-- Direct S3 Multipart Chunk Progress -->
+          <div class="space-y-2 pt-3 border-t border-hairline">
+            <div class="flex items-center justify-between">
+              <span data-design-text-token="label-md" class="font-label text-label-md text-ink">Direct S3 Multipart Upload</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-sage tabular-nums">Part 10/10 • 5 MB chunks • Full-Object SHA-256 Verified</span>
+            </div>
+            <div class="grid grid-cols-10 gap-1">
+              <div class="h-1.5 rounded-sm bg-sage"></div>
+              <div class="h-1.5 rounded-sm bg-sage"></div>
+              <div class="h-1.5 rounded-sm bg-sage"></div>
+              <div class="h-1.5 rounded-sm bg-sage"></div>
+              <div class="h-1.5 rounded-sm bg-sage"></div>
+              <div class="h-1.5 rounded-sm bg-sage"></div>
+              <div class="h-1.5 rounded-sm bg-sage"></div>
+              <div class="h-1.5 rounded-sm bg-sage"></div>
+              <div class="h-1.5 rounded-sm bg-sage"></div>
+              <div class="h-1.5 rounded-sm bg-sage"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column (45%, #161619, left 1px hairline): Rust WASM Pre-Flight Report -->
+      <aside aria-label="Client Rust WASM Pre-Flight Report" class="w-[45%] bg-surface border-l border-hairline p-8 flex flex-col justify-between">
+        <div class="space-y-5">
+          <div class="pb-3.5 border-b border-hairline flex items-center justify-between">
+            <div>
+              <h1 data-design-text-token="headline-lg" class="font-headline text-headline-lg text-ink">Client Rust WASM Pre-Flight Report</h1>
+              <p data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary mt-0.5">tessera-gltf-auditor v0.9.4 (local worker)</p>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink">PASS</span>
+            </div>
+          </div>
+
+          <!-- Hairline Key-Value List -->
+          <ul class="divide-y divide-hairline">
+            <li class="py-3 flex items-center justify-between gap-4">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">glTF 2.0 Binary Header &amp; Buffer Bounds</span>
+              <div class="flex items-center gap-2 shrink-0">
+                <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-ink">VALIDATED</span>
+              </div>
+            </li>
+
+            <li class="py-3 space-y-2">
+              <div class="flex items-center justify-between">
+                <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Triangle Count</span>
+                <span data-design-text-token="mono-md" class="font-mono text-mono-md text-ink tabular-nums">142,100 / 150,000 (94.7%)</span>
+              </div>
+              <div class="w-full h-0.5 bg-hairline overflow-hidden">
+                <div class="h-full bg-ochre w-[95%]"></div>
+              </div>
+            </li>
+
+            <li class="py-3 flex items-center justify-between gap-4">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Vertex Count | Draw Calls</span>
+              <span data-design-text-token="mono-md" class="font-mono text-mono-md text-ink tabular-nums">89,420 • 38 / 50</span>
+            </li>
+
+            <li class="py-3 flex items-center justify-between gap-4">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Estimated VRAM (Heuristic)</span>
+              <span data-design-text-token="mono-md" class="font-mono text-mono-md text-ink tabular-nums">112.4 / 128.0 MB</span>
+            </li>
+
+            <li class="py-3 flex items-center justify-between gap-4">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Skinning / Morph Targets</span>
+              <span data-design-text-token="mono-md" class="font-mono text-mono-md text-ink">No • DRACO_GLB + KTX2_UASTC</span>
+            </li>
+
+            <li class="py-3 flex items-center justify-between gap-4">
+              <span data-design-text-token="body-sm" class="font-body text-body-sm text-ink-secondary">Full-File SHA-256</span>
+              <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">e3b0c44298fc1c14...996fb924</span>
+            </li>
+          </ul>
+        </div>
+
+        <!-- Footer CTA -->
+        <footer class="pt-5 border-t border-hairline flex items-center justify-between gap-3">
+          <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="shrink-0 px-3.5 py-2 rounded-sm border border-hairline text-ink font-label text-label-md hover:bg-surface-hover">
+            <span data-design-text-token="label-md" class="shrink-0">Cancel &amp; Purge S3</span>
+          </button>
+          <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="shrink-0 px-4 py-2 rounded-sm bg-accent text-on-accent font-label text-label-md hover:opacity-90">
+            <span data-design-text-token="label-md" class="shrink-0">Commit Version v4 &amp; Enter Review</span>
+          </button>
+        </footer>
+      </aside>
+    </main>
+  </div>
+
+
+</body></html>

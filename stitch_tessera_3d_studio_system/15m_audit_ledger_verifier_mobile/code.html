@@ -1,0 +1,144 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TESSERA — Mobile Audit Ledger &amp; WORM Verifier</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'canvas': '#111113',
+        'surface': '#161619',
+        'surface-elevated': '#1A1A1E',
+        'surface-hover': '#1E1E22',
+        'hairline': '#242429',
+        'hairline-elevated': '#2C2C32',
+        'graphite-600': '#2A2A30',
+        'ink': '#EDEDEC',
+        'ink-secondary': '#9898A0',
+        'ink-muted': '#5C5C64',
+        'accent': '#F2542D',
+        'on-accent': '#111113',
+        'sage': '#34D399',
+        'ochre': '#FBBF24',
+        'crimson': '#F87171',
+      },
+      borderRadius: {
+        'none': '0px',
+        'sm': '4px',
+        'DEFAULT': '4px',
+        'md': '6px',
+        'lg': '12px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+        'topbar': '42px',
+        'header-mobile': '44px',
+      },
+      fontFamily: {
+        'display': ['"Inter"', 'sans-serif'],
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-md': ['28px', { lineHeight: '34px', letterSpacing: '-0.56px', fontWeight: '600' }],
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.4px', fontWeight: '600' }],
+        'headline-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-sm': ['13px', { lineHeight: '18px', letterSpacing: '-0.13px', fontWeight: '500' }],
+        'body-md': ['13px', { lineHeight: '19px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '17px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.22px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '15px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'drawer-enter': '200ms',
+        'drawer-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'drawer-enter': '0ms',
+        'drawer-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'drawer-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'drawer-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-canvas text-ink font-body antialiased overflow-x-hidden">
+  <div class="min-h-[884px] w-full flex flex-col bg-canvas" data-stitch-vh="min-h-[884px]===min-h-screen">
+    <header class="h-header-mobile shrink-0 bg-surface border-b border-hairline px-4 flex items-center justify-between">
+      <span data-design-text-token="title-sm" class="font-title text-title-sm text-ink">Audit Ledger • Seq #892</span>
+      <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-sage">WORM OK</span>
+    </header>
+
+    <main class="flex-1 divide-y divide-hairline">
+      <section class="p-4 bg-surface space-y-2.5">
+        <div class="font-mono text-mono-sm text-ink-secondary tabular-nums">Merkle: 7a9f3c81...e41b</div>
+        <div class="font-mono text-mono-sm text-sage">S3 Object Lock (Compliance Mode)</div>
+        <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="w-full py-2 rounded-sm bg-accent text-on-accent font-label text-label-md">
+          <span data-design-text-token="label-md">Verify Full Hash Chain</span>
+        </button>
+      </section>
+
+      <section class="p-4 space-y-2">
+        <h1 data-design-text-token="headline-md" class="font-headline text-headline-md text-ink">Recent Events</h1>
+        <div class="border border-hairline rounded-sm bg-surface divide-y divide-hairline">
+          <div class="p-3 flex items-center justify-between bg-surface-hover">
+            <div>
+              <div class="font-mono text-mono-sm text-ink tabular-nums">#892 • RELEASE_APPROVED</div>
+              <div class="text-body-sm text-ink-secondary">Elena Vance • 7a9f3c...e41b</div>
+            </div>
+            <span class="w-1.5 h-1.5 rounded-full bg-sage"></span>
+          </div>
+          <div class="p-3 flex items-center justify-between">
+            <div>
+              <div class="font-mono text-mono-sm text-ink tabular-nums">#891 • BUDGET_OVERRIDE</div>
+              <div class="text-body-sm text-ink-secondary">Angga Lesmana • 39b108...882a</div>
+            </div>
+            <span class="w-1.5 h-1.5 rounded-full bg-ochre"></span>
+          </div>
+          <div class="p-3 flex items-center justify-between">
+            <div>
+              <div class="font-mono text-mono-sm text-ink tabular-nums">#889 • LOCK_EXPIRED</div>
+              <div class="text-body-sm text-ink-secondary">system:reaper • c41e90...55a1</div>
+            </div>
+            <span class="w-1.5 h-1.5 rounded-full bg-crimson"></span>
+          </div>
+        </div>
+      </section>
+
+      <section class="p-4 bg-surface space-y-2">
+        <span class="block font-mono text-mono-sm text-ink">#892 Canonical JSON Diff</span>
+        <pre class="p-3 bg-canvas border border-hairline rounded-sm font-mono text-mono-sm text-ink overflow-x-auto"><code>&#34;review_status&#34;: &#34;IN_REVIEW&#34; -&gt; &#34;APPROVED&#34;
+&#34;is_release_locked&#34;: false -&gt; true</code></pre>
+        <div class="font-mono text-mono-sm text-ink-secondary">Append-Only • UPDATE/DELETE Revoked</div>
+      </section>
+    </main>
+  </div>
+
+
+</body></html>

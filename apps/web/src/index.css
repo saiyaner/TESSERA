@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #111113;
+  --bg-surface: #161619;
+  --bg-elevated: #1e1e22;
+  --border-hairline: #242429;
+  --border-strong: #323238;
+  --text-primary: #ededec;
+  --text-secondary: #9898a0;
+  --text-muted: #5c5c64;
+  --accent-primary: #f2542d;
+  --accent-hover: #d9431f;
+  --status-sage: #34d399;
+  --status-ochre: #fbbf24;
+  --status-crimson: #f87171;
+  --collab-cyan: #22d3ee;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    font-family: "Geist Sans", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
+    font-size: 13px;
+    line-height: 1.45;
+  }
+}
+
+.font-telemetry {
+  font-family: "Geist Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+}

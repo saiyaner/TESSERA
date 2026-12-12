@@ -1,0 +1,230 @@
+<!DOCTYPE html><html lang="en"><head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>TESSERA — Security Settings, TOTP MFA &amp; Offline Sync Inspector</title>
+  <script src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+  <script id="tailwind-config">/** @type {import('tailwindcss').Config} */
+globalThis.tailwind = globalThis.tailwind || {};
+globalThis.tailwind.config = {
+  darkMode: 'class',
+  theme: {
+    extend: {
+      colors: {
+        'canvas': '#111113',
+        'surface': '#161619',
+        'surface-elevated': '#1A1A1E',
+        'surface-hover': '#1E1E22',
+        'hairline': '#242429',
+        'hairline-elevated': '#2C2C32',
+        'graphite-600': '#2A2A30',
+        'ink': '#EDEDEC',
+        'ink-secondary': '#9898A0',
+        'ink-muted': '#5C5C64',
+        'accent': '#F2542D',
+        'on-accent': '#111113',
+        'sage': '#34D399',
+        'ochre': '#FBBF24',
+        'crimson': '#F87171',
+      },
+      borderRadius: {
+        'none': '0px',
+        'sm': '4px',
+        'DEFAULT': '4px',
+        'md': '6px',
+        'lg': '12px',
+        'full': '9999px',
+      },
+      spacing: {
+        'xs': '4px',
+        'sm': '8px',
+        'md': '12px',
+        'lg': '16px',
+        'xl': '24px',
+        '2xl': '32px',
+        'topbar': '42px',
+        'header-mobile': '44px',
+      },
+      fontFamily: {
+        'display': ['"Inter"', 'sans-serif'],
+        'headline': ['"Inter"', 'sans-serif'],
+        'title': ['"Inter"', 'sans-serif'],
+        'body': ['"Inter"', 'sans-serif'],
+        'label': ['"Inter"', 'sans-serif'],
+        'mono': ['"JetBrains Mono"', 'monospace'],
+      },
+      fontSize: {
+        'display-md': ['28px', { lineHeight: '34px', letterSpacing: '-0.56px', fontWeight: '600' }],
+        'headline-lg': ['20px', { lineHeight: '26px', letterSpacing: '-0.4px', fontWeight: '600' }],
+        'headline-md': ['15px', { lineHeight: '20px', letterSpacing: '-0.3px', fontWeight: '600' }],
+        'title-sm': ['13px', { lineHeight: '18px', letterSpacing: '-0.13px', fontWeight: '500' }],
+        'body-md': ['13px', { lineHeight: '19px', letterSpacing: '0px', fontWeight: '400' }],
+        'body-sm': ['12px', { lineHeight: '17px', letterSpacing: '0px', fontWeight: '400' }],
+        'label-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'label-sm': ['11px', { lineHeight: '14px', letterSpacing: '0.22px', fontWeight: '500' }],
+        'mono-md': ['12px', { lineHeight: '16px', letterSpacing: '0px', fontWeight: '500' }],
+        'mono-sm': ['11px', { lineHeight: '15px', letterSpacing: '0px', fontWeight: '400' }],
+      },
+      transitionDuration: {
+        'state-change': '100ms',
+        'drawer-enter': '200ms',
+        'drawer-exit': '150ms',
+      },
+      transitionDelay: {
+        'state-change': '0ms',
+        'drawer-enter': '0ms',
+        'drawer-exit': '0ms',
+      },
+      transitionTimingFunction: {
+        'state-change': 'ease-out',
+        'drawer-enter': 'cubic-bezier(0.2, 0, 0, 1)',
+        'drawer-exit': 'cubic-bezier(0.3, 0, 1, 1)',
+      },
+    },
+  },
+};
+if (typeof module !== 'undefined') module.exports = globalThis.tailwind.config;
+</script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@400;500&amp;display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=block" rel="stylesheet">
+  <style>.material-symbols-outlined { display: inline-block; width: 1em; height: 1em; line-height: 1 !important; box-sizing: content-box; overflow: hidden; white-space: nowrap; direction: ltr; vertical-align: middle; }</style>
+</head>
+<body class="bg-canvas text-ink font-body antialiased overflow-x-hidden">
+  <div class="min-h-[1024px] w-full flex flex-col bg-canvas" data-stitch-vh="min-h-[1024px]===min-h-screen">
+    <!-- Top Bar (42px) -->
+    <header class="h-topbar shrink-0 bg-surface border-b border-hairline px-6 flex items-center justify-between">
+      <div class="flex items-center gap-3">
+        <svg width="18" height="18" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="2" y="2" width="7" height="7" stroke="#EDEDEC" stroke-width="1.5"></rect>
+          <rect x="11" y="2" width="7" height="7" stroke="#5C5C64" stroke-width="1.5"></rect>
+          <rect x="2" y="11" width="7" height="7" stroke="#5C5C64" stroke-width="1.5"></rect>
+          <rect x="11" y="11" width="7" height="7" fill="#F2542D"></rect>
+        </svg>
+        <div class="h-4 w-px bg-hairline"></div>
+        <span data-design-text-token="title-sm" class="font-title text-title-sm text-ink">Security, TOTP MFA &amp; Offline Sync Inspector</span>
+      </div>
+      <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-sage">ENFORCED FOR ORG_ADMIN &amp; RELEASE APPROVERS</span>
+    </header>
+
+    <main class="flex-1 divide-y divide-hairline">
+      <!-- Top Section: Account Security & Hardware MFA -->
+      <section aria-label="Account Security and Hardware MFA" class="p-7 grid grid-cols-12 gap-8">
+        <!-- TOTP Authenticator Setup Panel (5 cols) -->
+        <div class="col-span-5 bg-surface border border-hairline rounded-sm p-5 space-y-4">
+          <div class="flex items-center justify-between pb-3 border-b border-hairline">
+            <h1 data-design-text-token="headline-md" class="font-headline text-headline-md text-ink">TOTP Authenticator Enrollment</h1>
+            <span class="inline-block w-1.5 h-1.5 rounded-full bg-sage"></span>
+          </div>
+
+          <div class="flex items-start gap-4">
+            <!-- Minimalist Monochrome QR Frame -->
+            <div class="w-24 h-24 shrink-0 bg-canvas border border-hairline rounded-sm p-2 flex items-center justify-center">
+              <svg width="76" height="76" viewBox="0 0 76 76" fill="none" aria-label="TOTP QR Code">
+                <rect x="2" y="2" width="22" height="22" stroke="#EDEDEC" stroke-width="4"></rect>
+                <rect x="9" y="9" width="8" height="8" fill="#EDEDEC"></rect>
+                <rect x="52" y="2" width="22" height="22" stroke="#EDEDEC" stroke-width="4"></rect>
+                <rect x="59" y="9" width="8" height="8" fill="#EDEDEC"></rect>
+                <rect x="2" y="52" width="22" height="22" stroke="#EDEDEC" stroke-width="4"></rect>
+                <rect x="9" y="59" width="8" height="8" fill="#EDEDEC"></rect>
+                <rect x="32" y="10" width="6" height="6" fill="#EDEDEC"></rect>
+                <rect x="40" y="18" width="6" height="6" fill="#EDEDEC"></rect>
+                <rect x="32" y="32" width="12" height="12" fill="#F2542D"></rect>
+                <rect x="12" y="34" width="8" height="8" fill="#EDEDEC"></rect>
+                <rect x="52" y="34" width="8" height="8" fill="#EDEDEC"></rect>
+                <rect x="52" y="52" width="10" height="10" fill="#EDEDEC"></rect>
+                <rect x="66" y="66" width="8" height="8" fill="#EDEDEC"></rect>
+              </svg>
+            </div>
+
+            <div class="space-y-2 min-w-0 flex-1">
+              <div class="font-label text-label-sm text-ink-secondary">Manual Secret Key</div>
+              <div class="px-2.5 py-1.5 bg-canvas border border-hairline rounded-sm font-mono text-mono-sm text-ink tracking-wider">JBSW Y3DP EHPK 3PXP</div>
+              <div class="font-body text-body-sm text-ink-secondary">Enforced for ORG_ADMIN &amp; Release Approvers</div>
+            </div>
+          </div>
+
+          <div class="pt-2 flex items-center gap-2">
+            <input type="text" value="482910" aria-label="6-digit verification code" class="w-32 bg-canvas border border-hairline rounded-sm px-3 py-1.5 font-mono text-mono-md text-ink tabular-nums tracking-widest">
+            <button data-component-id="button-primary" data-component-type="button" data-component-variant="primary" type="button" class="shrink-0 px-3 py-1.5 rounded-sm bg-accent text-on-accent font-label text-label-md">Verify MFA</button>
+          </div>
+        </div>
+
+        <!-- Active Sessions Table (7 cols) -->
+        <div class="col-span-7 space-y-3">
+          <div class="flex items-center justify-between">
+            <h2 data-design-text-token="headline-md" class="font-headline text-headline-md text-ink">Active Sessions (Instant Redis Revocation)</h2>
+            <span data-design-text-token="mono-sm" class="font-mono text-mono-sm text-ink-secondary tabular-nums">2 ACTIVE TOKENS</span>
+          </div>
+
+          <div class="border border-hairline rounded-sm bg-surface divide-y divide-hairline">
+            <div class="px-4 py-3 flex items-center justify-between gap-4">
+              <div class="space-y-0.5">
+                <div class="flex items-center gap-2">
+                  <span class="w-1.5 h-1.5 rounded-full bg-sage"></span>
+                  <span class="font-title text-title-sm text-ink">macOS Studio Workstation • arm64</span>
+                </div>
+                <div class="font-mono text-mono-sm text-ink-secondary tabular-nums">10.42.18.94 • Current Session • Issued 2h ago</div>
+              </div>
+              <span class="font-mono text-mono-sm text-sage">CURRENT</span>
+            </div>
+
+            <div class="px-4 py-3 flex items-center justify-between gap-4">
+              <div class="space-y-0.5">
+                <div class="flex items-center gap-2">
+                  <span class="w-1.5 h-1.5 rounded-full bg-ink-secondary"></span>
+                  <span class="font-title text-title-sm text-ink">iPad Pro Field Review • Safari 19</span>
+                </div>
+                <div class="font-mono text-mono-sm text-ink-secondary tabular-nums">172.16.4.21 • Last heartbeat 19m ago</div>
+              </div>
+              <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="shrink-0 px-3 py-1 rounded-sm border border-hairline text-ink font-label text-label-sm hover:bg-surface-hover">Revoke Session</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Bottom Section: Client Offline Storage & IndexedDB v2 Queue Inspector -->
+      <section aria-label="Client Offline Storage and IndexedDB v2 Queue Inspector" class="flex-1 p-7 space-y-4">
+        <div class="flex items-center justify-between gap-4">
+          <div class="flex items-center gap-4">
+            <h2 data-design-text-token="headline-md" class="font-headline text-headline-md text-ink">Client Offline Storage &amp; IndexedDB v2 Queue Inspector</h2>
+            <span data-design-text-token="mono-sm" class="px-2.5 py-0.5 rounded-sm bg-surface border border-hairline font-mono text-mono-sm text-sage tabular-nums">Schema v2 • State Vector Synced • Server ACK Cursor #1,428</span>
+          </div>
+          <button data-component-id="button-secondary" data-component-type="button" data-component-variant="secondary" type="button" class="shrink-0 px-3 py-1.5 rounded-sm border border-hairline text-ink font-label text-label-md hover:bg-surface-hover">Purge Synced Cache</button>
+        </div>
+
+        <div class="border border-hairline rounded-sm bg-surface divide-y divide-hairline">
+          <div class="px-4 py-2 grid grid-cols-12 text-ink-secondary font-label text-label-sm uppercase tracking-wider">
+            <div class="col-span-3">client_op_id (UUIDv7)</div>
+            <div class="col-span-2">payload_hash</div>
+            <div class="col-span-2">node_uuid_path</div>
+            <div class="col-span-2">fencing_token</div>
+            <div class="col-span-3 text-right">Sync Status</div>
+          </div>
+
+          <div class="px-4 py-3 grid grid-cols-12 items-center">
+            <div class="col-span-3 font-mono text-mono-sm text-ink tabular-nums">0193b8a2-7c10-7000-8001</div>
+            <div class="col-span-2 font-mono text-mono-sm text-ink-secondary tabular-nums">sha256:94e1...02ab</div>
+            <div class="col-span-2 font-mono text-mono-sm text-ink">chassis/wheel_fl</div>
+            <div class="col-span-2 font-mono text-mono-sm text-ink tabular-nums">#42</div>
+            <div class="col-span-3 flex items-center justify-end gap-2">
+              <span class="w-1.5 h-1.5 rounded-full bg-sage"></span>
+              <span class="font-mono text-mono-sm text-sage">SYNCED</span>
+            </div>
+          </div>
+
+          <div class="px-4 py-3 grid grid-cols-12 items-center bg-surface-hover">
+            <div class="col-span-3 font-mono text-mono-sm text-ink tabular-nums">0193b8a1-4f08-7000-8000</div>
+            <div class="col-span-2 font-mono text-mono-sm text-ink-secondary tabular-nums">sha256:11d4...88f0</div>
+            <div class="col-span-2 font-mono text-mono-sm text-ink">chassis/brake_caliper</div>
+            <div class="col-span-2 font-mono text-mono-sm text-ink-secondary tabular-nums">#39</div>
+            <div class="col-span-3 flex items-center justify-end gap-2">
+              <span class="w-1.5 h-1.5 rounded-full bg-crimson"></span>
+              <span class="font-mono text-mono-sm text-crimson">ROLLED_BACK • ERR_STALE_FENCING_TOKEN</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+
+</body></html>

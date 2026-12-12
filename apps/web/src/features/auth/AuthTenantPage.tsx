@@ -1,0 +1,146 @@
+import { useState } from "react";
+import { Building2, KeyRound, ShieldCheck } from "lucide-react";
+import { GhostButton, PrimaryButton, SectionHeader, StatusDot } from "../../components/ui";
+import { useStudioStore } from "../../store/useStudioStore";
+
+/** Screen 06 — Auth, Hardware-Backed TOTP MFA & Multi-Tenant Organization Switcher. */
+export function AuthTenantPage() {
+  const { organizations, activeOrgId, setActiveOrg, mfaVerified, setMfaVerified, setActiveScreen } =
+    useStudioStore();
+  const [email, setEmail] = useState("nadia@kinetix.studio");
+  const [password, setPassword] = useState("••••••••••••••••");
+  const [totp, setTotp] = useState("482910");
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  const handleVerify = () => {
+    if (!/^\d{6}$/.test(totp.trim())) {
+      setStatusMsg("Enter a valid 6-digit RFC 6238 TOTP code.");
+      return;
+    }
+    setMfaVerified(true);
+    setStatusMsg("EdDSA JWT (15m) + HttpOnly refresh rotation active. TOTP MFA verified.");
+  };
+
+  return (
+    <div className="grid h-full grid-cols-1 divide-y divide-[#242429] overflow-y-auto bg-[#111113] lg:grid-cols-12 lg:divide-x lg:divide-y-0">
+      {/* Left Architectural Wireframe Split */}
+      <div className="flex flex-col justify-between bg-[#161619] p-6 lg:col-span-5">
+        <div>
+          <div className="font-telemetry text-[11px] tracking-[0.06em] text-[#5C5C64] uppercase">
+            Screen 06 &bull; Identity &amp; Multi-Tenancy
+          </div>
+          <h1 className="mt-2 text-[20px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
+            TESSERA Studio Authentication
+          </h1>
+          <p className="mt-2 text-[13px] text-[#9898A0]">
+            Argon2id (64 MiB, 3 iter, 4 par) + Ed25519 Access JWT (15m) + AES-256-GCM encrypted TOTP MFA enforced for ORG_OWNER, ORG_ADMIN, and release approvers.
+          </p>
+        </div>
+
+        <div className="my-6 border border-[#242429] bg-[#111113] p-4 font-telemetry text-[11px] text-[#9898A0]">
+          <div className="flex items-center justify-between border-b border-[#242429] pb-2">
+            <span>RLS ISOLATION GUARD</span>
+            <StatusDot tone="sage" label="FORCE RLS (22 TABLES)" />
+          </div>
+          <div className="mt-2 space-y-1">
+            <div>app.current_org_id = {activeOrgId}</div>
+            <div>pool_hook = RESET ALL</div>
+            <div>mfa_session = {mfaVerified ? "VERIFIED" : "PENDING"}</div>
+          </div>
+        </div>
+
+        <div className="text-[11px] text-[#5C5C64]">
+          Zero cross-tenant visibility guaranteed by PostgreSQL non-superuser role `tessera_app_role`.
+        </div>
+      </div>
+
+      {/* Right Login + TOTP + Tenant Switcher */}
+      <div className="flex flex-col divide-y divide-[#242429] lg:col-span-7">
+        <div className="p-6">
+          <SectionHeader title="Credentials & 6-Digit TOTP MFA" />
+          <div className="mt-4 grid max-w-lg gap-3">
+            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+              Studio Email
+              <input
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="rounded-[4px] border border-[#242429] bg-[#161619] px-3 py-2 text-[13px] text-[#EDEDEC] outline-none focus:border-[#323238]"
+              />
+            </label>
+            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+              Password (Argon2id)
+              <input
+                type="password"
+                value={password}
+                onChange={(e) => setPassword(e.target.value)}
+                className="rounded-[4px] border border-[#242429] bg-[#161619] px-3 py-2 text-[13px] text-[#EDEDEC] outline-none focus:border-[#323238]"
+              />
+            </label>
+            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+              <span className="inline-flex items-center gap-1.5">
+                <KeyRound className="h-3.5 w-3.5 text-[#F2542D]" />
+                6-Digit TOTP MFA Code
+              </span>
+              <input
+                maxLength={6}
+                value={totp}
+                onChange={(e) => setTotp(e.target.value)}
+                className="w-44 rounded-[4px] border border-[#323238] bg-[#161619] px-3 py-2 font-telemetry text-[16px] tracking-[0.28em] text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+              />
+            </label>
+            <div className="flex items-center gap-2 pt-1">
+              <PrimaryButton onClick={handleVerify}>
+                <ShieldCheck className="h-3.5 w-3.5" />
+                Sign In &amp; Verify MFA
+              </PrimaryButton>
+              <GhostButton onClick={() => setActiveScreen("07_catalog_dashboard")}>
+                Enter Workspace Catalog
+              </GhostButton>
+            </div>
+            {statusMsg ? (
+              <div className="font-telemetry text-[11px] text-[#34D399]">{statusMsg}</div>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="p-6">
+          <SectionHeader title="Organization Tenant Switcher (MinIO S3 Quota)" />
+          <div className="mt-3 divide-y divide-[#242429] border border-[#242429]">
+            {organizations.map((org) => {
+              const usedGb = (org.storage_used_bytes / 1024 ** 3).toFixed(0);
+              const quotaGb = (org.storage_quota_bytes / 1024 ** 3).toFixed(0);
+              const pct = Math.round((org.storage_used_bytes / org.storage_quota_bytes) * 100);
+              const selected = org.id === activeOrgId;
+              return (
+                <button
+                  key={org.id}
+                  type="button"
+                  onClick={() => setActiveOrg(org.id)}
+                  className={`flex w-full items-center justify-between px-3 py-3 text-left transition-colors ${
+                    selected ? "bg-[#1E1E22]" : "bg-[#161619] hover:bg-[#1E1E22]"
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5">
+                    <Building2 className="h-4 w-4 text-[#9898A0]" />
+                    <div>
+                      <div className="text-[13px] font-medium text-[#EDEDEC]">{org.name}</div>
+                      <div className="font-telemetry text-[11px] text-[#5C5C64]">
+                        {org.slug} &bull; {org.tier}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="text-right">
+                    <div className="font-telemetry text-[12px] text-[#EDEDEC]">
+                      {usedGb} / {quotaGb} GB ({pct}%)
+                    </div>
+                    <StatusDot tone={selected ? "sage" : "muted"} label={selected ? "ACTIVE TENANT" : "SWITCH"} />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
