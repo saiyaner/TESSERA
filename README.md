@@ -75,7 +75,6 @@ TESSERA/
 ├── Cargo.toml                   # Rust workspace (4 crates)
 ├── docker-compose.yml           # Layanan opsional (minio, redis, otel-collector, postgres profile)
 ├── .env.example                 # Template konfigurasi environment
-├── PLAN.md                      # Roadmap implementasi terikat AC-01 s.d. AC-10
 ├── scripts/
 │   ├── dev.mjs                  # Launcher tunggal lokal untuk semua service (`npm run dev`)
 │   └── dev-services.mjs         # Local filesystem S3 (:9000) & in-memory Redis (:6379)
@@ -171,11 +170,3 @@ Buka `http://localhost:5173` → klik **Sign In** (atau **Get Started** untuk me
 | `AC-09` | Rust WASM pre-flight audit + verifikasi streaming full-object `SHA-256` di server | Terverifikasi |
 | `AC-10` | End-to-end journey Desktop (`1440×900`) & Mobile (`390×844`) + Guest `HTTP 410 Gone` | Terverifikasi |
 
----
-
-## Dokumen Referensi
-
-- [PLAN.md](PLAN.md) — Peta implementasi bertahap dan perintah verifikasi per fase
-- [tessera_product_requirements_document_prd.md](tessera_product_requirements_document_prd.md) — Product Requirements Document (PRD)
-- [tessera_semantic_design_system_design_md.md](tessera_semantic_design_system_design_md.md) — Semantic Design System (Warm Graphite & Signal Vermilion)
-- [tessera_system_engineering_workflows_workflow_md.md](tessera_system_engineering_workflows_workflow_md.md) — System Engineering Workflows
