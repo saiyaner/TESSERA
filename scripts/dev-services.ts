@@ -1,12 +1,12 @@
-// Local zero-Docker dev services for TESSERA v3.1:
-// 1. Filesystem-backed S3-compatible HTTP server on 127.0.0.1:9000 (.tessera-data/s3)
+// Local zero-Docker dev services for TESSERA v3.1 (Strict TypeScript):
+// 1. Filesystem-backed S3-compatible HTTP server on 127.0.0.1:9000 (.tessera-data/s3) with CORS
 // 2. In-memory RESP2 Redis-compatible TCP server on 127.0.0.1:6379
 // Starts automatically when running `npm run dev`.
 
 import crypto from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
-import net from "node:net";
+import http, { type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import net, { type Server as NetServer, type Socket } from "node:net";
 import path from "node:path";
 
 const DATA_ROOT = path.resolve(process.cwd(), ".tessera-data", "s3");
@@ -15,9 +15,20 @@ fs.mkdirSync(DATA_ROOT, { recursive: true });
 // =============================================================================
 // 1. Local S3-Compatible HTTP Server (Port 9000)
 // =============================================================================
-const multipartUploads = new Map(); // uploadId -> { bucket, key, parts: Map<number, { etag, data }> }
+interface MultipartPart {
+  etag: string;
+  data: Buffer;
+}
 
-function safePath(bucket, key = "") {
+interface MultipartUploadState {
+  bucket: string;
+  key: string;
+  parts: Map<number, MultipartPart>;
+}
+
+const multipartUploads = new Map<string, MultipartUploadState>();
+
+function safePath(bucket: string, key = ""): string {
   const bDir = path.join(DATA_ROOT, path.basename(bucket));
   if (!key) return bDir;
   const full = path.resolve(bDir, key);
@@ -25,22 +36,39 @@ function safePath(bucket, key = "") {
   return full;
 }
 
-function readBody(req) {
+function readBody(req: IncomingMessage): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    const chunks = [];
-    req.on("data", (c) => chunks.push(c));
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer | string) => {
+      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
+    });
     req.on("end", () => resolve(Buffer.concat(chunks)));
     req.on("error", reject);
   });
 }
 
-export function startLocalS3(port = 9000) {
+function applyS3CorsHeaders(req: IncomingMessage, res: ServerResponse): void {
+  const origin = req.headers.origin;
+  res.setHeader("Access-Control-Allow-Origin", origin ?? "http://localhost:5173");
+  res.setHeader("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, HEAD, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "*");
+  res.setHeader("Access-Control-Expose-Headers", "ETag, x-amz-version-id");
+}
+
+export function startLocalS3(port = 9000): Promise<HttpServer | null> {
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
       try {
-        const url = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+        applyS3CorsHeaders(req, res);
+        if (req.method === "OPTIONS") {
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+
+        const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
         const parts = url.pathname.replace(/^\/+/, "").split("/");
-        const bucket = decodeURIComponent(parts[0] || "");
+        const bucket = decodeURIComponent(parts[0] ?? "");
         const key = decodeURIComponent(parts.slice(1).join("/"));
 
         if (!bucket) {
@@ -70,7 +98,7 @@ export function startLocalS3(port = 9000) {
 
         // Multipart UploadPart: PUT /{bucket}/{key}?partNumber=N&uploadId=...
         if (req.method === "PUT" && url.searchParams.has("uploadId") && url.searchParams.has("partNumber")) {
-          const uploadId = url.searchParams.get("uploadId");
+          const uploadId = url.searchParams.get("uploadId") ?? "";
           const partNum = Number(url.searchParams.get("partNumber"));
           const state = multipartUploads.get(uploadId);
           if (!state) {
@@ -88,7 +116,7 @@ export function startLocalS3(port = 9000) {
 
         // Multipart Complete: POST /{bucket}/{key}?uploadId=...
         if (req.method === "POST" && url.searchParams.has("uploadId")) {
-          const uploadId = url.searchParams.get("uploadId");
+          const uploadId = url.searchParams.get("uploadId") ?? "";
           const state = multipartUploads.get(uploadId);
           if (!state) {
             res.writeHead(404);
@@ -103,13 +131,15 @@ export function startLocalS3(port = 9000) {
           fs.writeFileSync(filePath, combined);
           multipartUploads.delete(uploadId);
           res.writeHead(200, { "Content-Type": "application/xml" });
-          res.end(`<CompleteMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${key}</Key></CompleteMultipartUploadResult>`);
+          res.end(
+            `<CompleteMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${key}</Key></CompleteMultipartUploadResult>`
+          );
           return;
         }
 
         // Multipart Abort: DELETE /{bucket}/{key}?uploadId=...
         if (req.method === "DELETE" && url.searchParams.has("uploadId")) {
-          multipartUploads.delete(url.searchParams.get("uploadId"));
+          multipartUploads.delete(url.searchParams.get("uploadId") ?? "");
           res.writeHead(204);
           res.end();
           return;
@@ -166,9 +196,9 @@ export function startLocalS3(port = 9000) {
       }
     });
 
-    server.on("error", (err) => {
+    server.on("error", (err: NodeJS.ErrnoException) => {
       if (err.code === "EADDRINUSE") {
-        resolve(null); // Reuse existing S3/MinIO on port 9000
+        resolve(null);
       } else {
         reject(err);
       }
@@ -180,19 +210,28 @@ export function startLocalS3(port = 9000) {
 // =============================================================================
 // 2. Local RESP2 Redis-Compatible TCP Server (Port 6379)
 // =============================================================================
-const kv = new Map(); // key -> { val: Buffer, expiresAt: number | null }
-const buckets = new Map(); // rate-limit token buckets
+interface KvEntry {
+  val: Buffer;
+  expiresAt: number | null;
+}
 
-function parseRespCommands(buffer) {
-  const cmds = [];
+interface TokenBucketState {
+  tokens: number;
+  ts: number;
+}
+
+const kv = new Map<string, KvEntry>();
+const buckets = new Map<string, TokenBucketState>();
+
+function parseRespCommands(buffer: Buffer): { cmds: Buffer[][]; rest: Buffer } {
+  const cmds: Buffer[][] = [];
   let offset = 0;
 
   while (offset < buffer.length) {
     if (buffer[offset] !== 42) {
-      // Inline command fallback
       const nl = buffer.indexOf("\r\n", offset);
       if (nl === -1) break;
-      const line = buffer.slice(offset, nl).toString("utf8").trim();
+      const line = buffer.subarray(offset, nl).toString("utf8").trim();
       if (line) cmds.push(line.split(/\s+/).map((s) => Buffer.from(s)));
       offset = nl + 2;
       continue;
@@ -200,9 +239,9 @@ function parseRespCommands(buffer) {
 
     const lineEnd = buffer.indexOf("\r\n", offset);
     if (lineEnd === -1) break;
-    const count = Number(buffer.slice(offset + 1, lineEnd).toString("utf8"));
+    const count = Number(buffer.subarray(offset + 1, lineEnd).toString("utf8"));
     let pos = lineEnd + 2;
-    const args = [];
+    const args: Buffer[] = [];
     let incomplete = false;
 
     for (let i = 0; i < count; i++) {
@@ -215,14 +254,14 @@ function parseRespCommands(buffer) {
         incomplete = true;
         break;
       }
-      const byteLen = Number(buffer.slice(pos + 1, lenEnd).toString("utf8"));
+      const byteLen = Number(buffer.subarray(pos + 1, lenEnd).toString("utf8"));
       const dataStart = lenEnd + 2;
       const dataEnd = dataStart + byteLen;
       if (dataEnd + 2 > buffer.length) {
         incomplete = true;
         break;
       }
-      args.push(buffer.slice(dataStart, dataEnd));
+      args.push(buffer.subarray(dataStart, dataEnd));
       pos = dataEnd + 2;
     }
 
@@ -231,10 +270,10 @@ function parseRespCommands(buffer) {
     offset = pos;
   }
 
-  return { cmds, rest: buffer.slice(offset) };
+  return { cmds, rest: buffer.subarray(offset) };
 }
 
-function getLive(key) {
+function getLive(key: string): Buffer | null {
   const entry = kv.get(key);
   if (!entry) return null;
   if (entry.expiresAt !== null && Date.now() > entry.expiresAt) {
@@ -244,24 +283,26 @@ function getLive(key) {
   return entry.val;
 }
 
-function respBulk(buf) {
+function respBulk(buf: Buffer | null): Buffer {
   if (buf === null) return Buffer.from("$-1\r\n");
   return Buffer.concat([Buffer.from(`$${buf.length}\r\n`), buf, Buffer.from("\r\n")]);
 }
 
-export function startLocalRedis(port = 6379) {
+export function startLocalRedis(port = 6379): Promise<NetServer | null> {
   return new Promise((resolve, reject) => {
-    const server = net.createServer((socket) => {
-      let pending = Buffer.alloc(0);
+    const server = net.createServer((socket: Socket) => {
+      let pending: Buffer = Buffer.alloc(0);
 
-      socket.on("data", (chunk) => {
-        pending = Buffer.concat([pending, chunk]);
+      socket.on("data", (chunk: Buffer | string) => {
+        const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+        pending = Buffer.concat([pending, buf]);
         const { cmds, rest } = parseRespCommands(pending);
         pending = rest;
 
         for (const args of cmds) {
-          if (args.length === 0) continue;
-          const cmd = args[0].toString("utf8").toUpperCase();
+          const first = args[0];
+          if (!first) continue;
+          const cmd = first.toString("utf8").toUpperCase();
 
           if (cmd === "PING") {
             socket.write("+PONG\r\n");
@@ -270,44 +311,45 @@ export function startLocalRedis(port = 6379) {
           } else if (cmd === "HELLO") {
             socket.write("*6\r\n$6\r\nserver\r\n$5\r\nredis\r\n$5\r\nproto\r\n:2\r\n$2\r\nid\r\n:1\r\n");
           } else if (cmd === "GET") {
-            const key = args[1]?.toString("utf8") || "";
+            const key = args[1]?.toString("utf8") ?? "";
             socket.write(respBulk(getLive(key)));
           } else if (cmd === "GETDEL") {
-            const key = args[1]?.toString("utf8") || "";
+            const key = args[1]?.toString("utf8") ?? "";
             const val = getLive(key);
             kv.delete(key);
             socket.write(respBulk(val));
           } else if (cmd === "SET") {
-            const key = args[1]?.toString("utf8") || "";
-            const val = args[2] || Buffer.alloc(0);
-            let expiresAt = null;
+            const key = args[1]?.toString("utf8") ?? "";
+            const val = args[2] ?? Buffer.alloc(0);
+            let expiresAt: number | null = null;
             for (let i = 3; i < args.length - 1; i++) {
-              const opt = args[i].toString("utf8").toUpperCase();
-              if (opt === "EX") expiresAt = Date.now() + Number(args[i + 1].toString("utf8")) * 1000;
-              if (opt === "PX") expiresAt = Date.now() + Number(args[i + 1].toString("utf8"));
+              const opt = args[i]?.toString("utf8").toUpperCase() ?? "";
+              const optVal = Number(args[i + 1]?.toString("utf8") ?? "0");
+              if (opt === "EX") expiresAt = Date.now() + optVal * 1000;
+              if (opt === "PX") expiresAt = Date.now() + optVal;
             }
             kv.set(key, { val, expiresAt });
             socket.write("+OK\r\n");
           } else if (cmd === "SETEX") {
-            const key = args[1]?.toString("utf8") || "";
-            const ttl = Number(args[2]?.toString("utf8") || "0");
-            const val = args[3] || Buffer.alloc(0);
+            const key = args[1]?.toString("utf8") ?? "";
+            const ttl = Number(args[2]?.toString("utf8") ?? "0");
+            const val = args[3] ?? Buffer.alloc(0);
             kv.set(key, { val, expiresAt: Date.now() + ttl * 1000 });
             socket.write("+OK\r\n");
           } else if (cmd === "DEL") {
             let removed = 0;
             for (let i = 1; i < args.length; i++) {
-              if (kv.delete(args[i].toString("utf8"))) removed++;
+              const k = args[i]?.toString("utf8");
+              if (k && kv.delete(k)) removed++;
             }
             socket.write(`:${removed}\r\n`);
           } else if (cmd === "PUBLISH") {
             socket.write(":1\r\n");
           } else if (cmd === "EVAL" || cmd === "EVALSHA") {
-            // Token-bucket rate limiter script support
-            const key = args[3]?.toString("utf8") || "default";
-            const capacity = Number(args[4]?.toString("utf8") || "10");
-            const refill = Number(args[5]?.toString("utf8") || "1");
-            const nowMs = Number(args[6]?.toString("utf8") || String(Date.now()));
+            const key = args[3]?.toString("utf8") ?? "default";
+            const capacity = Number(args[4]?.toString("utf8") ?? "10");
+            const refill = Number(args[5]?.toString("utf8") ?? "1");
+            const nowMs = Number(args[6]?.toString("utf8") ?? String(Date.now()));
             let state = buckets.get(key);
             if (!state) {
               state = { tokens: capacity, ts: nowMs };
@@ -333,9 +375,9 @@ export function startLocalRedis(port = 6379) {
       socket.on("error", () => {});
     });
 
-    server.on("error", (err) => {
+    server.on("error", (err: NodeJS.ErrnoException) => {
       if (err.code === "EADDRINUSE") {
-        resolve(null); // Reuse existing Redis on port 6379
+        resolve(null);
       } else {
         reject(err);
       }

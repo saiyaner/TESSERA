@@ -1430,3 +1430,232 @@ async fn ac09_multipart_upload_streaming_sha256_and_corrupt_checksum_deletion() 
     assert_eq!(tid, "4bf92f3577b34da6a3ce929d0e0e4736");
     assert!(out_tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
 }
+
+#[tokio::test]
+async fn ac09_parallel_quota_reservation_allows_only_one_winner_and_releases_on_complete() {
+    use shared_protocol::rest::{
+        CompleteUploadRequest, CompletedPartEtag, InitiateUploadRequest,
+    };
+    use sync_server::s3::S3Client;
+    use sync_server::uploads::{complete_multipart_upload, initiate_multipart_upload};
+
+    let (app_pool, admin_pool, auth, _ws_hub) = connect_test_stack().await;
+    let fx = seed_fixture(&admin_pool, &auth).await;
+    let s3 = S3Client::from_env().expect("s3 client from env");
+    s3.ensure_bucket(&s3.buckets.raw, false).await.unwrap();
+
+    // Tighten organization quota to 1000 bytes so two 600-byte parallel uploads cannot both fit
+    sqlx::query("UPDATE organizations SET storage_quota_bytes = 1000, storage_used_bytes = 0, reserved_storage_bytes = 0 WHERE id = $1")
+        .bind(fx.org_id)
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let claims = JwtClaims {
+        sub: fx.user_artist,
+        org_id: fx.org_id,
+        session_id: Uuid::new_v4(),
+        org_role: OrgRole::Member,
+        can_approve_release: false,
+        mfa_verified: false,
+        mfa_verified_at: None,
+        iat: 0,
+        exp: usize::MAX,
+    };
+
+    let payload = vec![b'T'; 600];
+    let sha = hex::encode(Sha256::digest(&payload));
+
+    let req1 = InitiateUploadRequest {
+        original_filename: "parallel_a.glb".into(),
+        expected_size_bytes: 600,
+        expected_sha256: sha.clone(),
+        part_size_bytes: 5 * 1024 * 1024,
+    };
+    let req2 = InitiateUploadRequest {
+        original_filename: "parallel_b.glb".into(),
+        expected_size_bytes: 600,
+        expected_sha256: sha.clone(),
+        part_size_bytes: 5 * 1024 * 1024,
+    };
+
+    let (res1, res2) = tokio::join!(
+        initiate_multipart_upload(&app_pool, &s3, &claims, fx.main_branch_id, &req1),
+        initiate_multipart_upload(&app_pool, &s3, &claims, fx.main_branch_id, &req2),
+    );
+
+    let (winner, loser_err) = match (res1, res2) {
+        (Ok(w), Err(e)) | (Err(e), Ok(w)) => (w, e),
+        (Ok(_), Ok(_)) => panic!("both parallel uploads succeeded past quota!"),
+        (Err(e1), Err(e2)) => panic!("both failed unexpectedly: {e1} / {e2}"),
+    };
+
+    assert_eq!(loser_err.code(), "ERR_STORAGE_QUOTA_EXCEEDED");
+    assert_eq!(
+        loser_err.status_code(),
+        axum::http::StatusCode::PAYLOAD_TOO_LARGE
+    );
+
+    let (used_after_init, reserved_after_init): (i64, i64) = sqlx::query_as(
+        "SELECT storage_used_bytes, reserved_storage_bytes FROM organizations WHERE id = $1",
+    )
+    .bind(fx.org_id)
+    .fetch_one(&admin_pool)
+    .await
+    .unwrap();
+    assert_eq!(used_after_init, 0);
+    assert_eq!(reserved_after_init, 600);
+
+    // Complete the winning upload -> moves 600 bytes from reserved_storage_bytes to storage_used_bytes
+    let etag = s3
+        .upload_part(
+            &s3.buckets.raw,
+            &winner.raw_storage_key,
+            &winner.s3_multipart_upload_id,
+            1,
+            payload,
+        )
+        .await
+        .unwrap();
+
+    complete_multipart_upload(
+        &app_pool,
+        &s3,
+        &claims,
+        winner.session_id,
+        &CompleteUploadRequest {
+            parts: vec![CompletedPartEtag {
+                part_number: 1,
+                etag,
+            }],
+        },
+    )
+    .await
+    .expect("winning upload completes cleanly");
+
+    let (used_after_complete, reserved_after_complete): (i64, i64) = sqlx::query_as(
+        "SELECT storage_used_bytes, reserved_storage_bytes FROM organizations WHERE id = $1",
+    )
+    .bind(fx.org_id)
+    .fetch_one(&admin_pool)
+    .await
+    .unwrap();
+    assert_eq!(used_after_complete, 600);
+    assert_eq!(reserved_after_complete, 0);
+}
+
+#[tokio::test]
+async fn ac09_expired_upload_completion_is_rejected_410_and_releases_reservation_idempotently() {
+    use shared_protocol::rest::{
+        CompleteUploadRequest, CompletedPartEtag, InitiateUploadRequest,
+    };
+    use sync_server::s3::S3Client;
+    use sync_server::uploads::{
+        clean_expired_upload_sessions_once, complete_multipart_upload, initiate_multipart_upload,
+    };
+
+    let (app_pool, admin_pool, auth, _ws_hub) = connect_test_stack().await;
+    let fx = seed_fixture(&admin_pool, &auth).await;
+    let s3 = S3Client::from_env().expect("s3 client from env");
+    s3.ensure_bucket(&s3.buckets.raw, false).await.unwrap();
+
+    sqlx::query("UPDATE organizations SET storage_quota_bytes = 2000, storage_used_bytes = 0, reserved_storage_bytes = 0 WHERE id = $1")
+        .bind(fx.org_id)
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    let claims = JwtClaims {
+        sub: fx.user_artist,
+        org_id: fx.org_id,
+        session_id: Uuid::new_v4(),
+        org_role: OrgRole::Member,
+        can_approve_release: false,
+        mfa_verified: false,
+        mfa_verified_at: None,
+        iat: 0,
+        exp: usize::MAX,
+    };
+
+    let payload = vec![b'X'; 800];
+    let sha = hex::encode(Sha256::digest(&payload));
+
+    let init = initiate_multipart_upload(
+        &app_pool,
+        &s3,
+        &claims,
+        fx.main_branch_id,
+        &InitiateUploadRequest {
+            original_filename: "expired_session.glb".into(),
+            expected_size_bytes: 800,
+            expected_sha256: sha.clone(),
+            part_size_bytes: 5 * 1024 * 1024,
+        },
+    )
+    .await
+    .unwrap();
+
+    let (reserved_before,): (i64,) =
+        sqlx::query_as("SELECT reserved_storage_bytes FROM organizations WHERE id = $1")
+            .bind(fx.org_id)
+            .fetch_one(&admin_pool)
+            .await
+            .unwrap();
+    assert_eq!(reserved_before, 800);
+
+    // Expire the session directly in DB
+    sqlx::query("UPDATE asset_upload_sessions SET expires_at = NOW() - INTERVAL '10 seconds' WHERE id = $1")
+        .bind(init.session_id)
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+
+    // Completion must fail with 410 GONE / ERR_UPLOAD_SESSION_EXPIRED and release reservation
+    let err = complete_multipart_upload(
+        &app_pool,
+        &s3,
+        &claims,
+        init.session_id,
+        &CompleteUploadRequest {
+            parts: vec![CompletedPartEtag {
+                part_number: 1,
+                etag: "deadbeef".into(),
+            }],
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code(), "ERR_UPLOAD_SESSION_EXPIRED");
+    assert_eq!(err.status_code(), axum::http::StatusCode::GONE);
+
+    let (status_after, released_at): (String, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+        "SELECT status::text, reservation_released_at FROM asset_upload_sessions WHERE id = $1",
+    )
+    .bind(init.session_id)
+    .fetch_one(&admin_pool)
+    .await
+    .unwrap();
+    assert_eq!(status_after, "EXPIRED");
+    assert!(released_at.is_some());
+
+    // Repeated cleaner calls + second completion retry must remain idempotent with 0 reserved bytes
+    let _ = clean_expired_upload_sessions_once(&app_pool, &s3).await.unwrap();
+    let retry_err = complete_multipart_upload(
+        &app_pool,
+        &s3,
+        &claims,
+        init.session_id,
+        &CompleteUploadRequest { parts: vec![] },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(retry_err.code(), "ERR_UPLOAD_SESSION_EXPIRED");
+
+    let (reserved_after,): (i64,) =
+        sqlx::query_as("SELECT reserved_storage_bytes FROM organizations WHERE id = $1")
+            .bind(fx.org_id)
+            .fetch_one(&admin_pool)
+            .await
+            .unwrap();
+    assert_eq!(reserved_after, 0);
+}

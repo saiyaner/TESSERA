@@ -5,20 +5,42 @@ import { useStudioStore } from "../../store/useStudioStore";
 
 /** Screen 06 — Auth, Hardware-Backed TOTP MFA & Multi-Tenant Organization Switcher. */
 export function AuthTenantPage() {
-  const { organizations, activeOrgId, setActiveOrg, mfaVerified, setMfaVerified, setActiveScreen } =
-    useStudioStore();
-  const [email, setEmail] = useState("nadia@kinetix.studio");
-  const [password, setPassword] = useState("••••••••••••••••");
-  const [totp, setTotp] = useState("482910");
+  const {
+    currentUser,
+    organizations,
+    activeOrgId,
+    setActiveOrg,
+    mfaVerified,
+    loginAccountAsync,
+    verifyMfaAsync,
+    isDemoSandbox,
+    setActiveScreen,
+  } = useStudioStore();
+  const [email, setEmail] = useState(currentUser?.email ?? "");
+  const [password, setPassword] = useState("");
+  const [totp, setTotp] = useState("");
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [isError, setIsError] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
 
-  const handleVerify = () => {
-    if (!/^\d{6}$/.test(totp.trim())) {
-      setStatusMsg("Enter a valid 6-digit RFC 6238 TOTP code.");
-      return;
+  const handleVerify = async () => {
+    setSubmitting(true);
+    try {
+      const err =
+        password.trim().length > 0 && email.trim().length > 0
+          ? await loginAccountAsync(email, password, totp)
+          : await verifyMfaAsync(totp);
+      if (err) {
+        setIsError(true);
+        setStatusMsg(err);
+        return;
+      }
+      setIsError(false);
+      setPassword("");
+      setStatusMsg("EdDSA JWT (15m) + HttpOnly refresh rotation active. TOTP MFA verified by sync-server.");
+    } finally {
+      setSubmitting(false);
     }
-    setMfaVerified(true);
-    setStatusMsg("EdDSA JWT (15m) + HttpOnly refresh rotation active. TOTP MFA verified.");
   };
 
   return (
@@ -64,15 +86,17 @@ export function AuthTenantPage() {
               <input
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
+                placeholder="name@studio.com"
                 className="rounded-[4px] border border-[#242429] bg-[#161619] px-3 py-2 text-[13px] text-[#EDEDEC] outline-none focus:border-[#323238]"
               />
             </label>
             <label className="grid gap-1 text-[12px] text-[#9898A0]">
-              Password (Argon2id)
+              Password (Argon2id — enter only when re-authenticating)
               <input
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
+                placeholder="Leave blank to verify active session TOTP"
                 className="rounded-[4px] border border-[#242429] bg-[#161619] px-3 py-2 text-[13px] text-[#EDEDEC] outline-none focus:border-[#323238]"
               />
             </label>
@@ -83,22 +107,25 @@ export function AuthTenantPage() {
               </span>
               <input
                 maxLength={6}
+                placeholder="000000"
                 value={totp}
                 onChange={(e) => setTotp(e.target.value)}
                 className="w-44 rounded-[4px] border border-[#323238] bg-[#161619] px-3 py-2 font-telemetry text-[16px] tracking-[0.28em] text-[#EDEDEC] outline-none focus:border-[#F2542D]"
               />
             </label>
             <div className="flex items-center gap-2 pt-1">
-              <PrimaryButton onClick={handleVerify}>
+              <PrimaryButton disabled={submitting} onClick={() => void handleVerify()}>
                 <ShieldCheck className="h-3.5 w-3.5" />
-                Sign In &amp; Verify MFA
+                {submitting ? "Verifying..." : isDemoSandbox ? "Verify MFA (Requires Live Server)" : "Verify Session & MFA"}
               </PrimaryButton>
               <GhostButton onClick={() => setActiveScreen("07_catalog_dashboard")}>
                 Enter Workspace Catalog
               </GhostButton>
             </div>
             {statusMsg ? (
-              <div className="font-telemetry text-[11px] text-[#34D399]">{statusMsg}</div>
+              <div className={`font-telemetry text-[11px] ${isError ? "text-[#F87171]" : "text-[#34D399]"}`}>
+                {statusMsg}
+              </div>
             ) : null}
           </div>
         </div>

@@ -44,6 +44,14 @@ export interface UserProfileDto {
     created_at: string;
 }
 
+export interface RegisterRequest {
+    display_name: string;
+    email: string;
+    password: string;
+    org_name: string;
+    enable_mfa: boolean;
+}
+
 export interface LoginRequest {
     email: string;
     password: string;
@@ -69,6 +77,15 @@ export interface MfaVerifyRequest {
 
 export interface RefreshTokenResponse {
     access_token: string;
+    expires_in_seconds: number;
+}
+
+export interface IssueWsTicketRequest {
+    branch_id: string;
+}
+
+export interface IssueWsTicketResponse {
+    ticket: string;
     expires_in_seconds: number;
 }
 
@@ -190,7 +207,7 @@ export interface CreateBranchRequest {
     parent_branch_id: string;
 }
 
-export type UploadStatus = "INITIATED" | "UPLOADING" | "COMPLETED" | "EXPIRED" | "ABORTED" | "FAILED";
+export type UploadStatus = "INITIATED" | "UPLOADING" | "COMPLETING" | "COMPLETED" | "EXPIRED" | "ABORTED" | "FAILED";
 
 export interface InitiateUploadRequest {
     original_filename: string;

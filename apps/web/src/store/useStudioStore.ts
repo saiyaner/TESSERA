@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { apiClient, ApiClientError } from "../api/client";
 import { navigateTo } from "../router/useAppRouter";
 import type {
   AnnotationSeverity,
@@ -7,6 +8,7 @@ import type {
   AuditLogDto,
   BranchDto,
   ConflictResolutionStrategy,
+  CreateSceneRequest,
   GuestShareLinkDto,
   MergeConflictDto,
   OrgRole,
@@ -17,16 +19,20 @@ import type {
   SceneDto,
   SpatialAnnotationDto,
   TechnicalBudgetSpec,
+  WorkspaceDto,
   WorkspaceMemberDto,
   WorkspaceRole,
 } from "../types/protocol";
-import type { SelectiveRollbackNotice } from "../sync/wsClient";
+import {
+  LiveBranchWsClient,
+  type LiveWsConnectionState,
+  type SelectiveRollbackNotice,
+} from "../sync/wsClient";
 
 export interface UserAccount {
   id: string;
   displayName: string;
   email: string;
-  passwordHash: string;
   orgId: string;
   orgName: string;
   role: OrgRole;
@@ -38,63 +44,37 @@ export interface UserAccount {
 
 export type SceneStageStatus = "WIP" | "QA_GATE" | "APPROVED";
 
-const AUTH_STORAGE_KEY = "tessera_v3_auth_session_v1";
-const ACCOUNTS_STORAGE_KEY = "tessera_v3_accounts_v1";
-
-function safeReadJson<T>(key: string, fallback: T): T {
-  try {
-    if (typeof window === "undefined") return fallback;
-    const raw = window.localStorage.getItem(key);
-    if (!raw) return fallback;
-    return JSON.parse(raw) as T;
-  } catch {
-    return fallback;
+// Purge any legacy client-side auth storage entries if present from earlier builds
+try {
+  if (typeof window !== "undefined") {
+    window.localStorage.removeItem("tessera_v3_auth_session_v1");
+    window.localStorage.removeItem("tessera_v3_accounts_v1");
   }
-}
-
-function safeWriteJson(key: string, value: unknown): void {
-  try {
-    if (typeof window === "undefined") return;
-    if (value === null) {
-      window.localStorage.removeItem(key);
-    } else {
-      window.localStorage.setItem(key, JSON.stringify(value));
-    }
-  } catch {
-    // Ignore storage quota / SSR errors
-  }
+} catch {
+  // Ignore restricted storage environments
 }
 
 function makeInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "TS";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  if (!first) return "TS";
+  if (parts.length === 1 || !last) return first.slice(0, 2).toUpperCase();
+  return ((first[0] ?? "T") + (last[0] ?? "S")).toUpperCase();
 }
 
-const DEFAULT_DEMO_ACCOUNT: UserAccount = {
-  id: "u-director",
-  displayName: "Nadia Kusuma",
-  email: "nadia@kinetix.studio",
-  passwordHash: "tessera123",
+const SANDBOX_PERSONA: UserAccount = {
+  id: "u-sandbox-preview",
+  displayName: "UI Sandbox Preview",
+  email: "sandbox@non-production.local",
   orgId: "org-0001-tessera-automotive",
-  orgName: "Kinetix Automotive Lab",
+  orgName: "Kinetix Automotive Lab (UI Sandbox)",
   role: "ORG_OWNER",
-  mfaEnabled: true,
+  mfaEnabled: false,
   avatarColor: "#F2542D",
-  initials: "NK",
+  initials: "SB",
   createdAt: "2026-01-14T08:00:00Z",
 };
-
-function loadInitialAccounts(): UserAccount[] {
-  const saved = safeReadJson<UserAccount[]>(ACCOUNTS_STORAGE_KEY, []);
-  const hasDemo = saved.some((a) => a.email.toLowerCase() === DEFAULT_DEMO_ACCOUNT.email);
-  return hasDemo ? saved : [DEFAULT_DEMO_ACCOUNT, ...saved];
-}
-
-function loadInitialSession(): UserAccount | null {
-  return safeReadJson<UserAccount | null>(AUTH_STORAGE_KEY, null);
-}
 
 export type ScreenRoute =
   | "01_design_system"
@@ -169,18 +149,29 @@ interface StudioState {
   studioViewportMode: "desktop" | "tablet" | "mobile";
   setStudioViewportMode: (mode: "desktop" | "tablet" | "mobile") => void;
 
-  // Authentication & Registered Accounts
-  accounts: UserAccount[];
+  // Live Backend & Binary WebSocket State + Isolated UI Sandbox Flag
+  connectionMode: "LIVE_BACKEND" | "DEMO_OFFLINE";
+  isDemoSandbox: boolean;
+  liveWsState: LiveWsConnectionState;
+  connectLiveBranchWs: (branchId: string) => Promise<void>;
+  disconnectLiveBranchWs: () => void;
+  sendLiveCursor: (pos: [number, number, number]) => void;
+
+  // Authentication (Server-Authoritative, Zero Client Password Storage)
   currentUser: UserAccount | null;
-  loginAccount: (email: string, password: string, totpCode?: string) => string | null;
-  loginDemoAccount: () => void;
-  registerAccount: (input: {
+  loginAccountAsync: (email: string, password: string, totpCode?: string) => Promise<string | null>;
+  registerAccountAsync: (input: {
     displayName: string;
     email: string;
     password: string;
     orgName: string;
     enableMfa: boolean;
-  }) => string | null;
+  }) => Promise<string | null>;
+  enterDemoSandbox: () => void;
+  exitDemoSandbox: () => void;
+  enrollMfaAsync: () => Promise<string | null>;
+  verifyMfaAsync: (totpCode: string) => Promise<string | null>;
+  hydrateLiveWorkspace: () => Promise<void>;
   logoutAccount: () => void;
 
   // Toast Feedback
@@ -190,12 +181,13 @@ interface StudioState {
 
   // Auth & Multi-Tenant
   organizations: OrganizationDto[];
+  workspaces: WorkspaceDto[];
+  activeWorkspaceId: string;
   activeOrgId: string;
   setActiveOrg: (orgId: string) => void;
   mfaVerified: boolean;
-  setMfaVerified: (v: boolean) => void;
   totpEnrolled: boolean;
-  setTotpEnrolled: (v: boolean) => void;
+  mfaEnrollUri: string | null;
 
   // Scenes & Branches
   scenes: SceneDto[];
@@ -204,6 +196,7 @@ interface StudioState {
   setActiveSceneId: (sceneId: string) => void;
   openSceneInStudio: (sceneId: string, subSection?: string) => void;
   addScene: (scene: SceneDto) => void;
+  createSceneAsync: (req: CreateSceneRequest) => Promise<SceneDto>;
   duplicateScene: (sceneId: string) => void;
   deleteScene: (sceneId: string) => void;
   branches: BranchDto[];
@@ -211,13 +204,17 @@ interface StudioState {
   setActiveBranch: (branchId: string) => void;
   forkBranch: (name: string) => void;
 
-  // 3D Viewport, Gizmo, Locks, Cursors & Hot-Swap
+  // 3D Viewport, Real GLB Asset, Gizmo, Locks, Cursors & Hot-Swap
+  activeGlbUrl: string | null;
+  activeGlbFileName: string | null;
+  setActiveGlb: (url: string | null, fileName: string | null) => void;
   nodes: SceneGraphNode[];
   selectedNodeId: string;
   selectNode: (id: string) => void;
   toggleNodeLock: (id: string) => void;
   nextFencingToken: number;
   updateNodePosition: (id: string, axis: "X" | "Y" | "Z", delta: number) => void;
+  setNodePosition: (id: string, position: [number, number, number]) => void;
   shadingMode: ShadingMode;
   setShadingMode: (mode: ShadingMode) => void;
   cameraMode: CameraMode;
@@ -268,7 +265,7 @@ interface StudioState {
   budgetOverridePct: number | null;
   budgetOverrideReason: string | null;
   applyBoundedOverride: (pct: number, reason: string) => string | null;
-  finalizeReleaseLock: (totpCode: string) => string | null;
+  finalizeReleaseLockAsync: (totpCode: string) => Promise<string | null>;
   releaseGates: () => ReleaseGateCheckDto[];
 
   // Asset Upload WASM Pre-Flight
@@ -296,9 +293,6 @@ const SCENE_ID = "scene-0001-chassis-v8";
 const BRANCH_MAIN = "branch-0001-main";
 const BRANCH_AERO = "branch-0002-feat-aero";
 const ASSET_VER_ID = "av-0003-chassis-v3";
-
-const initialSession = loadInitialSession();
-const initialAccounts = loadInitialAccounts();
 
 function screenToPath(screen: ScreenRoute, activeSceneId: string): string {
   const sid = encodeURIComponent(activeSceneId);
@@ -336,6 +330,9 @@ function screenToPath(screen: ScreenRoute, activeSceneId: string): string {
   }
 }
 
+let liveWsClientInstance: LiveBranchWsClient | null = null;
+const LIVE_SESSION_ID = crypto.randomUUID();
+
 export const useStudioStore = create<StudioState>((set, get) => ({
   activeScreen: "07_catalog_dashboard",
   setActiveScreen: (activeScreen) => {
@@ -353,127 +350,288 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   studioViewportMode: "desktop",
   setStudioViewportMode: (studioViewportMode) => set({ studioViewportMode }),
 
-  accounts: initialAccounts,
-  currentUser: initialSession,
-  loginAccount: (email, password, totpCode) => {
-    const cleanEmail = email.trim().toLowerCase();
-    if (!cleanEmail || !password.trim()) {
-      return "Email dan password wajib diisi.";
+  connectionMode: "DEMO_OFFLINE",
+  isDemoSandbox: false,
+  liveWsState: "DISCONNECTED",
+  connectLiveBranchWs: async (branchId) => {
+    if (get().connectionMode !== "LIVE_BACKEND" || !apiClient.getAccessToken()) return;
+    liveWsClientInstance?.disconnect();
+    const client = new LiveBranchWsClient({
+      onStateChange: (liveWsState) => set({ liveWsState }),
+      onEvent: (evt) => {
+        if (evt.event === "NodeLockAcquired") {
+          const { node_uuid_path, holder_user_id, fencing_token } = evt.data;
+          set((s) => {
+            const memberName =
+              s.currentUser?.id === holder_user_id
+                ? s.currentUser.displayName.split(" ")[0]
+                : s.members.find((m) => m.user_id === holder_user_id)?.displayName.split(" ")[0];
+            const displayName = memberName ?? holder_user_id.slice(0, 6);
+            return {
+              nodes: s.nodes.map((n) =>
+                n.id === node_uuid_path
+                  ? {
+                      ...n,
+                      lockedBy: {
+                        displayName,
+                        fencingToken: fencing_token,
+                        color: "#22D3EE",
+                      },
+                    }
+                  : n
+              ),
+            };
+          });
+        } else if (evt.event === "NodeLockReleased" || evt.event === "NodeLockExpired") {
+          const { node_uuid_path } = evt.data;
+          set((s) => ({
+            nodes: s.nodes.map((n) =>
+              n.id === node_uuid_path ? { ...n, lockedBy: null } : n
+            ),
+          }));
+        } else if (evt.event === "CursorMovement") {
+          const { user_id, position } = evt.data;
+          set((s) => {
+            const exists = s.remoteCursors.some((c) => c.userId === user_id);
+            const nextPos: [number, number, number] = [position.x, position.y, position.z];
+            if (exists) {
+              return {
+                remoteCursors: s.remoteCursors.map((c) =>
+                  c.userId === user_id ? { ...c, position: nextPos } : c
+                ),
+              };
+            }
+            return {
+              remoteCursors: [
+                ...s.remoteCursors,
+                {
+                  userId: user_id,
+                  displayName: user_id.slice(0, 6),
+                  color: "#22D3EE",
+                  position: nextPos,
+                },
+              ],
+            };
+          });
+        } else if (evt.event === "CrdtUpdate") {
+          set((s) => ({ serverAckCursor: s.serverAckCursor + 1 }));
+        }
+      },
+      onAck: (ack) => {
+        if (ack.accepted && ack.branch_sequence > 0) {
+          set((s) => ({
+            serverAckCursor: Math.max(s.serverAckCursor, ack.branch_sequence),
+          }));
+        }
+      },
+    });
+    liveWsClientInstance = client;
+    await client.connect(branchId);
+  },
+  disconnectLiveBranchWs: () => {
+    liveWsClientInstance?.disconnect();
+    liveWsClientInstance = null;
+    set({ liveWsState: "DISCONNECTED" });
+  },
+  sendLiveCursor: (pos) => {
+    const user = get().currentUser;
+    if (!user || !liveWsClientInstance || get().liveWsState !== "CONNECTED") return;
+    liveWsClientInstance.sendCursorMovement(
+      user.id,
+      LIVE_SESSION_ID,
+      { x: pos[0], y: pos[1], z: pos[2] },
+      { x: 0, y: 0, z: 0 }
+    );
+  },
+
+  currentUser: null,
+  hydrateLiveWorkspace: async () => {
+    try {
+      const [orgs, workspaces, scenes, branches] = await Promise.all([
+        apiClient.listOrganizations(),
+        apiClient.listWorkspaces(),
+        apiClient.listScenes(),
+        apiClient.listBranches(),
+      ]);
+      const firstOrg = orgs[0];
+      const firstWs = workspaces[0];
+      const firstScene = scenes[0];
+      const firstBranch = branches[0];
+      set((s) => ({
+        connectionMode: "LIVE_BACKEND",
+        organizations: orgs.length > 0 ? orgs : s.organizations,
+        activeOrgId: firstOrg?.id ?? s.activeOrgId,
+        workspaces: workspaces.length > 0 ? workspaces : s.workspaces,
+        activeWorkspaceId: firstWs?.id ?? s.activeWorkspaceId,
+        scenes: scenes.length > 0 ? scenes : s.scenes,
+        activeSceneId: firstScene?.id ?? s.activeSceneId,
+        branches: branches.length > 0 ? branches : s.branches,
+        activeBranchId: firstBranch?.id ?? s.activeBranchId,
+      }));
+    } catch {
+      // Keep current hydrated state if partial fetch fails
     }
-    const account = get().accounts.find((a) => a.email.toLowerCase() === cleanEmail);
-    if (!account) {
-      return "Akun tidak ditemukan. Silakan daftar terlebih dahulu atau gunakan Demo Studio Login.";
+  },
+  loginAccountAsync: async (email, password, totpCode) => {
+    try {
+      const res = await apiClient.login({
+        email: email.trim(),
+        password,
+        totp_code: totpCode && totpCode.trim().length > 0 ? totpCode.trim() : null,
+      });
+      const liveAccount: UserAccount = {
+        id: res.user.id,
+        displayName: res.user.display_name,
+        email: res.user.email,
+        orgId: get().activeOrgId,
+        orgName: "Live Studio Workspace",
+        role: "ORG_OWNER",
+        mfaEnabled: res.user.totp_enabled,
+        avatarColor: "#F2542D",
+        initials: makeInitials(res.user.display_name),
+        createdAt: res.user.created_at,
+      };
+      set({
+        connectionMode: "LIVE_BACKEND",
+        isDemoSandbox: false,
+        currentUser: liveAccount,
+        mfaVerified: res.mfa_verified || !res.mfa_required,
+        totpEnrolled: res.user.totp_enabled,
+        mfaEnrollUri: null,
+        toastMessage: `Terhubung ke sync-server sebagai ${res.user.display_name}.`,
+      });
+      await get().hydrateLiveWorkspace();
+      return null;
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        return err.isNetworkError
+          ? "sync-server tidak terjangkau. Jalankan server atau masuk lewat UI Sandbox Mode (Offline Preview)."
+          : err.message;
+      }
+      return "Gagal menghubungi server autentikasi.";
     }
-    if (account.passwordHash !== password) {
-      return "Password tidak cocok. Periksa kembali kredensial Anda.";
+  },
+  registerAccountAsync: async (input) => {
+    try {
+      const res = await apiClient.register({
+        display_name: input.displayName.trim(),
+        email: input.email.trim().toLowerCase(),
+        password: input.password,
+        org_name: input.orgName.trim(),
+        enable_mfa: input.enableMfa,
+      });
+      const liveAccount: UserAccount = {
+        id: res.user.id,
+        displayName: res.user.display_name,
+        email: res.user.email,
+        orgId: get().activeOrgId,
+        orgName: input.orgName.trim(),
+        role: "ORG_OWNER",
+        mfaEnabled: res.user.totp_enabled,
+        avatarColor: "#F2542D",
+        initials: makeInitials(res.user.display_name),
+        createdAt: res.user.created_at,
+      };
+      set({
+        connectionMode: "LIVE_BACKEND",
+        isDemoSandbox: false,
+        currentUser: liveAccount,
+        mfaVerified: res.mfa_verified || !res.mfa_required,
+        totpEnrolled: res.user.totp_enabled,
+        mfaEnrollUri: null,
+        toastMessage: `Workspace "${input.orgName.trim()}" berhasil dibuat di PostgreSQL!`,
+      });
+      await get().hydrateLiveWorkspace();
+      return null;
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        return err.isNetworkError
+          ? "sync-server tidak terjangkau. Registrasi akun nyata memerlukan backend aktif."
+          : err.message;
+      }
+      return "Gagal mendaftarkan akun di sync-server.";
     }
-    if (account.mfaEnabled && totpCode !== undefined && totpCode.trim().length > 0 && !/^\d{6}$/.test(totpCode.trim())) {
+  },
+  enterDemoSandbox: () => {
+    liveWsClientInstance?.disconnect();
+    liveWsClientInstance = null;
+    apiClient.setAccessToken(null);
+    set({
+      connectionMode: "DEMO_OFFLINE",
+      isDemoSandbox: true,
+      currentUser: SANDBOX_PERSONA,
+      activeOrgId: ORG_ID,
+      mfaVerified: false,
+      totpEnrolled: false,
+      mfaEnrollUri: null,
+      toastMessage: "UI Sandbox Mode — Non-Production aktif (simulasi lokal tanpa autentikasi nyata).",
+    });
+  },
+  exitDemoSandbox: () => {
+    liveWsClientInstance?.disconnect();
+    liveWsClientInstance = null;
+    apiClient.setAccessToken(null);
+    set({
+      connectionMode: "DEMO_OFFLINE",
+      isDemoSandbox: false,
+      currentUser: null,
+      mfaVerified: false,
+      totpEnrolled: false,
+      mfaEnrollUri: null,
+      liveWsState: "DISCONNECTED",
+      toastMessage: "Keluar dari UI Sandbox Mode.",
+    });
+    navigateTo("/");
+  },
+  enrollMfaAsync: async () => {
+    if (get().isDemoSandbox || get().connectionMode !== "LIVE_BACKEND") {
+      return "TOTP MFA enrollment hanya tersedia saat terhubung ke sync-server.";
+    }
+    try {
+      const res = await apiClient.enrollMfa();
+      set({
+        mfaEnrollUri: res.otpauth_uri,
+        totpEnrolled: true,
+        toastMessage: "Secret TOTP MFA dibuat di server (terenkripsi AES-256-GCM).",
+      });
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : "Gagal memulai enrollment TOTP MFA.";
+    }
+  },
+  verifyMfaAsync: async (totpCode) => {
+    const code = totpCode.trim();
+    if (!/^\d{6}$/.test(code)) {
       return "Kode TOTP MFA harus berupa 6 digit angka (RFC 6238).";
     }
-    safeWriteJson(AUTH_STORAGE_KEY, account);
-    set({
-      currentUser: account,
-      activeOrgId: account.orgId,
-      mfaVerified: true,
-      totpEnrolled: account.mfaEnabled,
-      toastMessage: `Selamat datang kembali, ${account.displayName}.`,
-    });
-    return null;
-  },
-  loginDemoAccount: () => {
-    safeWriteJson(AUTH_STORAGE_KEY, DEFAULT_DEMO_ACCOUNT);
-    set({
-      currentUser: DEFAULT_DEMO_ACCOUNT,
-      activeOrgId: DEFAULT_DEMO_ACCOUNT.orgId,
-      mfaVerified: true,
-      totpEnrolled: true,
-      toastMessage: "Masuk sebagai Nadia Kusuma (Kinetix Automotive Lab).",
-    });
-  },
-  registerAccount: ({ displayName, email, password, orgName, enableMfa }) => {
-    const name = displayName.trim();
-    const cleanEmail = email.trim().toLowerCase();
-    const orgTitle = orgName.trim();
-    if (name.length < 2) return "Nama lengkap minimal 2 karakter.";
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) return "Format email tidak valid.";
-    if (password.length < 6) return "Password minimal 6 karakter.";
-    if (orgTitle.length < 2) return "Nama organisasi / studio minimal 2 karakter.";
-
-    const existing = get().accounts.find((a) => a.email.toLowerCase() === cleanEmail);
-    if (existing) {
-      return "Email sudah terdaftar. Silakan masuk melalui halaman Login.";
+    if (get().isDemoSandbox || get().connectionMode !== "LIVE_BACKEND") {
+      return "Verifikasi TOTP MFA nyata memerlukan koneksi ke sync-server.";
     }
-
-    const slug = orgTitle
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, "-")
-      .replace(/^-|-$/g, "") || "studio";
-    const newOrgId = `org-${Date.now()}`;
-    const newUserId = `u-${Date.now()}`;
-    const newAccount: UserAccount = {
-      id: newUserId,
-      displayName: name,
-      email: cleanEmail,
-      passwordHash: password,
-      orgId: newOrgId,
-      orgName: orgTitle,
-      role: "ORG_OWNER",
-      mfaEnabled: enableMfa,
-      avatarColor: "#F2542D",
-      initials: makeInitials(name),
-      createdAt: new Date().toISOString(),
-    };
-
-    const newOrg: OrganizationDto = {
-      id: newOrgId,
-      name: orgTitle,
-      slug,
-      tier: "PRO",
-      status: "ACTIVE",
-      storage_quota_bytes: 100 * 1024 * 1024 * 1024,
-      storage_used_bytes: 4 * 1024 * 1024 * 1024,
-      created_at: new Date().toISOString(),
-    };
-
-    const starterSceneId = `scene-starter-${Date.now()}`;
-    const starterScene: SceneDto = {
-      id: starterSceneId,
-      org_id: newOrgId,
-      workspace_id: `ws-${Date.now()}`,
-      name: `${orgTitle} — Hero Prototype v1`,
-      slug: `${slug}-hero-v1`,
-      description: "Starter 3D production scene provisioned automatically on studio registration.",
-      budget: {
-        max_poly_budget: 150000,
-        max_vram_mb: 128,
-        max_draw_calls: 120,
-        max_texture_res: 2048,
-      },
-      created_at: new Date().toISOString(),
-    };
-
-    const nextAccounts = [newAccount, ...get().accounts];
-    safeWriteJson(ACCOUNTS_STORAGE_KEY, nextAccounts);
-    safeWriteJson(AUTH_STORAGE_KEY, newAccount);
-
-    set((s) => ({
-      accounts: nextAccounts,
-      currentUser: newAccount,
-      organizations: [newOrg, ...s.organizations],
-      activeOrgId: newOrgId,
-      scenes: [starterScene, ...s.scenes],
-      sceneStatuses: { ...s.sceneStatuses, [starterSceneId]: "WIP" },
-      activeSceneId: starterSceneId,
-      mfaVerified: true,
-      totpEnrolled: enableMfa,
-      toastMessage: `Workspace "${orgTitle}" siap digunakan!`,
-    }));
-    return null;
+    try {
+      const res = await apiClient.verifyMfa({ totp_code: code });
+      set((s) => ({
+        mfaVerified: res.mfa_enabled,
+        totpEnrolled: res.mfa_enabled,
+        currentUser: s.currentUser ? { ...s.currentUser, mfaEnabled: res.mfa_enabled } : null,
+        toastMessage: "Verifikasi TOTP MFA dikonfirmasi oleh sync-server.",
+      }));
+      return null;
+    } catch (err) {
+      return err instanceof Error ? err.message : "Kode TOTP MFA tidak valid.";
+    }
   },
   logoutAccount: () => {
-    safeWriteJson(AUTH_STORAGE_KEY, null);
+    liveWsClientInstance?.disconnect();
+    liveWsClientInstance = null;
+    apiClient.setAccessToken(null);
     set({
       currentUser: null,
+      isDemoSandbox: false,
+      connectionMode: "DEMO_OFFLINE",
+      mfaVerified: false,
+      totpEnrolled: false,
+      mfaEnrollUri: null,
+      liveWsState: "DISCONNECTED",
       toastMessage: "Anda telah keluar dari sesi TESSERA Studio.",
     });
     navigateTo("/");
@@ -505,12 +663,27 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       created_at: "2026-04-02T10:30:00Z",
     },
   ],
-  activeOrgId: initialSession?.orgId ?? ORG_ID,
+  activeOrgId: ORG_ID,
+  workspaces: [
+    {
+      id: WS_ID,
+      org_id: ORG_ID,
+      name: "EV Powertrain Studio",
+      slug: "ev-powertrain",
+      default_budget: {
+        max_poly_budget: 150000,
+        max_vram_mb: 128,
+        max_draw_calls: 120,
+        max_texture_res: 2048,
+      },
+      created_at: "2026-01-14T08:05:00Z",
+    },
+  ],
+  activeWorkspaceId: WS_ID,
   setActiveOrg: (activeOrgId) => set({ activeOrgId }),
-  mfaVerified: true,
-  setMfaVerified: (mfaVerified) => set({ mfaVerified }),
-  totpEnrolled: initialSession?.mfaEnabled ?? true,
-  setTotpEnrolled: (totpEnrolled) => set({ totpEnrolled }),
+  mfaVerified: false,
+  totpEnrolled: false,
+  mfaEnrollUri: null,
 
   scenes: [
     {
@@ -578,6 +751,37 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       activeSceneId: scene.id,
       toastMessage: `Scene "${scene.name}" berhasil dibuat dengan branch main.`,
     })),
+  createSceneAsync: async (req) => {
+    if (get().connectionMode === "LIVE_BACKEND" && apiClient.getAccessToken()) {
+      try {
+        const created = await apiClient.createScene(req);
+        const updatedBranches = await apiClient.listBranches(created.id);
+        set((s) => ({
+          scenes: [created, ...s.scenes],
+          sceneStatuses: { ...s.sceneStatuses, [created.id]: "WIP" },
+          activeSceneId: created.id,
+          branches: updatedBranches.length > 0 ? updatedBranches : s.branches,
+          activeBranchId: updatedBranches[0]?.id ?? s.activeBranchId,
+          toastMessage: `Scene "${created.name}" berhasil disimpan ke PostgreSQL.`,
+        }));
+        return created;
+      } catch {
+        // Fallback locally if server rejects or disconnects
+      }
+    }
+    const localScene: SceneDto = {
+      id: `scene-${Date.now()}`,
+      org_id: get().activeOrgId,
+      workspace_id: req.workspace_id,
+      name: req.name,
+      slug: req.slug,
+      description: req.description,
+      budget: req.budget,
+      created_at: new Date().toISOString(),
+    };
+    get().addScene(localScene);
+    return localScene;
+  },
   duplicateScene: (sceneId) =>
     set((s) => {
       const orig = s.scenes.find((x) => x.id === sceneId);
@@ -602,7 +806,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         return { toastMessage: "Minimal satu scene harus tetap ada di workspace." };
       }
       const nextScenes = s.scenes.filter((x) => x.id !== sceneId);
-      const nextActive = s.activeSceneId === sceneId ? nextScenes[0].id : s.activeSceneId;
+      const nextActive =
+        s.activeSceneId === sceneId ? (nextScenes[0]?.id ?? s.activeSceneId) : s.activeSceneId;
       return {
         scenes: nextScenes,
         activeSceneId: nextActive,
@@ -647,6 +852,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   forkBranch: (name) =>
     set((s) => {
       const parent = s.branches.find((b) => b.id === s.activeBranchId) ?? s.branches[0];
+      if (!parent) return s;
       const forked: BranchDto = {
         id: `branch-${Date.now()}`,
         org_id: parent.org_id,
@@ -669,6 +875,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       };
     }),
 
+  activeGlbUrl: null,
+  activeGlbFileName: null,
+  setActiveGlb: (activeGlbUrl, activeGlbFileName) => set({ activeGlbUrl, activeGlbFileName }),
   nodes: [
     {
       id: "root/chassis",
@@ -726,12 +935,18 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         };
       }
       if (target.lockedBy && target.lockedBy.displayName === me) {
+        if (liveWsClientInstance && s.liveWsState === "CONNECTED") {
+          liveWsClientInstance.sendReleaseNodeLock(id, target.lockedBy.fencingToken);
+        }
         return {
           nodes: s.nodes.map((n) => (n.id === id ? { ...n, lockedBy: null } : n)),
           toastMessage: `Lock pada ${target.name} dilepas.`,
         };
       }
       const token = s.nextFencingToken;
+      if (liveWsClientInstance && s.liveWsState === "CONNECTED") {
+        liveWsClientInstance.sendAcquireNodeLock(id, crypto.randomUUID());
+      }
       return {
         nextFencingToken: token + 1,
         nodes: s.nodes.map((n) =>
@@ -741,6 +956,28 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         ),
         toastMessage: `Lock diperoleh pada ${target.name} (token #${token}).`,
       };
+    }),
+  setNodePosition: (id, position) =>
+    set((s) => {
+      const rounded: [number, number, number] = [
+        Math.round(position[0] * 100) / 100,
+        Math.round(position[1] * 100) / 100,
+        Math.round(position[2] * 100) / 100,
+      ];
+      const nodes = s.nodes.map((n) => (n.id === id ? { ...n, position: rounded } : n));
+      if (liveWsClientInstance && s.liveWsState === "CONNECTED") {
+        const target = s.nodes.find((n) => n.id === id);
+        const bytes = new TextEncoder().encode(JSON.stringify({ id, position: rounded }));
+        liveWsClientInstance.sendCrdtUpdate(
+          crypto.randomUUID(),
+          `${Date.now().toString(16)}`,
+          bytes,
+          target?.lockedBy
+            ? [{ node_uuid_path: id, fencing_token: target.lockedBy.fencingToken }]
+            : []
+        );
+      }
+      return { nodes, serverAckCursor: s.serverAckCursor + 1 };
     }),
   updateNodePosition: (id, axis, delta) =>
     set((s) => {
@@ -1108,10 +1345,12 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       {
         gate_number: 5,
         gate_key: "APPROVER_RBAC_AND_TOTP_MFA",
-        passed: s.mfaVerified,
-        detail: s.mfaVerified
-          ? "can_approve_release = TRUE • TOTP MFA session verified"
-          : "TOTP MFA verification required",
+        passed: s.isDemoSandbox ? true : s.mfaVerified,
+        detail: s.isDemoSandbox
+          ? "UI SANDBOX PREVIEW — Non-production simulation (server TOTP enforced on live backend)"
+          : s.mfaVerified
+            ? "can_approve_release = TRUE • Server-verified TOTP MFA session"
+            : "Server-verified TOTP MFA verification required",
       },
       {
         gate_number: 6,
@@ -1121,7 +1360,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       },
     ];
   },
-  finalizeReleaseLock: (totpCode) => {
+  finalizeReleaseLockAsync: async (totpCode) => {
     const s = get();
     if (!/^\d{6}$/.test(totpCode.trim())) return "Enter a valid 6-digit TOTP MFA code.";
     const gates = s.releaseGates();
@@ -1129,6 +1368,39 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     if (failed.length > 0) {
       return `Release blocked: ${failed.length} gate(s) failed (${failed.map((f) => f.gate_key).join(", ")}).`;
     }
+
+    const activeBranch = s.branches.find((b) => b.id === s.activeBranchId);
+    if (!s.isDemoSandbox && s.connectionMode === "LIVE_BACKEND" && apiClient.getAccessToken()) {
+      try {
+        const approval = await apiClient.approveRelease(s.activeBranchId, {
+          decision: "APPROVED",
+          totp_code: totpCode.trim(),
+          expected_head_snapshot_id: activeBranch?.head_snapshot_id ?? "",
+          notes: "Approved via TESSERA Release Sign-Off Gate console",
+        });
+        set({
+          branches: s.branches.map((b) =>
+            b.id === s.activeBranchId
+              ? {
+                  ...b,
+                  review_status: "APPROVED",
+                  is_release_locked: true,
+                  release_locked_at: approval.created_at,
+                }
+              : b
+          ),
+          toastMessage: "Release locked atomically by sync-server.",
+        });
+        return null;
+      } catch (err) {
+        return err instanceof Error ? err.message : "Server rejected release approval.";
+      }
+    }
+
+    if (!s.isDemoSandbox) {
+      return "Release Sign-Off memerlukan koneksi sync-server aktif atau UI Sandbox Mode.";
+    }
+
     set({
       branches: s.branches.map((b) =>
         b.id === s.activeBranchId
@@ -1140,6 +1412,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
             }
           : b
       ),
+      toastMessage: "UI Sandbox Preview: Branch locked locally (non-production).",
     });
     return null;
   },

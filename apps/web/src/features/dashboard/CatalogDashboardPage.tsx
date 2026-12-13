@@ -38,11 +38,11 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
 
   const activeOrg = organizations.find((o) => o.id === activeOrgId) ?? organizations[0];
-  const usedGb = (activeOrg.storage_used_bytes / 1024 ** 3).toFixed(1);
-  const quotaGb = (activeOrg.storage_quota_bytes / 1024 ** 3).toFixed(0);
+  const usedGb = ((activeOrg?.storage_used_bytes ?? 0) / 1024 ** 3).toFixed(1);
+  const quotaGb = ((activeOrg?.storage_quota_bytes ?? 1) / 1024 ** 3).toFixed(0);
   const quotaPct = Math.min(
     100,
-    Math.round((activeOrg.storage_used_bytes / activeOrg.storage_quota_bytes) * 100)
+    Math.round(((activeOrg?.storage_used_bytes ?? 0) / (activeOrg?.storage_quota_bytes ?? 1)) * 100)
   );
   const passedGates = releaseGates().filter((g) => g.passed).length;
 
@@ -69,7 +69,7 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#242429] bg-[#161619] px-5 py-4">
         <div>
           <div className="font-telemetry text-[11px] text-[#5C5C64] uppercase">
-            {activeOrg.name} &bull; {mode === "recents" ? "Recents Dashboard" : "All 3D Scenes"}
+            {activeOrg?.name ?? "TESSERA Studio"} &bull; {mode === "recents" ? "Recents Dashboard" : "All 3D Scenes"}
           </div>
           <h1 className="mt-0.5 text-[20px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
             {mode === "recents"

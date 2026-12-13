@@ -28,11 +28,14 @@ pub fn export_typescript_declarations() -> String {
         // 1. Auth & MFA
         rest::UserStatus::DECL,
         rest::UserProfileDto::DECL,
+        rest::RegisterRequest::DECL,
         rest::LoginRequest::DECL,
         rest::LoginResponse::DECL,
         rest::MfaEnrollResponse::DECL,
         rest::MfaVerifyRequest::DECL,
         rest::RefreshTokenResponse::DECL,
+        rest::IssueWsTicketRequest::DECL,
+        rest::IssueWsTicketResponse::DECL,
         // 2. Organizations
         rest::OrgTier::DECL,
         rest::OrgStatus::DECL,

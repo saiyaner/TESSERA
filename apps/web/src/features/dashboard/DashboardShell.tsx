@@ -85,9 +85,12 @@ export function DashboardShell({
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const activeOrg = organizations.find((o) => o.id === activeOrgId) ?? organizations[0];
-  const usedGb = (activeOrg.storage_used_bytes / 1024 ** 3).toFixed(0);
-  const quotaGb = (activeOrg.storage_quota_bytes / 1024 ** 3).toFixed(0);
-  const quotaPct = Math.min(100, Math.round((activeOrg.storage_used_bytes / activeOrg.storage_quota_bytes) * 100));
+  const usedGb = ((activeOrg?.storage_used_bytes ?? 0) / 1024 ** 3).toFixed(0);
+  const quotaGb = ((activeOrg?.storage_quota_bytes ?? 1) / 1024 ** 3).toFixed(0);
+  const quotaPct = Math.min(
+    100,
+    Math.round(((activeOrg?.storage_used_bytes ?? 0) / (activeOrg?.storage_quota_bytes ?? 1)) * 100)
+  );
   const passedGates = releaseGates().filter((g) => g.passed).length;
 
   const renderNavGroup = (title: string, items: NavItem[]) => (
@@ -121,7 +124,7 @@ export function DashboardShell({
   );
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#111113] text-[#EDEDEC]">
+    <div className="flex h-full w-full overflow-hidden bg-[#111113] text-[#EDEDEC]">
       {/* Mobile Drawer Backdrop */}
       {sidebarOpen ? (
         <div

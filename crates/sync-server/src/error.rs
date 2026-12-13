@@ -25,6 +25,12 @@ pub enum AppError {
     #[error("unprocessable entity ({code}): {message}")]
     Unprocessable { code: &'static str, message: String },
 
+    #[error("payload too large ({code}): {message}")]
+    PayloadTooLarge { code: &'static str, message: String },
+
+    #[error("gone ({code}): {message}")]
+    Gone { code: &'static str, message: String },
+
     #[error("rate limited: {0}")]
     TooManyRequests(String),
 
@@ -47,6 +53,8 @@ impl AppError {
             Self::BadRequest { code, .. } => code,
             Self::Conflict { code, .. } => code,
             Self::Unprocessable { code, .. } => code,
+            Self::PayloadTooLarge { code, .. } => code,
+            Self::Gone { code, .. } => code,
             Self::TooManyRequests(_) => "ERR_RATE_LIMITED",
             Self::Database(_) => "ERR_DATABASE",
             Self::Redis(_) => "ERR_REDIS",
@@ -62,6 +70,8 @@ impl AppError {
             Self::BadRequest { .. } => StatusCode::BAD_REQUEST,
             Self::Conflict { .. } => StatusCode::CONFLICT,
             Self::Unprocessable { .. } => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::PayloadTooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
+            Self::Gone { .. } => StatusCode::GONE,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Database(_) | Self::Redis(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR

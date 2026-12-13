@@ -12,4 +12,23 @@ export default defineConfig({
   worker: {
     format: "es",
   },
+  build: {
+    chunkSizeWarningLimit: 750,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (/[/\\]node_modules[/\\](three|@react-three)[/\\]/.test(id)) {
+            return "vendor-three";
+          }
+          if (/[/\\]node_modules[/\\]lucide-react[/\\]/.test(id)) {
+            return "vendor-icons";
+          }
+          if (/[/\\]node_modules[/\\](react|react-dom|scheduler|zustand)[/\\]/.test(id)) {
+            return "vendor-react";
+          }
+          return undefined;
+        },
+      },
+    },
+  },
 });

@@ -2,6 +2,7 @@
 
 pub mod auth;
 pub mod collab;
+pub mod crud;
 pub mod db;
 pub mod error;
 pub mod governance;
@@ -14,6 +15,8 @@ use crate::auth::AuthService;
 use crate::collab::ws_hub::WsHub;
 use crate::s3::S3Client;
 use axum::extract::FromRef;
+use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderName, HeaderValue, Method};
 use axum::middleware;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -43,17 +46,80 @@ async fn healthz() -> Json<serde_json::Value> {
     }))
 }
 
+/// Builds a strict allowlist CORS layer from `CORS_ALLOWED_ORIGINS`
+/// (comma-separated, defaulting to `http://localhost:5173,http://127.0.0.1:5173`)
+/// with `allow_credentials(true)` for rotating HttpOnly refresh cookies.
+pub fn build_cors_layer() -> CorsLayer {
+    let raw = std::env::var("CORS_ALLOWED_ORIGINS")
+        .unwrap_or_else(|_| "http://localhost:5173,http://127.0.0.1:5173".to_string());
+    let origins: Vec<HeaderValue> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .filter_map(|origin| origin.parse::<HeaderValue>().ok())
+        .collect();
+
+    CorsLayer::new()
+        .allow_origin(origins)
+        .allow_methods([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::PATCH,
+            Method::DELETE,
+            Method::OPTIONS,
+        ])
+        .allow_headers([
+            AUTHORIZATION,
+            CONTENT_TYPE,
+            ACCEPT,
+            HeaderName::from_static("x-request-id"),
+            HeaderName::from_static("traceparent"),
+        ])
+        .allow_credentials(true)
+}
+
 /// Builds the full Axum HTTP + WebSocket router for `sync-server` with W3C `traceparent`
-/// OpenTelemetry propagation middleware.
+/// OpenTelemetry propagation middleware and allowlist CORS.
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/healthz", get(healthz))
-        // Auth, MFA, Refresh Rotation, & One-Time WS Tickets
+        // Auth, Registration, MFA, Refresh Rotation, & One-Time WS Tickets
+        .route("/api/v1/auth/register", post(auth::register_handler))
         .route("/api/v1/auth/login", post(auth::login_handler))
         .route("/api/v1/auth/refresh", post(auth::refresh_handler))
         .route("/api/v1/auth/mfa/enroll", post(auth::enroll_mfa_handler))
         .route("/api/v1/auth/mfa/verify", post(auth::verify_mfa_handler))
         .route("/api/v1/ws-tickets", post(auth::issue_ws_ticket_handler))
+        // Core Multi-Tenant CRUD Domains (Organizations, Workspaces, Scenes, Branches, Spatial Annotations)
+        .route(
+            "/api/v1/organizations",
+            get(crud::list_organizations_handler).post(crud::create_organization_handler),
+        )
+        .route(
+            "/api/v1/workspaces",
+            get(crud::list_workspaces_handler).post(crud::create_workspace_handler),
+        )
+        .route(
+            "/api/v1/scenes",
+            get(crud::list_scenes_handler).post(crud::create_scene_handler),
+        )
+        .route(
+            "/api/v1/branches",
+            get(crud::list_branches_handler).post(crud::create_branch_handler),
+        )
+        .route(
+            "/api/v1/scenes/{sid}/branches",
+            get(crud::list_scene_branches_handler).post(crud::create_scene_branch_handler),
+        )
+        .route(
+            "/api/v1/spatial-annotations",
+            get(crud::list_annotations_handler).post(crud::create_annotation_handler),
+        )
+        .route(
+            "/api/v1/branches/{bid}/annotations",
+            get(crud::list_branch_annotations_handler).post(crud::create_branch_annotation_handler),
+        )
         // Multipart S3 Asset Upload Sessions (`AC-09`)
         .route(
             "/api/v1/branches/{bid}/uploads/initiate",
@@ -101,7 +167,7 @@ pub fn build_router(state: AppState) -> Router {
             post(governance::verify_org_audit_chain_handler),
         )
         .layer(middleware::from_fn(telemetry::traceparent_middleware))
-        .layer(CorsLayer::permissive())
+        .layer(build_cors_layer())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }

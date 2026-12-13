@@ -1,11 +1,15 @@
+import { apiClient, WS_BASE_URL } from "../api/client";
 import {
   FRAME_FLAGS,
+  type AcquireNodeLockRequest,
   type FrameAck,
+  type NodeLockProof,
+  type ReleaseNodeLockRequest,
   type ReplayFromSequence,
   type Vec3,
   type WsEvent,
 } from "../types/protocol";
-import { encodeBinaryFrame } from "./binaryFrame";
+import { decodeBinaryFrame, encodeBinaryFrame, type BinaryWsFrame } from "./binaryFrame";
 import { OfflineSyncDb, type PendingOperationRecord } from "./indexedDb";
 
 export interface SelectiveRollbackNotice {
@@ -188,5 +192,228 @@ export class TesseraSyncEngine {
 
     const newAckCursor = await this.db.getServerAckCursor(branchId);
     return { ackedCount, rolledBack, newAckCursor };
+  }
+}
+
+export type LiveWsConnectionState = "DISCONNECTED" | "CONNECTING" | "CONNECTED" | "ERROR";
+
+export interface LiveWsHandlers {
+  onStateChange?: (state: LiveWsConnectionState) => void;
+  onEvent?: (event: WsEvent, frame: BinaryWsFrame) => void;
+  onAck?: (ack: FrameAck, frame: BinaryWsFrame) => void;
+  onError?: (reason: string) => void;
+}
+
+const textDecoder = new TextDecoder();
+
+/**
+ * Live browser WebSocket client speaking TESSERA's 34-byte Big-Endian binary framing.
+ * Authenticates strictly via single-use 30s tickets from `POST /api/v1/ws-tickets`
+ * (never passing a JWT in the WebSocket query string).
+ */
+export class LiveBranchWsClient {
+  private readonly engine: TesseraSyncEngine;
+  private socket: WebSocket | null = null;
+  private branchId: string | null = null;
+  private state: LiveWsConnectionState = "DISCONNECTED";
+  private nextMsgId = 100n;
+  private handlers: LiveWsHandlers;
+
+  constructor(handlers: LiveWsHandlers = {}, engine = new TesseraSyncEngine()) {
+    this.handlers = handlers;
+    this.engine = engine;
+  }
+
+  getState(): LiveWsConnectionState {
+    return this.state;
+  }
+
+  private setState(next: LiveWsConnectionState): void {
+    this.state = next;
+    this.handlers.onStateChange?.(next);
+  }
+
+  private allocId(): bigint {
+    const id = this.nextMsgId;
+    this.nextMsgId += 1n;
+    return id;
+  }
+
+  async connect(branchId: string): Promise<boolean> {
+    this.disconnect();
+    this.branchId = branchId;
+    this.setState("CONNECTING");
+
+    let ticket: string;
+    try {
+      const res = await apiClient.issueWsTicket({ branch_id: branchId });
+      ticket = res.ticket;
+    } catch (err) {
+      this.setState("ERROR");
+      this.handlers.onError?.(
+        err instanceof Error ? err.message : "Failed to issue one-time WS ticket"
+      );
+      return false;
+    }
+
+    const wsUrl = `${WS_BASE_URL}/branches/${encodeURIComponent(branchId)}?ticket=${encodeURIComponent(ticket)}`;
+    return new Promise<boolean>((resolve) => {
+      const ws = new WebSocket(wsUrl);
+      ws.binaryType = "arraybuffer";
+      this.socket = ws;
+      let settled = false;
+
+      ws.onopen = () => {
+        this.setState("CONNECTED");
+        if (!settled) {
+          settled = true;
+          resolve(true);
+        }
+        void this.engine
+          .buildReplayHandshakeFrame(branchId)
+          .then((frame) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(frame);
+            }
+          })
+          .catch(() => {
+            // Non-fatal if IndexedDB unavailable in restricted context
+          });
+      };
+
+      ws.onmessage = (ev: MessageEvent) => {
+        if (!(ev.data instanceof ArrayBuffer)) return;
+        try {
+          const decoded = decodeBinaryFrame(new Uint8Array(ev.data));
+          const jsonText = textDecoder.decode(decoded.payload);
+          if (decoded.messageType === "FrameAck") {
+            const ack = JSON.parse(jsonText) as FrameAck;
+            this.handlers.onAck?.(ack, decoded);
+          } else {
+            const evt = JSON.parse(jsonText) as WsEvent;
+            this.handlers.onEvent?.(evt, decoded);
+          }
+        } catch (err) {
+          this.handlers.onError?.(
+            err instanceof Error ? err.message : "Failed to decode incoming binary WS frame"
+          );
+        }
+      };
+
+      ws.onerror = () => {
+        this.setState("ERROR");
+        if (!settled) {
+          settled = true;
+          resolve(false);
+        }
+      };
+
+      ws.onclose = () => {
+        if (this.socket === ws) {
+          this.socket = null;
+          this.setState("DISCONNECTED");
+        }
+        if (!settled) {
+          settled = true;
+          resolve(false);
+        }
+      };
+    });
+  }
+
+  disconnect(): void {
+    if (this.socket) {
+      try {
+        this.socket.close();
+      } catch {
+        // ignore close errors
+      }
+      this.socket = null;
+    }
+    this.branchId = null;
+    this.setState("DISCONNECTED");
+  }
+
+  private sendRaw(frame: Uint8Array): boolean {
+    if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+    this.socket.send(frame);
+    return true;
+  }
+
+  sendAcquireNodeLock(nodeUuidPath: string, acquireRequestId: string): boolean {
+    if (!this.branchId) return false;
+    const req: AcquireNodeLockRequest = {
+      branch_id: this.branchId,
+      node_uuid_path: nodeUuidPath,
+      acquire_request_id: acquireRequestId,
+    };
+    const frame = encodeBinaryFrame({
+      flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
+      messageType: "AcquireNodeLock",
+      messageId: this.allocId(),
+      correlationId: 0n,
+      branchSequence: 0n,
+      payload: textEncoder.encode(JSON.stringify(req)),
+    });
+    return this.sendRaw(frame);
+  }
+
+  sendReleaseNodeLock(nodeUuidPath: string, fencingToken: number): boolean {
+    if (!this.branchId) return false;
+    const req: ReleaseNodeLockRequest = {
+      branch_id: this.branchId,
+      node_uuid_path: nodeUuidPath,
+      fencing_token: fencingToken,
+    };
+    const frame = encodeBinaryFrame({
+      flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
+      messageType: "ReleaseNodeLock",
+      messageId: this.allocId(),
+      correlationId: 0n,
+      branchSequence: 0n,
+      payload: textEncoder.encode(JSON.stringify(req)),
+    });
+    return this.sendRaw(frame);
+  }
+
+  sendCursorMovement(userId: string, sessionId: string, position: Vec3, target: Vec3): boolean {
+    if (!this.branchId) return false;
+    const frame = this.engine.buildEphemeralCursorFrame(
+      this.branchId,
+      userId,
+      sessionId,
+      position,
+      target
+    );
+    if (!frame) return false;
+    return this.sendRaw(frame);
+  }
+
+  sendCrdtUpdate(
+    clientOpId: string,
+    payloadHash: string,
+    updateBytes: Uint8Array,
+    lockProofs: NodeLockProof[]
+  ): boolean {
+    if (!this.branchId) return false;
+    const evt: WsEvent = {
+      event: "CrdtUpdate",
+      data: {
+        branch_id: this.branchId,
+        client_op_id: clientOpId,
+        payload_hash: payloadHash,
+        update_bytes: Array.from(updateBytes),
+        lock_proofs: lockProofs,
+      },
+    };
+    const frame = encodeBinaryFrame({
+      flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
+      messageType: "CrdtUpdate",
+      messageId: this.allocId(),
+      correlationId: 0n,
+      branchSequence: 0n,
+      payload: textEncoder.encode(JSON.stringify(evt)),
+    });
+    return this.sendRaw(frame);
   }
 }

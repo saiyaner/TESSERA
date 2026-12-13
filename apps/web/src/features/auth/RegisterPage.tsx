@@ -1,38 +1,44 @@
 import { useState, type FormEvent } from "react";
-import { ArrowLeft, ArrowRight, Box, Building2, ShieldCheck, UserPlus } from "lucide-react";
+import { ArrowLeft, ArrowRight, Box, Building2, ShieldCheck, Sparkles, UserPlus } from "lucide-react";
 import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
 import { navigateTo } from "../../router/useAppRouter";
 import { useStudioStore } from "../../store/useStudioStore";
 
 export function RegisterPage() {
-  const { registerAccount } = useStudioStore();
+  const { registerAccountAsync, enterDemoSandbox } = useStudioStore();
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [orgName, setOrgName] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [enableMfa, setEnableMfa] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (password !== confirmPassword) {
       setErrorMsg("Konfirmasi password tidak cocok.");
       return;
     }
-    const err = registerAccount({
-      displayName,
-      email,
-      password,
-      orgName,
-      enableMfa,
-    });
-    if (err) {
-      setErrorMsg(err);
-      return;
+    setSubmitting(true);
+    try {
+      const err = await registerAccountAsync({
+        displayName,
+        email,
+        password,
+        orgName,
+        enableMfa,
+      });
+      if (err) {
+        setErrorMsg(err);
+        return;
+      }
+      setErrorMsg(null);
+      navigateTo("/dashboard", true);
+    } finally {
+      setSubmitting(false);
     }
-    setErrorMsg(null);
-    navigateTo("/dashboard", true);
   };
 
   return (
@@ -198,11 +204,23 @@ export function RegisterPage() {
               <span>Aktifkan proteksi TOTP MFA untuk persetujuan rilis (Disarankan)</span>
             </label>
 
-            <PrimaryButton type="submit" className="mt-1 h-[40px] w-full text-[13px]">
+            <PrimaryButton type="submit" disabled={submitting} className="mt-1 h-[40px] w-full text-[13px]">
               <UserPlus className="h-4 w-4" />
-              Create Account &amp; Open Dashboard
+              {submitting ? "Provisioning Workspace..." : "Create Account & Open Dashboard"}
               <ArrowRight className="h-3.5 w-3.5" />
             </PrimaryButton>
+
+            <GhostButton
+              type="button"
+              onClick={() => {
+                enterDemoSandbox();
+                navigateTo("/dashboard", true);
+              }}
+              className="h-[38px] w-full justify-center"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
+              Enter UI Sandbox Mode (Offline Preview)
+            </GhostButton>
 
             <div className="border-t border-[#242429] pt-4 text-center text-[12px] text-[#9898A0]">
               Sudah punya akun?{" "}

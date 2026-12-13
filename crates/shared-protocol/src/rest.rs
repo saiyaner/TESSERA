@@ -60,10 +60,31 @@ pub struct UserProfileDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct RegisterRequest {
+    pub display_name: String,
+    pub email: String,
+    pub password: String,
+    pub org_name: String,
+    pub enable_mfa: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct LoginRequest {
     pub email: String,
     pub password: String,
     pub totp_code: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct IssueWsTicketRequest {
+    #[tsify(type = "string")]
+    pub branch_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct IssueWsTicketResponse {
+    pub ticket: String,
+    pub expires_in_seconds: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
@@ -323,6 +344,7 @@ pub struct CreateBranchRequest {
 pub enum UploadStatus {
     Initiated,
     Uploading,
+    Completing,
     Completed,
     Expired,
     Aborted,

@@ -19,6 +19,17 @@ playwright/.cache/
 .env.local
 .env.*.local
 
+# Internal planning specs & Stitch exports (keep local only)
+PRD.md
+DESIGN.md
+WORKFLOW.md
+PLAN.md
+tessera_product_requirements_document_prd.md
+tessera_semantic_design_system_design_md.md
+tessera_system_engineering_workflows_workflow_md.md
+stitch_tessera_3d_studio_system/
+*.docx
+
 # OS & Editor junk
 .DS_Store
 Thumbs.db

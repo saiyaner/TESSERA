@@ -122,7 +122,7 @@ describe("IndexedDB v2 Offline Store & Selective Rollback Reconciliation (AC-08)
 
     const drafts = await db.listDraftAnnotations(branchId);
     expect(drafts).toHaveLength(1);
-    expect(drafts[0].title).toBe("Offline intake bevel note");
+    expect(drafts[0]?.title).toBe("Offline intake bevel note");
 
     // 3. Build ReplayFromSequence handshake frame from IndexedDB state
     const handshakeWire = await engine.buildReplayHandshakeFrame(branchId);
@@ -181,8 +181,8 @@ describe("IndexedDB v2 Offline Store & Selective Rollback Reconciliation (AC-08)
     expect(result.ackedCount).toBe(1);
     expect(result.newAckCursor).toBe(1421);
     expect(result.rolledBack).toHaveLength(1);
-    expect(result.rolledBack[0].nodeUuidPath).toBe("root/chassis/spoiler_rear");
-    expect(result.rolledBack[0].errorCode).toBe("ERR_STALE_FENCING_TOKEN");
+    expect(result.rolledBack[0]?.nodeUuidPath).toBe("root/chassis/spoiler_rear");
+    expect(result.rolledBack[0]?.errorCode).toBe("ERR_STALE_FENCING_TOKEN");
 
     const remaining = await db.listPendingOps(branchId);
     expect(remaining).toHaveLength(2);
