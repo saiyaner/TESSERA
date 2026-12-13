@@ -207,7 +207,7 @@ export interface CreateBranchRequest {
     parent_branch_id: string;
 }
 
-export type UploadStatus = "INITIATED" | "UPLOADING" | "COMPLETED" | "EXPIRED" | "ABORTED" | "FAILED";
+export type UploadStatus = "INITIATED" | "UPLOADING" | "COMPLETING" | "COMPLETED" | "EXPIRED" | "ABORTED" | "FAILED";
 
 export interface InitiateUploadRequest {
     original_filename: string;

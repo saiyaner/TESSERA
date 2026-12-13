@@ -1,11 +1,11 @@
 import { useState, type FormEvent } from "react";
-import { ArrowLeft, ArrowRight, Box, Building2, ShieldCheck, UserPlus } from "lucide-react";
+import { ArrowLeft, ArrowRight, Box, Building2, ShieldCheck, Sparkles, UserPlus } from "lucide-react";
 import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
 import { navigateTo } from "../../router/useAppRouter";
 import { useStudioStore } from "../../store/useStudioStore";
 
 export function RegisterPage() {
-  const { registerAccountAsync } = useStudioStore();
+  const { registerAccountAsync, enterDemoSandbox } = useStudioStore();
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [orgName, setOrgName] = useState("");
@@ -209,6 +209,18 @@ export function RegisterPage() {
               {submitting ? "Provisioning Workspace..." : "Create Account & Open Dashboard"}
               <ArrowRight className="h-3.5 w-3.5" />
             </PrimaryButton>
+
+            <GhostButton
+              type="button"
+              onClick={() => {
+                enterDemoSandbox();
+                navigateTo("/dashboard", true);
+              }}
+              className="h-[38px] w-full justify-center"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
+              Enter UI Sandbox Mode (Offline Preview)
+            </GhostButton>
 
             <div className="border-t border-[#242429] pt-4 text-center text-[12px] text-[#9898A0]">
               Sudah punya akun?{" "}

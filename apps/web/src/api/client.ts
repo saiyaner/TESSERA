@@ -1,7 +1,9 @@
 import type {
   ApiErrorResponse,
+  ApproveReleaseRequest,
   AssetVersionDto,
   AuditChainVerificationDto,
+  BoundedBudgetOverrideRequest,
   BranchDto,
   CompleteUploadRequest,
   CreateAnnotationRequest,
@@ -15,9 +17,13 @@ import type {
   IssueWsTicketResponse,
   LoginRequest,
   LoginResponse,
+  MfaEnrollResponse,
+  MfaVerifyRequest,
   OrganizationDto,
   RefreshTokenResponse,
   RegisterRequest,
+  ReleaseApprovalDto,
+  ReleaseGateEvaluationDto,
   SceneDto,
   SpatialAnnotationDto,
   WorkspaceDto,
@@ -171,6 +177,56 @@ class TesseraApiClient {
       method: "POST",
       body: JSON.stringify(req),
     });
+  }
+
+  async enrollMfa(): Promise<MfaEnrollResponse> {
+    return this.request<MfaEnrollResponse>("/auth/mfa/enroll", {
+      method: "POST",
+    });
+  }
+
+  async verifyMfa(req: MfaVerifyRequest): Promise<{ mfa_enabled: boolean }> {
+    return this.request<{ mfa_enabled: boolean }>("/auth/mfa/verify", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Domain 14: 6-Gate Release Sign-Off & Bounded Override
+  // ---------------------------------------------------------------------------
+
+  async getReleaseGate(branchId: string): Promise<ReleaseGateEvaluationDto> {
+    return this.request<ReleaseGateEvaluationDto>(
+      `/branches/${encodeURIComponent(branchId)}/release-gate`,
+      { method: "GET" }
+    );
+  }
+
+  async approveRelease(
+    branchId: string,
+    req: ApproveReleaseRequest
+  ): Promise<ReleaseApprovalDto> {
+    return this.request<ReleaseApprovalDto>(
+      `/branches/${encodeURIComponent(branchId)}/release-approvals`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+  }
+
+  async applyBudgetOverride(
+    assetVersionId: string,
+    req: BoundedBudgetOverrideRequest
+  ): Promise<AssetVersionDto> {
+    return this.request<AssetVersionDto>(
+      `/asset-versions/${encodeURIComponent(assetVersionId)}/budget-override`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
   }
 
   // ---------------------------------------------------------------------------

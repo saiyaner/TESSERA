@@ -12,7 +12,8 @@ export function ReleaseSignOffPage() {
     applyBoundedOverride,
     budgetOverridePct,
     budgetOverrideReason,
-    finalizeReleaseLock,
+    finalizeReleaseLockAsync,
+    isDemoSandbox,
     setActiveScreen,
   } = useStudioStore();
 
@@ -21,7 +22,8 @@ export function ReleaseSignOffPage() {
     "Hero marketing showcar tolerance approved by Engineering Lead for Q4 launch."
   );
   const [overrideErr, setOverrideErr] = useState<string | null>(null);
-  const [totpCode, setTotpCode] = useState("482910");
+  const [totpCode, setTotpCode] = useState("");
+  const [signing, setSigning] = useState(false);
   const [signoffMsg, setSignoffMsg] = useState<string | null>(null);
 
   const branch = branches.find((b) => b.id === activeBranchId) ?? branches[0];
@@ -35,11 +37,19 @@ export function ReleaseSignOffPage() {
     setOverrideErr(err);
   };
 
-  const handleSignOff = () => {
-    const err = finalizeReleaseLock(totpCode);
-    setSignoffMsg(
-      err ?? "10-Step Atomic Release Finalization committed: branch is now permanently locked (is_release_locked = TRUE)."
-    );
+  const handleSignOff = async () => {
+    setSigning(true);
+    try {
+      const err = await finalizeReleaseLockAsync(totpCode);
+      setSignoffMsg(
+        err ??
+          (isDemoSandbox
+            ? "UI Sandbox Preview: 10-Step Atomic Release Finalization simulated locally (`is_release_locked = TRUE`, non-production)."
+            : "10-Step Atomic Release Finalization committed: branch is now permanently locked (is_release_locked = TRUE).")
+      );
+    } finally {
+      setSigning(false);
+    }
   };
 
   return (
@@ -140,20 +150,25 @@ export function ReleaseSignOffPage() {
               Live 6-Digit TOTP MFA Code
               <input
                 maxLength={6}
+                placeholder="000000"
                 value={totpCode}
                 onChange={(e) => setTotpCode(e.target.value)}
                 className="w-40 rounded-[4px] border border-[#323238] bg-[#111113] px-3 py-2 font-telemetry text-[15px] tracking-[0.25em] text-[#EDEDEC]"
               />
             </label>
             <PrimaryButton
-              disabled={isLocked}
-              onClick={handleSignOff}
+              disabled={isLocked || signing}
+              onClick={() => void handleSignOff()}
               className="w-full"
             >
               <ShieldCheck className="h-4 w-4" />
               {isLocked
                 ? "Branch Permanently Locked"
-                : "Sign & Execute 10-Step Atomic Lock"}
+                : signing
+                  ? "Executing Atomic Lock..."
+                  : isDemoSandbox
+                    ? "Simulate 10-Step Atomic Lock (Sandbox)"
+                    : "Sign & Execute 10-Step Atomic Lock"}
             </PrimaryButton>
             {signoffMsg ? (
               <div

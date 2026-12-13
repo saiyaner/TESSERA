@@ -1,11 +1,12 @@
 //! Server-Side GLB/glTF 2.0 Sanitizer & Decompression Bomb Guard.
 //!
 //! Validates container header & chunk bounds, rejects external URIs, inspects
-//! embedded image dimensions BEFORE pixel RAM allocation (rejecting dimensions
-//! > `max_texture_res` or compression expansion ratio > `1:50`), and extracts
-//! authoritative scene telemetry.
+//! both `bufferView` images and bounded base64 `data:` URI textures BEFORE pixel
+//! RAM allocation (rejecting dimensions > `max_texture_res` or compression
+//! expansion ratio > `1:50`), and extracts authoritative scene telemetry.
 
 use crate::error::WorkerError;
+use base64::Engine as _;
 use gltf::mesh::Mode;
 use gltf::Semantic;
 use std::collections::HashSet;
@@ -16,6 +17,9 @@ pub const GLB_CHUNK_BIN: u32 = 0x004E_4942;
 
 /// Maximum permitted uncompressed-to-compressed image expansion ratio (`50:1`).
 pub const MAX_DECOMPRESSION_RATIO: f64 = 50.0;
+
+/// Hard ceiling on raw base64 payload bytes in `data:` image URIs prior to decode (32 MiB).
+pub const MAX_DATA_URI_BASE64_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct SanitizedAssetMetrics {
@@ -121,11 +125,15 @@ fn extract_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), WorkerErro
 }
 
 /// Parses image header dimensions & BPP without decompressing pixels (zero RAM bomb risk).
+/// Supports PNG, JPEG, WebP (`VP8X` / `VP8L` / `VP8 `), and KTX2.
 fn parse_image_dims(data: &[u8]) -> Option<(u32, u32, u32)> {
     // PNG IHDR
     if data.len() >= 26 && &data[0..8] == b"\x89PNG\r\n\x1a\n" && &data[12..16] == b"IHDR" {
         let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
         let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+        if w == 0 || h == 0 {
+            return None;
+        }
         let bpp = match data[25] {
             0 => 1,
             4 => 2,
@@ -133,12 +141,43 @@ fn parse_image_dims(data: &[u8]) -> Option<(u32, u32, u32)> {
         };
         return Some((w, h, bpp));
     }
+
     // KTX2
     if data.len() >= 28 && &data[0..12] == b"\xABKTX 20\xBB\r\n\x1A\n" {
         let w = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
         let h = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
+        if w == 0 || h == 0 {
+            return None;
+        }
         return Some((w, h, 1));
     }
+
+    // WebP (RIFF....WEBP)
+    if data.len() >= 20 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        let chunk = &data[12..16];
+        if chunk == b"VP8X" && data.len() >= 30 {
+            let w = u32::from_le_bytes([data[24], data[25], data[26], 0]) + 1;
+            let h = u32::from_le_bytes([data[27], data[28], data[29], 0]) + 1;
+            return (w > 0 && h > 0).then_some((w, h, 4));
+        }
+        if chunk == b"VP8L" && data.len() >= 25 && data[20] == 0x2F {
+            let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return (w > 0 && h > 0).then_some((w, h, 4));
+        }
+        if chunk == b"VP8 "
+            && data.len() >= 30
+            && data[23] == 0x9D
+            && data[24] == 0x01
+            && data[25] == 0x2A
+        {
+            let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3FFF) as u32;
+            let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3FFF) as u32;
+            return (w > 0 && h > 0).then_some((w, h, 4));
+        }
+    }
+
     // JPEG SOF0/1/2
     if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
         let mut i = 2;
@@ -162,6 +201,9 @@ fn parse_image_dims(data: &[u8]) -> Option<(u32, u32, u32)> {
             if matches!(marker, 0xC0 | 0xC1 | 0xC2) && i + 7 <= data.len() {
                 let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
                 let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+                if w == 0 || h == 0 {
+                    return None;
+                }
                 return Some((w, h, 4));
             }
             if seg_len < 2 {
@@ -170,11 +212,113 @@ fn parse_image_dims(data: &[u8]) -> Option<(u32, u32, u32)> {
             i = i.saturating_add(seg_len);
         }
     }
+
     None
 }
 
-/// Validates GLB/glTF 2.0 bytes on the server, enforcing external URI blocking and
-/// decompression bomb protection (`dim <= max_texture_res` and `expansion_ratio <= 50.0`).
+fn validate_and_account_image(
+    raw_img: &[u8],
+    max_texture_res: u32,
+    max_tex_dim: &mut u32,
+    tex_vram_bytes: &mut u64,
+    require_known_format: bool,
+) -> Result<(), WorkerError> {
+    let Some((w, h, bpp)) = parse_image_dims(raw_img) else {
+        if require_known_format {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_UNVERIFIABLE_IMAGE_FORMAT",
+                message: "data: URI image format or pixel dimensions could not be verified".into(),
+            });
+        }
+        return Ok(());
+    };
+
+    if w > max_texture_res || h > max_texture_res {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_TEXTURE_DIM_EXCEEDS_MAX",
+            message: format!(
+                "texture dimension {}x{} exceeds max_texture_res {}",
+                w, h, max_texture_res
+            ),
+        });
+    }
+
+    let uncompressed_bytes = (w as u64)
+        .saturating_mul(h as u64)
+        .saturating_mul(bpp as u64);
+    let compressed_bytes = raw_img.len().max(1) as f64;
+    let expansion_ratio = (uncompressed_bytes as f64) / compressed_bytes;
+    if expansion_ratio > MAX_DECOMPRESSION_RATIO {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_DECOMPRESSION_BOMB",
+            message: format!(
+                "image {}x{} ({} bytes compressed) exceeds 1:50 expansion limit (ratio={:.1}:1)",
+                w,
+                h,
+                raw_img.len(),
+                expansion_ratio
+            ),
+        });
+    }
+
+    *max_tex_dim = (*max_tex_dim).max(w.max(h));
+    *tex_vram_bytes =
+        tex_vram_bytes.saturating_add(((uncompressed_bytes as f64) * 1.33).round() as u64);
+    Ok(())
+}
+
+fn decode_bounded_data_uri(uri: &str) -> Result<Vec<u8>, WorkerError> {
+    let trimmed = uri.trim();
+    if !trimmed.to_ascii_lowercase().starts_with("data:") {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_EXTERNAL_URI_FORBIDDEN",
+            message: format!("external image URI forbidden: {uri}"),
+        });
+    }
+
+    let Some(comma_idx) = trimmed.find(',') else {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_DATA_URI_INVALID",
+            message: "data: URI missing metadata/payload separator".into(),
+        });
+    };
+    let meta = trimmed[5..comma_idx].to_ascii_lowercase();
+    if !meta.split(';').any(|part| part.trim() == "base64") {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_DATA_URI_INVALID",
+            message: "data: URI must use ;base64 encoding".into(),
+        });
+    }
+
+    let b64_payload = trimmed[comma_idx + 1..].trim();
+    if b64_payload.is_empty() {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_DATA_URI_INVALID",
+            message: "data: URI payload is empty".into(),
+        });
+    }
+    if b64_payload.len() > MAX_DATA_URI_BASE64_BYTES {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_DATA_URI_TOO_LARGE",
+            message: format!(
+                "data: URI base64 payload {} bytes exceeds {} byte limit",
+                b64_payload.len(),
+                MAX_DATA_URI_BASE64_BYTES
+            ),
+        });
+    }
+
+    base64::engine::general_purpose::STANDARD
+        .decode(b64_payload)
+        .map_err(|e| WorkerError::SanitizerRejected {
+            code: "ERR_DATA_URI_INVALID",
+            message: format!("invalid base64 in data: URI: {e}"),
+        })
+}
+
+/// Validates GLB/glTF 2.0 bytes on the server, enforcing external URI blocking,
+/// bounded base64 `data:` URI image inspection, and decompression bomb protection
+/// (`dim <= max_texture_res` and `expansion_ratio <= 50.0`).
 pub fn sanitize_glb_bytes(
     bytes: &[u8],
     max_texture_res: u32,
@@ -192,7 +336,7 @@ pub fn sanitize_glb_bytes(
         });
     }
 
-    // Block all external URIs
+    // Block all external buffer URIs
     for buf in doc.buffers() {
         if let gltf::buffer::Source::Uri(uri) = buf.source() {
             if !uri.trim().to_ascii_lowercase().starts_with("data:") {
@@ -203,62 +347,40 @@ pub fn sanitize_glb_bytes(
             }
         }
     }
-    for img in doc.images() {
-        if let gltf::image::Source::Uri { uri, .. } = img.source() {
-            if !uri.trim().to_ascii_lowercase().starts_with("data:") {
-                return Err(WorkerError::SanitizerRejected {
-                    code: "ERR_EXTERNAL_URI_FORBIDDEN",
-                    message: format!("external image URI forbidden: {uri}"),
-                });
-            }
-        }
-    }
 
-    // Decompression bomb inspection BEFORE pixel allocation
+    // Inspect all embedded `bufferView` and `data:` URI textures BEFORE any pixel allocation
     let mut max_tex_dim = 0u32;
     let mut tex_vram_bytes = 0u64;
     for img in doc.images() {
-        if let gltf::image::Source::View { view, .. } = img.source() {
-            if let Some(bin) = bin_chunk {
-                let start = view.offset();
-                let end = start.saturating_add(view.length());
-                if end > bin.len() {
-                    return Err(WorkerError::SanitizerRejected {
-                        code: "ERR_GLB_CORRUPT_CHUNK",
-                        message: "image bufferView exceeds BIN chunk".into(),
-                    });
-                }
-                let raw_img = &bin[start..end];
-                if let Some((w, h, bpp)) = parse_image_dims(raw_img) {
-                    if w > max_texture_res || h > max_texture_res {
+        match img.source() {
+            gltf::image::Source::Uri { uri, .. } => {
+                let decoded = decode_bounded_data_uri(uri)?;
+                validate_and_account_image(
+                    &decoded,
+                    max_texture_res,
+                    &mut max_tex_dim,
+                    &mut tex_vram_bytes,
+                    true,
+                )?;
+            }
+            gltf::image::Source::View { view, .. } => {
+                if let Some(bin) = bin_chunk {
+                    let start = view.offset();
+                    let end = start.saturating_add(view.length());
+                    if end > bin.len() {
                         return Err(WorkerError::SanitizerRejected {
-                            code: "ERR_TEXTURE_DIM_EXCEEDS_MAX",
-                            message: format!(
-                                "texture dimension {}x{} exceeds max_texture_res {}",
-                                w, h, max_texture_res
-                            ),
+                            code: "ERR_GLB_CORRUPT_CHUNK",
+                            message: "image bufferView exceeds BIN chunk".into(),
                         });
                     }
-                    let uncompressed_bytes = (w as u64)
-                        .saturating_mul(h as u64)
-                        .saturating_mul(bpp as u64);
-                    let compressed_bytes = raw_img.len().max(1) as f64;
-                    let expansion_ratio = (uncompressed_bytes as f64) / compressed_bytes;
-                    if expansion_ratio > MAX_DECOMPRESSION_RATIO {
-                        return Err(WorkerError::SanitizerRejected {
-                            code: "ERR_DECOMPRESSION_BOMB",
-                            message: format!(
-                                "image {}x{} ({} bytes compressed) exceeds 1:50 expansion limit (ratio={:.1}:1)",
-                                w,
-                                h,
-                                raw_img.len(),
-                                expansion_ratio
-                            ),
-                        });
-                    }
-                    max_tex_dim = max_tex_dim.max(w.max(h));
-                    tex_vram_bytes = tex_vram_bytes
-                        .saturating_add(((uncompressed_bytes as f64) * 1.33).round() as u64);
+                    let raw_img = &bin[start..end];
+                    validate_and_account_image(
+                        raw_img,
+                        max_texture_res,
+                        &mut max_tex_dim,
+                        &mut tex_vram_bytes,
+                        false,
+                    )?;
                 }
             }
         }
@@ -339,4 +461,133 @@ pub fn sanitize_glb_bytes(
         has_morph_targets,
         texture_count: doc.textures().len() as u32,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_png(w: u32, h: u32, pad_bytes: usize) -> Vec<u8> {
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&w.to_be_bytes());
+        png.extend_from_slice(&h.to_be_bytes());
+        png.push(8);
+        png.push(6); // RGBA (4 bpp)
+        png.push(0);
+        png.push(0);
+        png.push(0);
+        png.extend_from_slice(&0u32.to_be_bytes());
+        png.extend(std::iter::repeat_n(0u8, pad_bytes));
+        png
+    }
+
+    fn make_webp_vp8l(w: u32, h: u32, pad_bytes: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let payload_len = 13 + pad_bytes;
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((payload_len + 4) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(b"VP8L");
+        out.extend_from_slice(&((5 + pad_bytes) as u32).to_le_bytes());
+        out.push(0x2F);
+        let bits = ((w - 1) & 0x3FFF) | (((h - 1) & 0x3FFF) << 14);
+        out.extend_from_slice(&bits.to_le_bytes());
+        out.extend(std::iter::repeat_n(0u8, pad_bytes));
+        out
+    }
+
+    fn gltf_json_with_image_uri(uri: &str) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "images": [{ "uri": uri }],
+            "textures": [{ "source": 0 }],
+            "materials": [{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn data_uri_valid_png_and_webp_compute_dims_and_vram() {
+        // 512x512x4 = 1,048,576 uncompressed; compressed 32,768 -> ratio 32:1 (<= 50:1)
+        let png = make_png(512, 512, 32_768);
+        let b64_png = base64::engine::general_purpose::STANDARD.encode(&png);
+        let gltf_png = gltf_json_with_image_uri(&format!("data:image/png;base64,{b64_png}"));
+        let metrics_png = sanitize_glb_bytes(&gltf_png, 2048).expect("valid PNG data URI passes");
+        assert_eq!(metrics_png.max_texture_dimension, 512);
+        assert!(metrics_png.estimated_vram_mb > 1.0);
+
+        let webp = make_webp_vp8l(256, 256, 8_192);
+        let b64_webp = base64::engine::general_purpose::STANDARD.encode(&webp);
+        let gltf_webp = gltf_json_with_image_uri(&format!("data:image/webp;base64,{b64_webp}"));
+        let metrics_webp =
+            sanitize_glb_bytes(&gltf_webp, 2048).expect("valid WebP VP8L data URI passes");
+        assert_eq!(metrics_webp.max_texture_dimension, 256);
+        assert!(metrics_webp.estimated_vram_mb > 0.2);
+    }
+
+    #[test]
+    fn data_uri_exceeding_max_texture_res_and_decompression_bomb_are_rejected() {
+        // Dimension exceeds max_texture_res (4096 > 2048)
+        let oversized_png = make_png(4096, 2048, 800_000);
+        let b64_over = base64::engine::general_purpose::STANDARD.encode(&oversized_png);
+        let gltf_over = gltf_json_with_image_uri(&format!("data:image/png;base64,{b64_over}"));
+        let err = sanitize_glb_bytes(&gltf_over, 2048).unwrap_err();
+        match err {
+            WorkerError::SanitizerRejected { code, .. } => {
+                assert_eq!(code, "ERR_TEXTURE_DIM_EXCEEDS_MAX")
+            }
+            other => panic!("expected ERR_TEXTURE_DIM_EXCEEDS_MAX, got {other:?}"),
+        }
+
+        // Decompression bomb via data: URI (2048x2048x4 = 16 MiB compressed in only 128 bytes)
+        let bomb_png = make_png(2048, 2048, 95);
+        let b64_bomb = base64::engine::general_purpose::STANDARD.encode(&bomb_png);
+        let gltf_bomb = gltf_json_with_image_uri(&format!("data:image/png;base64,{b64_bomb}"));
+        let err_bomb = sanitize_glb_bytes(&gltf_bomb, 2048).unwrap_err();
+        match err_bomb {
+            WorkerError::SanitizerRejected { code, .. } => {
+                assert_eq!(code, "ERR_DECOMPRESSION_BOMB")
+            }
+            other => panic!("expected ERR_DECOMPRESSION_BOMB, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn data_uri_corrupt_unverifiable_and_oversized_base64_are_rejected() {
+        // Corrupt base64
+        let gltf_bad_b64 = gltf_json_with_image_uri("data:image/png;base64,!!!not-base64!!!");
+        let err1 = sanitize_glb_bytes(&gltf_bad_b64, 2048).unwrap_err();
+        match err1 {
+            WorkerError::SanitizerRejected { code, .. } => assert_eq!(code, "ERR_DATA_URI_INVALID"),
+            other => panic!("expected ERR_DATA_URI_INVALID, got {other:?}"),
+        }
+
+        // Valid base64 but unverifiable image format
+        let bogus = base64::engine::general_purpose::STANDARD.encode(b"NOT_A_REAL_IMAGE_FORMAT");
+        let gltf_bogus = gltf_json_with_image_uri(&format!("data:image/png;base64,{bogus}"));
+        let err2 = sanitize_glb_bytes(&gltf_bogus, 2048).unwrap_err();
+        match err2 {
+            WorkerError::SanitizerRejected { code, .. } => {
+                assert_eq!(code, "ERR_UNVERIFIABLE_IMAGE_FORMAT")
+            }
+            other => panic!("expected ERR_UNVERIFIABLE_IMAGE_FORMAT, got {other:?}"),
+        }
+
+        // Base64 length exceeding MAX_DATA_URI_BASE64_BYTES rejected BEFORE decoding
+        let oversized_uri = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_DATA_URI_BASE64_BYTES + 4)
+        );
+        let gltf_too_large = gltf_json_with_image_uri(&oversized_uri);
+        let err3 = sanitize_glb_bytes(&gltf_too_large, 2048).unwrap_err();
+        match err3 {
+            WorkerError::SanitizerRejected { code, .. } => {
+                assert_eq!(code, "ERR_DATA_URI_TOO_LARGE")
+            }
+            other => panic!("expected ERR_DATA_URI_TOO_LARGE, got {other:?}"),
+        }
+    }
 }

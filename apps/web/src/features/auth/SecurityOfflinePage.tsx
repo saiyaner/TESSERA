@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { Database, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
 import { GhostButton, PrimaryButton, SectionHeader, StatusDot } from "../../components/ui";
 import { useStudioStore } from "../../store/useStudioStore";
@@ -6,7 +7,9 @@ import { useStudioStore } from "../../store/useStudioStore";
 export function SecurityOfflinePage() {
   const {
     totpEnrolled,
-    setTotpEnrolled,
+    mfaEnrollUri,
+    enrollMfaAsync,
+    isDemoSandbox,
     sessions,
     revokeSession,
     offlineOps,
@@ -16,6 +19,18 @@ export function SecurityOfflinePage() {
     simulateStaleLockRollback,
     flushOfflineQueue,
   } = useStudioStore();
+  const [mfaMsg, setMfaMsg] = useState<string | null>(null);
+  const [enrolling, setEnrolling] = useState(false);
+
+  const handleEnrollMfa = async () => {
+    setEnrolling(true);
+    try {
+      const err = await enrollMfaAsync();
+      setMfaMsg(err ?? "TOTP MFA secret provisioned by sync-server.");
+    } finally {
+      setEnrolling(false);
+    }
+  };
 
   return (
     <div className="grid h-full grid-cols-1 divide-y divide-[#242429] overflow-y-auto bg-[#111113] lg:grid-cols-12 lg:divide-x lg:divide-y-0">
@@ -43,12 +58,19 @@ export function SecurityOfflinePage() {
             <StatusDot tone={totpEnrolled ? "sage" : "ochre"} label={totpEnrolled ? "ENROLLED" : "DISABLED"} />
           </div>
           <div className="mt-3 flex items-center gap-2">
-            <PrimaryButton onClick={() => setTotpEnrolled(!totpEnrolled)}>
-              {totpEnrolled ? "Rotate TOTP Secret" : "Enroll TOTP MFA"}
+            <PrimaryButton disabled={enrolling || isDemoSandbox} onClick={() => void handleEnrollMfa()}>
+              {enrolling ? "Provisioning..." : totpEnrolled ? "Rotate TOTP Secret" : "Enroll TOTP MFA"}
             </PrimaryButton>
           </div>
-          <div className="mt-3 rounded-[4px] border border-[#242429] bg-[#111113] p-2.5 font-telemetry text-[11px] text-[#9898A0]">
-            otpauth://totp/TESSERA:nadia@kinetix.studio?issuer=TESSERA&amp;digits=6&amp;period=30
+          {mfaMsg ? (
+            <div className="mt-2 font-telemetry text-[11px] text-[#9898A0]">{mfaMsg}</div>
+          ) : null}
+          <div className="mt-3 break-all rounded-[4px] border border-[#242429] bg-[#111113] p-2.5 font-telemetry text-[11px] text-[#9898A0]">
+            {mfaEnrollUri
+              ? mfaEnrollUri
+              : isDemoSandbox
+                ? "UI Sandbox Mode — Non-Production (Server MFA enrollment disabled offline)"
+                : "Enroll via live sync-server to generate your encrypted TOTP provisioning URI."}
           </div>
         </div>
 

@@ -344,6 +344,7 @@ pub struct CreateBranchRequest {
 pub enum UploadStatus {
     Initiated,
     Uploading,
+    Completing,
     Completed,
     Expired,
     Aborted,

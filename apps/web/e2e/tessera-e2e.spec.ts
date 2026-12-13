@@ -12,7 +12,7 @@ test.describe("TESSERA v3.1 End-to-End Welcome -> Auth -> Figma Dashboard -> 3D 
     await page.getByRole("button", { name: /Get Started/i }).click();
     await expect(page).toHaveURL(/\/register$/);
 
-    // 2. Register New Studio Account (`/register`) -> Auto-redirect to Account Dashboard (`/dashboard`)
+    // 2. Real Registration (`/register`) fails honestly when sync-server is offline & stores zero client credentials
     await page.getByLabel(/Full Name/i).fill("Budi Santoso");
     await page.getByLabel(/Work Email/i).fill("budi@nusantara3d.studio");
     await page.getByLabel(/Organization \/ Studio Name/i).fill("Nusantara 3D Lab");
@@ -20,18 +20,27 @@ test.describe("TESSERA v3.1 End-to-End Welcome -> Auth -> Figma Dashboard -> 3D 
     await page.getByLabel(/Confirm Password/i).fill("secret123");
     await page.getByRole("button", { name: /Create Account & Open Dashboard/i }).click();
 
-    await expect(page).toHaveURL(/\/dashboard$/);
-    await expect(page.getByText(/Welcome back, Budi/i)).toBeVisible();
-    await expect(page.getByText("Nusantara 3D Lab — Hero Prototype v1")).toBeVisible();
+    await expect(page.getByText(/sync-server tidak terjangkau/i)).toBeVisible();
+    const storageAfterRegister = await page.evaluate(() => JSON.stringify(window.localStorage));
+    expect(storageAfterRegister).not.toContain("passwordHash");
+    expect(storageAfterRegister).not.toContain("secret123");
+    expect(storageAfterRegister).not.toContain("mfaVerified");
+    expect(storageAfterRegister).not.toContain("tessera_v3_accounts_v1");
+    expect(storageAfterRegister).not.toContain("tessera_v3_auth_session_v1");
 
-    // 3. Sign Out -> Back to Welcome (`/`) -> Sign In via Login Page (`/login`)
-    await page.getByRole("button", { name: /Sign Out/i }).click();
-    await expect(page).toHaveURL(/\/$/);
+    // 3. Enter Isolated UI Sandbox Mode from Login Page (`/login`) -> Dashboard (`/dashboard`)
     await page.getByRole("button", { name: /^Sign In$/i }).first().click();
     await expect(page).toHaveURL(/\/login$/);
-    await page.getByRole("button", { name: /Sign In to Dashboard/i }).click();
+    await page.getByRole("button", { name: /Enter UI Sandbox Mode/i }).click();
     await expect(page).toHaveURL(/\/dashboard$/);
-    await expect(page.getByText(/Welcome back, Nadia/i)).toBeVisible();
+    await expect(
+      page.getByText(/UI Sandbox Mode — Non-Production \(Offline UI simulation/i)
+    ).toBeVisible();
+    await expect(page.getByText("EV-09 Carbon Monocoque Chassis")).toBeVisible();
+
+    const storageInSandbox = await page.evaluate(() => JSON.stringify(window.localStorage));
+    expect(storageInSandbox).not.toContain("passwordHash");
+    expect(storageInSandbox).not.toContain("mfaVerified");
 
     // 4. Create New Scene + Technical Budget Gate Wizard (`/dashboard/new-scene`)
     await page.getByRole("button", { name: /New Scene Budget/i }).click();
@@ -79,25 +88,27 @@ test.describe("TESSERA v3.1 End-to-End Welcome -> Auth -> Figma Dashboard -> 3D 
     await page.getByRole("button", { name: /Commit Optimistic Merge/i }).click();
     await expect(page.getByText("Merged Atomically")).toBeVisible();
 
-    // 8. 6-Gate Release Sign-Off + Bounded Override + MFA -> Verify Permanently Locked
+    // 8. 6-Gate Release Sign-Off + Bounded Override + Explicit TOTP -> Verify Permanently Locked
     await page.getByRole("button", { name: /Proceed to 6-Gate Release/i }).click();
     await page.getByRole("button", { name: /Apply Bounded Override/i }).click();
     await expect(page.getByText("6/6 PASSED")).toBeVisible();
-    await page.getByRole("button", { name: /Sign & Execute 10-Step Atomic Lock/i }).click();
-    await expect(
-      page.getByText(/10-Step Atomic Release Finalization committed: branch is now permanently locked \(is_release_locked = TRUE\)/)
-    ).toBeVisible();
+    await page.getByPlaceholder("000000").fill("482910");
+    await page.getByRole("button", { name: /Simulate 10-Step Atomic Lock/i }).click();
+    await expect(page.getByText(/branch is now permanently locked|Branch locked locally/i)).toBeVisible();
     await expect(page.getByText("RELEASE LOCKED")).toBeVisible();
 
-    // 9. Verify Immutable Audit Hash Chain & WORM Checkpoint
+    // 9. Verify Immutable Audit Hash Chain & WORM Checkpoint -> Exit Sandbox
     await page.getByRole("button", { name: /Verify in Audit & WORM Ledger/i }).click();
     await expect(page).toHaveURL(/\/dashboard\/audit$/);
     await page.getByRole("button", { name: /Verify Hash Chain & WORM/i }).click();
     await expect(page.getByText("WORM MERKLE VERIFIED")).toBeVisible();
     await expect(page.getByText("SHA-256 15-Attr Canonical Match")).toBeVisible();
+
+    await page.getByRole("button", { name: /Exit Sandbox/i }).click();
+    await expect(page).toHaveURL(/\/$/);
   });
 
-  test("Mobile (390x844): Welcome -> Guest Preview HTTP 410 Gone -> Demo Login -> Mobile Companion Viewport", async ({
+  test("Mobile (390x844): Welcome -> Guest Preview HTTP 410 Gone -> UI Sandbox -> Mobile Companion Viewport", async ({
     page,
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
@@ -110,11 +121,14 @@ test.describe("TESSERA v3.1 End-to-End Welcome -> Auth -> Figma Dashboard -> 3D 
     await page.getByRole("button", { name: /Preview HTTP 410 Gone/i }).click();
     await expect(page.getByText(/HTTP 410 Gone/)).toBeVisible();
 
-    // Return to Welcome -> Login -> Open Studio -> Switch to Mobile Companion Mode
+    // Return to Welcome -> Login -> Enter UI Sandbox -> Switch to Mobile Companion Mode
     await page.getByRole("button", { name: /Back to TESSERA/i }).click();
     await page.getByRole("button", { name: /^Sign In$/i }).first().click();
-    await page.getByRole("button", { name: /Instant Demo Login/i }).click();
+    await page.getByRole("button", { name: /Enter UI Sandbox Mode/i }).click();
     await expect(page).toHaveURL(/\/dashboard$/);
+    await expect(
+      page.getByText(/UI Sandbox Mode — Non-Production \(Offline UI simulation/i)
+    ).toBeVisible();
 
     await page.getByRole("button", { name: /Open 3D Studio/i }).first().click();
     await page.getByRole("button", { name: /^mobile$/i }).click();

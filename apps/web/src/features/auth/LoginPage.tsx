@@ -5,10 +5,10 @@ import { getQueryParam, navigateTo } from "../../router/useAppRouter";
 import { useStudioStore } from "../../store/useStudioStore";
 
 export function LoginPage() {
-  const { loginAccountAsync, loginDemoAccount } = useStudioStore();
-  const [email, setEmail] = useState("nadia@kinetix.studio");
-  const [password, setPassword] = useState("tessera123");
-  const [totp, setTotp] = useState("482910");
+  const { loginAccountAsync, enterDemoSandbox } = useStudioStore();
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [totp, setTotp] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -34,8 +34,8 @@ export function LoginPage() {
     }
   };
 
-  const handleDemoLogin = () => {
-    loginDemoAccount();
+  const handleSandboxPreview = () => {
+    enterDemoSandbox();
     navigateTo(destination(), true);
   };
 
@@ -91,8 +91,8 @@ export function LoginPage() {
             <div className="space-y-1 text-[#9898A0]">
               <div>auth_kdf = Argon2id (64 MiB, 3 iter)</div>
               <div>tenant_guard = PostgreSQL FORCE RLS</div>
-              <div>demo_email = nadia@kinetix.studio</div>
-              <div>demo_pass = tessera123 • totp = 482910</div>
+              <div>credential_storage = Zero Client Secrets</div>
+              <div>sandbox_mode = UI Preview (Non-Production)</div>
             </div>
           </div>
 
@@ -116,7 +116,7 @@ export function LoginPage() {
                 Sign In to TESSERA
               </h2>
               <p className="mt-1 text-[12px] text-[#9898A0]">
-                Gunakan akun yang sudah didaftarkan atau masuk cepat menggunakan akun demo studio.
+                Masuk menggunakan akun terverifikasi server Anda atau buka pratinjau UI Sandbox terisolasi.
               </p>
             </div>
 
@@ -159,7 +159,7 @@ export function LoginPage() {
                 maxLength={6}
                 value={totp}
                 onChange={(e) => setTotp(e.target.value)}
-                placeholder="482910"
+                placeholder="000000"
                 className="h-[38px] w-44 rounded-[4px] border border-[#323238] bg-[#161619] px-3 font-telemetry text-[15px] tracking-[0.25em] text-[#EDEDEC] outline-none focus:border-[#F2542D]"
               />
             </label>
@@ -173,11 +173,11 @@ export function LoginPage() {
 
               <GhostButton
                 type="button"
-                onClick={handleDemoLogin}
+                onClick={handleSandboxPreview}
                 className="h-[38px] w-full justify-center"
               >
                 <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
-                Instant Demo Login (Nadia Kusuma • Kinetix Lab)
+                Enter UI Sandbox Mode (Offline Preview)
               </GhostButton>
             </div>
 

@@ -78,7 +78,7 @@ export function StudioEditorShell({
   };
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#111113] text-[#EDEDEC]">
+    <div className="flex h-full w-full flex-col overflow-hidden bg-[#111113] text-[#EDEDEC]">
       {/* Figma-Style Editor Top Command Bar (44px) */}
       <header className="flex h-[44px] shrink-0 items-center justify-between gap-2 border-b border-[#242429] bg-[#161619] px-3">
         {/* Left: Back to Dashboard + Scene Breadcrumb + Interactive Branch Selector */}

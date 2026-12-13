@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Suspense, lazy, useState } from "react";
 import {
   ArrowRight,
   Box,
@@ -15,7 +15,10 @@ import {
 import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
 import { navigateTo } from "../../router/useAppRouter";
 import { useStudioStore, type ShadingMode } from "../../store/useStudioStore";
-import { ViewportCanvas } from "../studio/ViewportCanvas";
+
+const ViewportCanvas = lazy(() =>
+  import("../studio/ViewportCanvas").then((m) => ({ default: m.ViewportCanvas }))
+);
 
 const WORKFLOW_STEPS = [
   {
@@ -274,16 +277,24 @@ export function LandingPage() {
             </div>
 
             <div className="relative h-[380px] flex-1 bg-[#111113] lg:min-h-[460px]">
-              <ViewportCanvas
-                nodes={nodes}
-                selectedNodeId="root/chassis/spoiler_rear"
-                shadingMode={heroShading}
-                activeGizmoAxis="Y"
-                remoteCursors={remoteCursors}
-                annotations={annotations}
-                activePinId="pin-02"
-                hotSwapped
-              />
+              <Suspense
+                fallback={
+                  <div className="flex h-full w-full items-center justify-center bg-[#111113] font-telemetry text-[11px] text-[#9898A0]">
+                    INITIALIZING WEBGL VIEWPORT...
+                  </div>
+                }
+              >
+                <ViewportCanvas
+                  nodes={nodes}
+                  selectedNodeId="root/chassis/spoiler_rear"
+                  shadingMode={heroShading}
+                  activeGizmoAxis="Y"
+                  remoteCursors={remoteCursors}
+                  annotations={annotations}
+                  activePinId="pin-02"
+                  hotSwapped
+                />
+              </Suspense>
               <div className="pointer-events-none absolute right-3 bottom-3 left-3 flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-3 py-2 font-telemetry text-[11px] backdrop-blur-sm">
                 <span className="flex items-center gap-2 text-[#9898A0]">
                   <Lock className="h-3 w-3 text-[#22D3EE]" />

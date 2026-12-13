@@ -124,7 +124,7 @@ export function DashboardShell({
   );
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-[#111113] text-[#EDEDEC]">
+    <div className="flex h-full w-full overflow-hidden bg-[#111113] text-[#EDEDEC]">
       {/* Mobile Drawer Backdrop */}
       {sidebarOpen ? (
         <div

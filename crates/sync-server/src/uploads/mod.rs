@@ -1,5 +1,6 @@
-//! Multipart S3 Asset Upload Initiation, Streaming Full-Object SHA-256 Finalization (`AC-09`),
-//! and 15-Minute Expired Upload Session Cleaner.
+//! Multipart S3 Asset Upload Initiation with Atomic Quota Reservation,
+//! Atomic Completion Claims, Expiry Enforcement, Streaming Full-Object SHA-256
+//! Finalization (`AC-09`), and Idempotent Expired Upload Session Cleaner.
 
 use crate::auth::{AuthenticatedUser, JwtClaims};
 use crate::db::begin_tenant_tx;
@@ -21,7 +22,85 @@ pub const MIN_PART_SIZE_BYTES: u32 = 5 * 1024 * 1024;
 /// Upload session TTL = 1 hour.
 pub const UPLOAD_SESSION_TTL_SECS: i64 = 3600;
 
+async fn compensate_release_org_reservation(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    bytes: i64,
+) {
+    if bytes <= 0 {
+        return;
+    }
+    if let Ok(mut tx) = begin_tenant_tx(pool, org_id, user_id).await {
+        let _ = sqlx::query(
+            "UPDATE organizations
+             SET reserved_storage_bytes = GREATEST(0, reserved_storage_bytes - $1),
+                 updated_at = NOW()
+             WHERE id = $2",
+        )
+        .bind(bytes)
+        .bind(org_id)
+        .execute(&mut *tx)
+        .await;
+        let _ = tx.commit().await;
+    }
+}
+
+/// Idempotently marks an upload session with `new_status` and releases its
+/// `reserved_bytes` from `organizations.reserved_storage_bytes` at most once.
+async fn release_session_reservation_and_set_status(
+    pool: &PgPool,
+    org_id: Uuid,
+    user_id: Uuid,
+    session_id: Uuid,
+    new_status: &str,
+) -> Result<(), AppError> {
+    let mut tx = begin_tenant_tx(pool, org_id, user_id).await?;
+    let released: Option<(i64,)> = sqlx::query_as(
+        "WITH target AS (
+            SELECT id, reserved_bytes, (reservation_released_at IS NULL) AS should_release
+            FROM asset_upload_sessions
+            WHERE org_id = $1 AND id = $2
+            FOR UPDATE
+        )
+        UPDATE asset_upload_sessions s
+        SET status                  = $3::upload_status_enum,
+            reservation_released_at = COALESCE(s.reservation_released_at, NOW()),
+            updated_at              = NOW()
+        FROM target t
+        WHERE s.id = t.id
+        RETURNING CASE WHEN t.should_release THEN t.reserved_bytes ELSE 0::BIGINT END",
+    )
+    .bind(org_id)
+    .bind(session_id)
+    .bind(new_status)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some((bytes_to_release,)) = released {
+        if bytes_to_release > 0 {
+            sqlx::query(
+                "UPDATE organizations
+                 SET reserved_storage_bytes = GREATEST(0, reserved_storage_bytes - $1),
+                     updated_at = NOW()
+                 WHERE id = $2",
+            )
+            .bind(bytes_to_release)
+            .bind(org_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Initiates a tenant-isolated multipart upload in MinIO S3 (`POST /api/v1/branches/{bid}/uploads/initiate`).
+///
+/// Atomically reserves `expected_size_bytes` in `organizations.reserved_storage_bytes` inside SQL
+/// (`storage_used_bytes + reserved_storage_bytes + size <= storage_quota_bytes`) so concurrent
+/// uploads cannot bypass the organization's quota (`413 ERR_STORAGE_QUOTA_EXCEEDED`).
 pub async fn initiate_multipart_upload(
     pool: &PgPool,
     s3: &S3Client,
@@ -29,95 +108,139 @@ pub async fn initiate_multipart_upload(
     branch_id: Uuid,
     req: &InitiateUploadRequest,
 ) -> Result<InitiateUploadResponse, AppError> {
-    if req.expected_size_bytes == 0 || req.expected_sha256.len() != 64 {
+    if req.expected_size_bytes == 0
+        || req.expected_size_bytes > i64::MAX as u64
+        || req.expected_sha256.len() != 64
+    {
         return Err(AppError::BadRequest {
             code: "ERR_INVALID_UPLOAD_REQUEST",
-            message: "expected_size_bytes must be > 0 and expected_sha256 must be 64 hex chars".into(),
+            message: "expected_size_bytes must be positive i64 and expected_sha256 must be 64 hex chars".into(),
         });
     }
+    let expected_size_i64 = req.expected_size_bytes as i64;
     let part_size = req.part_size_bytes.max(MIN_PART_SIZE_BYTES);
     let total_parts = req.expected_size_bytes.div_ceil(part_size as u64).max(1) as u32;
 
-    let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
+    // 1. Validate branch & atomically reserve storage quota in PostgreSQL BEFORE S3 init
+    let scene_id = {
+        let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
 
-    // Check organization storage quota
-    let (quota, used): (i64, i64) = sqlx::query_as(
-        "SELECT storage_quota_bytes, storage_used_bytes FROM organizations WHERE id = $1",
-    )
-    .bind(claims.org_id)
-    .fetch_one(&mut *tx)
-    .await?;
+        let branch_row: Option<(Uuid, bool)> = sqlx::query_as(
+            "SELECT scene_id, is_release_locked FROM scene_branches WHERE org_id = $1 AND id = $2",
+        )
+        .bind(claims.org_id)
+        .bind(branch_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
-    if used.saturating_add(req.expected_size_bytes as i64) > quota {
-        return Err(AppError::Unprocessable {
-            code: "ERR_STORAGE_QUOTA_EXCEEDED",
-            message: format!(
-                "organization storage quota exceeded ({used} + {} > {quota})",
-                req.expected_size_bytes
-            ),
-        });
-    }
+        let Some((scene_id, is_locked)) = branch_row else {
+            return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+        };
+        if is_locked {
+            return Err(AppError::Conflict {
+                code: "ERR_BRANCH_RELEASE_LOCKED",
+                message: format!("branch {branch_id} is release-locked"),
+            });
+        }
 
-    // Check target branch exists and is not release-locked
-    let branch_row: Option<(Uuid, bool)> = sqlx::query_as(
-        "SELECT scene_id, is_release_locked FROM scene_branches WHERE org_id = $1 AND id = $2",
-    )
-    .bind(claims.org_id)
-    .bind(branch_id)
-    .fetch_optional(&mut *tx)
-    .await?;
+        let reserved_org: Option<(Uuid,)> = sqlx::query_as(
+            "UPDATE organizations
+             SET reserved_storage_bytes = reserved_storage_bytes + $1,
+                 updated_at = NOW()
+             WHERE id = $2
+               AND storage_used_bytes + reserved_storage_bytes + $1 <= storage_quota_bytes
+             RETURNING id",
+        )
+        .bind(expected_size_i64)
+        .bind(claims.org_id)
+        .fetch_optional(&mut *tx)
+        .await?;
 
-    let Some((scene_id, is_locked)) = branch_row else {
-        return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+        if reserved_org.is_none() {
+            return Err(AppError::PayloadTooLarge {
+                code: "ERR_STORAGE_QUOTA_EXCEEDED",
+                message: format!(
+                    "organization storage quota exceeded when reserving {} bytes",
+                    req.expected_size_bytes
+                ),
+            });
+        }
+
+        tx.commit().await?;
+        scene_id
     };
-    if is_locked {
-        return Err(AppError::Conflict {
-            code: "ERR_BRANCH_RELEASE_LOCKED",
-            message: format!("branch {branch_id} is release-locked"),
-        });
-    }
 
     let session_id = Uuid::new_v4();
     let safe_name: String = req
         .original_filename
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect();
     let raw_storage_key = format!(
         "{}/{}/{}/{}/{}",
         claims.org_id, scene_id, branch_id, session_id, safe_name
     );
 
-    let s3_upload_id = s3
+    // 2. Initiate S3 multipart upload; compensate reservation if S3 fails
+    let s3_upload_id = match s3
         .create_multipart_upload(&s3.buckets.raw, &raw_storage_key)
-        .await?;
+        .await
+    {
+        Ok(uid) => uid,
+        Err(err) => {
+            compensate_release_org_reservation(pool, claims.org_id, claims.sub, expected_size_i64)
+                .await;
+            return Err(err);
+        }
+    };
 
+    // 3. Persist upload session bound to the reserved quota; compensate S3 & reservation on DB error
     let expires_at = Utc::now() + Duration::seconds(UPLOAD_SESSION_TTL_SECS);
-    sqlx::query(
-        "INSERT INTO asset_upload_sessions (
-            id, org_id, scene_id, branch_id, uploaded_by,
-            s3_multipart_upload_id, raw_storage_key, original_filename,
-            expected_size_bytes, expected_sha256, part_size_bytes, total_parts,
-            status, expires_at
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, 'INITIATED', $13)",
-    )
-    .bind(session_id)
-    .bind(claims.org_id)
-    .bind(scene_id)
-    .bind(branch_id)
-    .bind(claims.sub)
-    .bind(&s3_upload_id)
-    .bind(&raw_storage_key)
-    .bind(&req.original_filename)
-    .bind(req.expected_size_bytes as i64)
-    .bind(req.expected_sha256.to_ascii_lowercase())
-    .bind(part_size as i32)
-    .bind(total_parts as i32)
-    .bind(expires_at)
-    .execute(&mut *tx)
-    .await?;
+    let insert_res = async {
+        let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
+        sqlx::query(
+            "INSERT INTO asset_upload_sessions (
+                id, org_id, scene_id, branch_id, uploaded_by,
+                s3_multipart_upload_id, raw_storage_key, original_filename,
+                expected_size_bytes, expected_sha256, part_size_bytes, total_parts,
+                reserved_bytes, status, expires_at
+            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'INITIATED', $14)",
+        )
+        .bind(session_id)
+        .bind(claims.org_id)
+        .bind(scene_id)
+        .bind(branch_id)
+        .bind(claims.sub)
+        .bind(&s3_upload_id)
+        .bind(&raw_storage_key)
+        .bind(&req.original_filename)
+        .bind(expected_size_i64)
+        .bind(req.expected_sha256.to_ascii_lowercase())
+        .bind(part_size as i32)
+        .bind(total_parts as i32)
+        .bind(expected_size_i64)
+        .bind(expires_at)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<(), AppError>(())
+    }
+    .await;
 
-    tx.commit().await?;
+    if let Err(err) = insert_res {
+        let _ = s3
+            .abort_multipart_upload(&s3.buckets.raw, &raw_storage_key, &s3_upload_id)
+            .await;
+        compensate_release_org_reservation(pool, claims.org_id, claims.sub, expected_size_i64)
+            .await;
+        return Err(err);
+    }
 
     let parts = (1..=total_parts)
         .map(|part_number| PresignedPartUrl {
@@ -142,10 +265,13 @@ pub async fn initiate_multipart_upload(
     })
 }
 
-/// Finalizes multipart upload in MinIO S3, performs streaming full-object `SHA-256`
-/// & size verification directly from MinIO (never trusting S3 ETag or browser WASM),
-/// deletes the S3 object on mismatch, or atomically commits `asset_versions` + 5
-/// `asset_processing_jobs` + `outbox_events` + `audit_logs` (`AC-09`).
+/// Finalizes multipart upload in MinIO S3:
+/// 1. Atomically claims the session (`status = 'COMPLETING'`) where `status IN ('INITIATED', 'UPLOADING') AND expires_at > NOW()`,
+///    rejecting expired sessions (`410 ERR_UPLOAD_SESSION_EXPIRED`) and duplicate/non-open claims (`409 ERR_UPLOAD_SESSION_NOT_OPEN`).
+/// 2. Completes multipart in S3 and performs streaming full-object `SHA-256` & byte-size verification.
+/// 3. On failure/mismatch, deletes S3 object & idempotently releases `reserved_storage_bytes`.
+/// 4. On success, atomically moves bytes from `reserved_storage_bytes` to `storage_used_bytes` and writes
+///    `asset_versions`, 5 processing jobs, `outbox_events`, and `audit_logs` (`AC-09`).
 #[tracing::instrument(skip(pool, s3, claims, req), fields(org_id = %claims.org_id, session_id = %session_id))]
 pub async fn complete_multipart_upload(
     pool: &PgPool,
@@ -154,34 +280,75 @@ pub async fn complete_multipart_upload(
     session_id: Uuid,
     req: &CompleteUploadRequest,
 ) -> Result<AssetVersionDto, AppError> {
-    // 1. Read upload session metadata outside final DB commit tx
+    // 1. Atomically claim completion BEFORE calling S3
     let (scene_id, branch_id, s3_upload_id, raw_storage_key, expected_size, expected_sha256) = {
         let mut rtx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
-        let row: Option<(Uuid, Uuid, String, String, i64, String, String)> = sqlx::query_as(
-            "SELECT scene_id, branch_id, s3_multipart_upload_id, raw_storage_key,
-                    expected_size_bytes, expected_sha256, status::text
-             FROM asset_upload_sessions
-             WHERE org_id = $1 AND id = $2",
+        let claimed: Option<(Uuid, Uuid, String, String, i64, String)> = sqlx::query_as(
+            "UPDATE asset_upload_sessions
+             SET status = 'COMPLETING', updated_at = NOW()
+             WHERE org_id = $1
+               AND id = $2
+               AND status IN ('INITIATED', 'UPLOADING')
+               AND expires_at > NOW()
+             RETURNING scene_id, branch_id, s3_multipart_upload_id, raw_storage_key,
+                       expected_size_bytes, expected_sha256",
         )
         .bind(claims.org_id)
         .bind(session_id)
         .fetch_optional(&mut *rtx)
         .await?;
 
-        let Some((scene_id, branch_id, upload_id, key, exp_size, exp_sha, status)) = row else {
-            return Err(AppError::NotFound(format!(
-                "upload session {session_id} not found"
-            )));
-        };
+        if let Some((scene_id, branch_id, upload_id, key, exp_size, exp_sha)) = claimed {
+            rtx.commit().await?;
+            (
+                scene_id,
+                branch_id,
+                upload_id,
+                key,
+                exp_size as u64,
+                exp_sha.trim().to_ascii_lowercase(),
+            )
+        } else {
+            let current: Option<(String, bool, String, String)> = sqlx::query_as(
+                "SELECT status::text, (expires_at <= NOW()), s3_multipart_upload_id, raw_storage_key
+                 FROM asset_upload_sessions
+                 WHERE org_id = $1 AND id = $2",
+            )
+            .bind(claims.org_id)
+            .bind(session_id)
+            .fetch_optional(&mut *rtx)
+            .await?;
+            rtx.commit().await?;
 
-        if status != "INITIATED" && status != "UPLOADING" {
+            let Some((status, is_expired, upload_id, key)) = current else {
+                return Err(AppError::NotFound(format!(
+                    "upload session {session_id} not found"
+                )));
+            };
+
+            if status == "EXPIRED"
+                || ((status == "INITIATED" || status == "UPLOADING") && is_expired)
+            {
+                let _ = s3.abort_multipart_upload(&s3.buckets.raw, &key, &upload_id).await;
+                release_session_reservation_and_set_status(
+                    pool,
+                    claims.org_id,
+                    claims.sub,
+                    session_id,
+                    "EXPIRED",
+                )
+                .await?;
+                return Err(AppError::Gone {
+                    code: "ERR_UPLOAD_SESSION_EXPIRED",
+                    message: format!("upload session {session_id} has expired"),
+                });
+            }
+
             return Err(AppError::Conflict {
                 code: "ERR_UPLOAD_SESSION_NOT_OPEN",
                 message: format!("upload session {session_id} has status {status}"),
             });
         }
-        rtx.commit().await?;
-        (scene_id, branch_id, upload_id, key, exp_size as u64, exp_sha.trim().to_ascii_lowercase())
     };
 
     // 2. Finalize multipart upload in MinIO S3
@@ -190,15 +357,45 @@ pub async fn complete_multipart_upload(
         .iter()
         .map(|p| (p.part_number, p.etag.clone()))
         .collect();
-    s3.complete_multipart_upload(&s3.buckets.raw, &raw_storage_key, &s3_upload_id, &part_pairs)
-        .await?;
+    if let Err(err) = s3
+        .complete_multipart_upload(&s3.buckets.raw, &raw_storage_key, &s3_upload_id, &part_pairs)
+        .await
+    {
+        let _ = s3
+            .abort_multipart_upload(&s3.buckets.raw, &raw_storage_key, &s3_upload_id)
+            .await;
+        let _ = release_session_reservation_and_set_status(
+            pool,
+            claims.org_id,
+            claims.sub,
+            session_id,
+            "FAILED",
+        )
+        .await;
+        return Err(err);
+    }
 
     // 3. Streaming GET full-object SHA-256 + byte-size verification (O(1) RAM)
-    let (actual_size_bytes, actual_sha256) = s3
+    let (actual_size_bytes, actual_sha256) = match s3
         .stream_object_sha256_and_size(&s3.buckets.raw, &raw_storage_key)
-        .await?;
+        .await
+    {
+        Ok(res) => res,
+        Err(err) => {
+            let _ = s3.delete_object(&s3.buckets.raw, &raw_storage_key).await;
+            let _ = release_session_reservation_and_set_status(
+                pool,
+                claims.org_id,
+                claims.sub,
+                session_id,
+                "FAILED",
+            )
+            .await;
+            return Err(err);
+        }
+    };
 
-    // 4. Integrity Check: on mismatch, DELETE the corrupted S3 object immediately & fail
+    // 4. Integrity Check: on mismatch, DELETE the corrupted S3 object, release reservation & fail
     if actual_size_bytes != expected_size || actual_sha256 != expected_sha256 {
         tracing::warn!(
             org_id = %claims.org_id,
@@ -210,18 +407,14 @@ pub async fn complete_multipart_upload(
             "streaming S3 verification failed; deleting corrupted object"
         );
         let _ = s3.delete_object(&s3.buckets.raw, &raw_storage_key).await;
-
-        let mut ftx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
-        sqlx::query(
-            "UPDATE asset_upload_sessions
-             SET status = 'FAILED', updated_at = NOW()
-             WHERE org_id = $1 AND id = $2",
+        release_session_reservation_and_set_status(
+            pool,
+            claims.org_id,
+            claims.sub,
+            session_id,
+            "FAILED",
         )
-        .bind(claims.org_id)
-        .bind(session_id)
-        .execute(&mut *ftx)
         .await?;
-        ftx.commit().await?;
 
         return Err(AppError::Unprocessable {
             code: "ERR_UPLOAD_CHECKSUM_MISMATCH",
@@ -231,10 +424,9 @@ pub async fn complete_multipart_upload(
         });
     }
 
-    // 5. Atomic DB commit: mark session COMPLETED + insert immutable asset_versions + 5 jobs + outbox + audit
+    // 5. Atomic DB commit: verify branch unlocked, transition reservation -> used, insert asset_versions + 5 jobs + outbox + audit
     let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
 
-    // Lock branch row to serialize version_number allocation and enforce !is_release_locked
     let (is_locked,): (bool,) = sqlx::query_as(
         "SELECT is_release_locked FROM scene_branches WHERE org_id = $1 AND scene_id = $2 AND id = $3 FOR UPDATE",
     )
@@ -245,10 +437,81 @@ pub async fn complete_multipart_upload(
     .await?;
 
     if is_locked {
+        drop(tx);
         let _ = s3.delete_object(&s3.buckets.raw, &raw_storage_key).await;
+        let _ = release_session_reservation_and_set_status(
+            pool,
+            claims.org_id,
+            claims.sub,
+            session_id,
+            "FAILED",
+        )
+        .await;
         return Err(AppError::Conflict {
             code: "ERR_BRANCH_RELEASE_LOCKED",
             message: "target branch was release-locked before upload finalized".into(),
+        });
+    }
+
+    // Transition session COMPLETING -> COMPLETED and consume its reservation exactly once
+    let claimed_reserved: Option<(i64,)> = sqlx::query_as(
+        "WITH target AS (
+            SELECT id, reserved_bytes, (reservation_released_at IS NULL) AS should_release
+            FROM asset_upload_sessions
+            WHERE org_id = $1 AND id = $2 AND status = 'COMPLETING'
+            FOR UPDATE
+        )
+        UPDATE asset_upload_sessions s
+        SET status                  = 'COMPLETED',
+            completed_at            = NOW(),
+            reservation_released_at = COALESCE(s.reservation_released_at, NOW()),
+            updated_at              = NOW()
+        FROM target t
+        WHERE s.id = t.id
+        RETURNING CASE WHEN t.should_release THEN t.reserved_bytes ELSE 0::BIGINT END",
+    )
+    .bind(claims.org_id)
+    .bind(session_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((reserved_to_release,)) = claimed_reserved else {
+        return Err(AppError::Conflict {
+            code: "ERR_UPLOAD_SESSION_NOT_OPEN",
+            message: format!("upload session {session_id} is no longer completing"),
+        });
+    };
+
+    // Account safely for actual_size_bytes vs reserved_bytes inside quota constraint
+    let org_updated: Option<(Uuid,)> = sqlx::query_as(
+        "UPDATE organizations
+         SET reserved_storage_bytes = GREATEST(0, reserved_storage_bytes - $1),
+             storage_used_bytes     = storage_used_bytes + $2,
+             updated_at             = NOW()
+         WHERE id = $3
+           AND storage_used_bytes + $2 + GREATEST(0, reserved_storage_bytes - $1) <= storage_quota_bytes
+         RETURNING id",
+    )
+    .bind(reserved_to_release)
+    .bind(actual_size_bytes as i64)
+    .bind(claims.org_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if org_updated.is_none() {
+        drop(tx);
+        let _ = s3.delete_object(&s3.buckets.raw, &raw_storage_key).await;
+        let _ = release_session_reservation_and_set_status(
+            pool,
+            claims.org_id,
+            claims.sub,
+            session_id,
+            "FAILED",
+        )
+        .await;
+        return Err(AppError::PayloadTooLarge {
+            code: "ERR_STORAGE_QUOTA_EXCEEDED",
+            message: "organization storage quota exceeded upon completion".into(),
         });
     }
 
@@ -287,26 +550,6 @@ pub async fn complete_multipart_upload(
     .bind(&actual_sha256)
     .bind(claims.sub)
     .fetch_one(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "UPDATE asset_upload_sessions
-         SET status = 'COMPLETED', completed_at = NOW(), updated_at = NOW()
-         WHERE org_id = $1 AND id = $2",
-    )
-    .bind(claims.org_id)
-    .bind(session_id)
-    .execute(&mut *tx)
-    .await?;
-
-    sqlx::query(
-        "UPDATE organizations
-         SET storage_used_bytes = storage_used_bytes + $1, updated_at = NOW()
-         WHERE id = $2",
-    )
-    .bind(actual_size_bytes as i64)
-    .bind(claims.org_id)
-    .execute(&mut *tx)
     .await?;
 
     // Enqueue all 5 asynchronous processing pipeline jobs atomically
@@ -398,7 +641,8 @@ pub async fn complete_multipart_upload(
 }
 
 /// 15-minute background cleaner: scans `idx_partial_upload_sessions_expiring`,
-/// marks expired sessions `EXPIRED`, and aborts orphaned multipart uploads in MinIO.
+/// marks expired sessions `EXPIRED`, idempotently releases `reserved_storage_bytes`,
+/// and aborts orphaned multipart uploads in MinIO.
 pub async fn clean_expired_upload_sessions_once(
     pool: &PgPool,
     s3: &S3Client,

@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import { X } from "lucide-react";
 import { DesignSystemSheet } from "./components/DesignSystemSheet";
 import { AuthTenantPage } from "./features/auth/AuthTenantPage";
@@ -13,19 +13,38 @@ import { ReleaseSignOffPage } from "./features/governance/ReleaseSignOffPage";
 import { TeamRbacGuestPage } from "./features/governance/TeamRbacGuestPage";
 import { WorkerArtifactsPage } from "./features/governance/WorkerArtifactsPage";
 import { LandingPage } from "./features/landing/LandingPage";
-import { AssetUploadPage } from "./features/studio/AssetUploadPage";
-import { BranchLineagePage } from "./features/studio/BranchLineagePage";
-import { BranchMergePage } from "./features/studio/BranchMergePage";
-import { GuestReviewPage } from "./features/studio/GuestReviewPage";
 import { StudioEditorShell } from "./features/studio/StudioEditorShell";
-import { StudioWorkspacePage } from "./features/studio/StudioWorkspacePage";
 import { useAppRouter } from "./router/useAppRouter";
 import { useStudioStore } from "./store/useStudioStore";
+
+const AssetUploadPage = lazy(() =>
+  import("./features/studio/AssetUploadPage").then((m) => ({ default: m.AssetUploadPage }))
+);
+const BranchLineagePage = lazy(() =>
+  import("./features/studio/BranchLineagePage").then((m) => ({ default: m.BranchLineagePage }))
+);
+const BranchMergePage = lazy(() =>
+  import("./features/studio/BranchMergePage").then((m) => ({ default: m.BranchMergePage }))
+);
+const GuestReviewPage = lazy(() =>
+  import("./features/studio/GuestReviewPage").then((m) => ({ default: m.GuestReviewPage }))
+);
+const StudioWorkspacePage = lazy(() =>
+  import("./features/studio/StudioWorkspacePage").then((m) => ({ default: m.StudioWorkspacePage }))
+);
+
+const studioLoaderFallback = (
+  <div className="flex h-full w-full items-center justify-center bg-[#111113] font-telemetry text-[11px] text-[#9898A0]">
+    LOADING 3D STUDIO MODULE...
+  </div>
+);
 
 export default function App() {
   const { pathname, route, navigate } = useAppRouter();
   const {
     currentUser,
+    isDemoSandbox,
+    exitDemoSandbox,
     activeSceneId,
     setActiveSceneId,
     studioViewportMode,
@@ -61,6 +80,22 @@ export default function App() {
     }
   }, [route, activeSceneId, setActiveSceneId]);
 
+  const renderSandboxBanner = () =>
+    isDemoSandbox ? (
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#FBBF24]/40 bg-[#1E1E22] px-4 py-1.5 font-telemetry text-[11px] text-[#FBBF24]">
+        <span>
+          UI Sandbox Mode — Non-Production (Offline UI simulation only; server authentication and persistence disabled)
+        </span>
+        <button
+          type="button"
+          onClick={exitDemoSandbox}
+          className="rounded-[4px] border border-[#FBBF24]/50 bg-[#111113] px-2.5 py-0.5 text-[11px] text-[#EDEDEC] transition-colors hover:border-[#F2542D] hover:text-[#F2542D]"
+        >
+          Exit Sandbox
+        </button>
+      </div>
+    ) : null;
+
   const renderToast = () =>
     toastMessage ? (
       <div className="fixed right-4 bottom-4 z-50 flex max-w-md items-center gap-3 rounded-[6px] border border-[#323238] bg-[#161619] px-3.5 py-2.5 font-telemetry text-[11px] text-[#EDEDEC] shadow-2xl">
@@ -81,6 +116,7 @@ export default function App() {
   if (route.kind === "landing") {
     return (
       <>
+        {renderSandboxBanner()}
         <LandingPage />
         {renderToast()}
       </>
@@ -107,8 +143,13 @@ export default function App() {
 
   if (route.kind === "guest-preview") {
     return (
-      <div className="h-screen w-screen overflow-hidden bg-[#111113] text-[#EDEDEC]">
-        <GuestReviewPage />
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#111113] text-[#EDEDEC]">
+        {renderSandboxBanner()}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <Suspense fallback={studioLoaderFallback}>
+            <GuestReviewPage />
+          </Suspense>
+        </div>
         {renderToast()}
       </div>
     );
@@ -130,7 +171,11 @@ export default function App() {
         case "new-scene":
           return <OnboardingWizardPage />;
         case "upload":
-          return <AssetUploadPage />;
+          return (
+            <Suspense fallback={studioLoaderFallback}>
+              <AssetUploadPage />
+            </Suspense>
+          );
         case "team":
           return <TeamRbacGuestPage />;
         case "releases":
@@ -149,10 +194,13 @@ export default function App() {
     };
 
     return (
-      <>
-        <DashboardShell section={route.section}>{renderDashboardBody()}</DashboardShell>
+      <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#111113] text-[#EDEDEC]">
+        {renderSandboxBanner()}
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <DashboardShell section={route.section}>{renderDashboardBody()}</DashboardShell>
+        </div>
         {renderToast()}
-      </>
+      </div>
     );
   }
 
@@ -160,13 +208,29 @@ export default function App() {
   const renderStudioBody = () => {
     switch (route.section) {
       case "viewport":
-        return <StudioWorkspacePage forcedMode={studioViewportMode} />;
+        return (
+          <Suspense fallback={studioLoaderFallback}>
+            <StudioWorkspacePage forcedMode={studioViewportMode} />
+          </Suspense>
+        );
       case "upload":
-        return <AssetUploadPage />;
+        return (
+          <Suspense fallback={studioLoaderFallback}>
+            <AssetUploadPage />
+          </Suspense>
+        );
       case "branches":
-        return <BranchLineagePage />;
+        return (
+          <Suspense fallback={studioLoaderFallback}>
+            <BranchLineagePage />
+          </Suspense>
+        );
       case "merge":
-        return <BranchMergePage />;
+        return (
+          <Suspense fallback={studioLoaderFallback}>
+            <BranchMergePage />
+          </Suspense>
+        );
       case "release":
         return <ReleaseSignOffPage />;
       case "share":
@@ -175,11 +239,14 @@ export default function App() {
   };
 
   return (
-    <>
-      <StudioEditorShell sceneId={route.sceneId} section={route.section}>
-        {renderStudioBody()}
-      </StudioEditorShell>
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#111113] text-[#EDEDEC]">
+      {renderSandboxBanner()}
+      <div className="min-h-0 flex-1 overflow-hidden">
+        <StudioEditorShell sceneId={route.sceneId} section={route.section}>
+          {renderStudioBody()}
+        </StudioEditorShell>
+      </div>
       {renderToast()}
-    </>
+    </div>
   );
 }
