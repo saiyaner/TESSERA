@@ -39,11 +39,15 @@ export function StudioWorkspacePage({
   const {
     scenes,
     activeSceneId,
+    activeGlbUrl,
+    activeGlbFileName,
     nodes,
     selectedNodeId,
     selectNode,
     toggleNodeLock,
     updateNodePosition,
+    setNodePosition,
+    sendLiveCursor,
     shadingMode,
     setShadingMode,
     cameraMode,
@@ -137,58 +141,62 @@ export function StudioWorkspacePage({
       />
 
       {/* Selected Node Gizmo Axis Controls */}
-      <div className="border-b border-[#242429] p-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="truncate font-telemetry text-[12px] text-[#EDEDEC]">
-            {selectedNode.name}
-          </span>
-          <button
-            type="button"
-            onClick={() => toggleNodeLock(selectedNode.id)}
-            className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-0.5 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
-          >
-            <Lock className="h-2.5 w-2.5 text-[#F2542D]" />
-            {selectedNode.lockedBy ? `Locked (${selectedNode.lockedBy.displayName})` : "Acquire Lock"}
-          </button>
-        </div>
-        <div className="mt-2 grid grid-cols-3 gap-1.5">
-          {(["X", "Y", "Z"] as const).map((axis, idx) => (
-            <div
-              key={axis}
-              className={`rounded-[4px] border p-1.5 ${
-                activeGizmoAxis === axis
-                  ? "border-[#F2542D] bg-[#1E1E22]"
-                  : "border-[#242429] bg-[#111113]"
-              }`}
+      {selectedNode ? (
+        <div className="border-b border-[#242429] p-3">
+          <div className="flex items-center justify-between gap-2">
+            <span className="truncate font-telemetry text-[12px] text-[#EDEDEC]">
+              {selectedNode.name}
+            </span>
+            <button
+              type="button"
+              onClick={() => toggleNodeLock(selectedNode.id)}
+              className="inline-flex shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-0.5 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
             >
-              <button
-                type="button"
-                onClick={() => setActiveGizmoAxis(axis)}
-                className="flex w-full items-center justify-between font-telemetry text-[10px] text-[#9898A0]"
+              <Lock className="h-2.5 w-2.5 text-[#F2542D]" />
+              {selectedNode.lockedBy ? `Locked (${selectedNode.lockedBy.displayName})` : "Acquire Lock"}
+            </button>
+          </div>
+          <div className="mt-2 grid grid-cols-3 gap-1.5">
+            {(["X", "Y", "Z"] as const).map((axis, idx) => (
+              <div
+                key={axis}
+                className={`rounded-[4px] border p-1.5 ${
+                  activeGizmoAxis === axis
+                    ? "border-[#F2542D] bg-[#1E1E22]"
+                    : "border-[#242429] bg-[#111113]"
+                }`}
               >
-                <span>{axis}</span>
-                <span className="text-[#EDEDEC]">{selectedNode.position[idx].toFixed(2)}</span>
-              </button>
-              <div className="mt-1 flex gap-1">
                 <button
                   type="button"
-                  onClick={() => updateNodePosition(selectedNode.id, axis, -0.1)}
-                  className="flex-1 rounded-[2px] bg-[#161619] py-0.5 font-telemetry text-[10px] text-[#9898A0] hover:text-[#EDEDEC]"
+                  onClick={() => setActiveGizmoAxis(axis)}
+                  className="flex w-full items-center justify-between font-telemetry text-[10px] text-[#9898A0]"
                 >
-                  -
+                  <span>{axis}</span>
+                  <span className="text-[#EDEDEC]">
+                    {(selectedNode.position[idx] ?? 0).toFixed(2)}
+                  </span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => updateNodePosition(selectedNode.id, axis, 0.1)}
-                  className="flex-1 rounded-[2px] bg-[#161619] py-0.5 font-telemetry text-[10px] text-[#9898A0] hover:text-[#EDEDEC]"
-                >
-                  +
-                </button>
+                <div className="mt-1 flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => updateNodePosition(selectedNode.id, axis, -0.1)}
+                    className="flex-1 rounded-[2px] bg-[#161619] py-0.5 font-telemetry text-[10px] text-[#9898A0] hover:text-[#EDEDEC]"
+                  >
+                    -
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => updateNodePosition(selectedNode.id, axis, 0.1)}
+                    className="flex-1 rounded-[2px] bg-[#161619] py-0.5 font-telemetry text-[10px] text-[#9898A0] hover:text-[#EDEDEC]"
+                  >
+                    +
+                  </button>
+                </div>
               </div>
-            </div>
-          ))}
+            ))}
+          </div>
         </div>
-      </div>
+      ) : null}
 
       {/* Hairline Key-Value Telemetry */}
       <SectionHeader
@@ -205,18 +213,18 @@ export function StudioWorkspacePage({
       />
       <HairlineKvRow
         label="Triangles"
-        value={`118,400 / ${activeScene.budget.max_poly_budget.toLocaleString()}`}
-        progressPct={Math.min(100, (118400 / activeScene.budget.max_poly_budget) * 100)}
+        value={`118,400 / ${(activeScene?.budget.max_poly_budget ?? 150000).toLocaleString()}`}
+        progressPct={Math.min(100, (118400 / (activeScene?.budget.max_poly_budget ?? 150000)) * 100)}
       />
       <HairlineKvRow
         label="Estimated VRAM"
-        value={`94.2 / ${activeScene.budget.max_vram_mb} MB`}
-        progressPct={Math.min(100, (94.2 / activeScene.budget.max_vram_mb) * 100)}
+        value={`94.2 / ${activeScene?.budget.max_vram_mb ?? 128} MB`}
+        progressPct={Math.min(100, (94.2 / (activeScene?.budget.max_vram_mb ?? 128)) * 100)}
       />
       <HairlineKvRow
         label="Draw Calls"
-        value={`84 / ${activeScene.budget.max_draw_calls}`}
-        progressPct={Math.min(100, (84 / activeScene.budget.max_draw_calls) * 100)}
+        value={`84 / ${activeScene?.budget.max_draw_calls ?? 120}`}
+        progressPct={Math.min(100, (84 / (activeScene?.budget.max_draw_calls ?? 120)) * 100)}
       />
       <HairlineKvRow
         label="Asset Stream"
@@ -360,10 +368,13 @@ export function StudioWorkspacePage({
               selectedNodeId={selectedNodeId}
               shadingMode={shadingMode}
               activeGizmoAxis={activeGizmoAxis}
+              glbUrl={activeGlbUrl}
               remoteCursors={remoteCursors}
               annotations={annotations}
               activePinId={activePinId}
               onSelectPin={setActivePinId}
+              onTransformNode={setNodePosition}
+              onPointerMove3D={sendLiveCursor}
               hotSwapped={assetStreamStage === "MESHOPT_KTX2_HOTSWAPPED"}
             />
             <button
@@ -455,10 +466,13 @@ export function StudioWorkspacePage({
             selectedNodeId={selectedNodeId}
             shadingMode={shadingMode}
             activeGizmoAxis={activeGizmoAxis}
+            glbUrl={activeGlbUrl}
             remoteCursors={remoteCursors}
             annotations={annotations}
             activePinId={activePinId}
             onSelectPin={setActivePinId}
+            onTransformNode={setNodePosition}
+            onPointerMove3D={sendLiveCursor}
             hotSwapped={assetStreamStage === "MESHOPT_KTX2_HOTSWAPPED"}
           />
 
@@ -510,10 +524,13 @@ export function StudioWorkspacePage({
             selectedNodeId={selectedNodeId}
             shadingMode={shadingMode}
             activeGizmoAxis={activeGizmoAxis}
+            glbUrl={activeGlbUrl}
             remoteCursors={remoteCursors}
             annotations={annotations}
             activePinId={activePinId}
             onSelectPin={setActivePinId}
+            onTransformNode={setNodePosition}
+            onPointerMove3D={sendLiveCursor}
             hotSwapped={assetStreamStage === "MESHOPT_KTX2_HOTSWAPPED"}
           />
 
@@ -524,9 +541,11 @@ export function StudioWorkspacePage({
               <StatusDot
                 tone={assetStreamStage === "MESHOPT_KTX2_HOTSWAPPED" ? "sage" : "ochre"}
                 label={
-                  assetStreamStage === "MESHOPT_KTX2_HOTSWAPPED"
-                    ? "MESHOPT / KTX2 HOT-SWAPPED"
-                    : "RAW GLB FALLBACK"
+                  activeGlbFileName
+                    ? `GLB LOADED: ${activeGlbFileName}`
+                    : assetStreamStage === "MESHOPT_KTX2_HOTSWAPPED"
+                      ? "MESHOPT / KTX2 HOT-SWAPPED"
+                      : "RAW GLB FALLBACK"
                 }
               />
             </div>

@@ -43,7 +43,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let auth = AuthService::new_ephemeral(redis_conn.clone())?;
+    let auth = AuthService::from_env(redis_conn.clone())?;
     let ws_hub = WsHub::new(redis_conn);
 
     let app = build_router(AppState {

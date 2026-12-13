@@ -12,9 +12,10 @@ use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
 use axum::Json;
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use data_encoding::BASE32_NOPAD;
-use ed25519_dalek::pkcs8::EncodePrivateKey;
+use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
 use ed25519_dalek::SigningKey;
 use hmac::{Hmac, Mac};
 use jsonwebtoken::{Algorithm as JwtAlg, DecodingKey, EncodingKey, Header, Validation};
@@ -26,8 +27,8 @@ use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use shared_protocol::rest::{
-    LoginRequest, LoginResponse, MfaEnrollResponse, MfaVerifyRequest, OrgRole,
-    RefreshTokenResponse, UserProfileDto, UserStatus,
+    IssueWsTicketRequest, IssueWsTicketResponse, LoginRequest, LoginResponse, MfaEnrollResponse,
+    MfaVerifyRequest, OrgRole, RefreshTokenResponse, RegisterRequest, UserProfileDto, UserStatus,
 };
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -66,19 +67,6 @@ pub struct WsTicketPayload {
     pub display_name: String,
 }
 
-/// Request body for `POST /api/v1/ws-tickets`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IssueWsTicketRequest {
-    pub branch_id: Uuid,
-}
-
-/// Response body for `POST /api/v1/ws-tickets`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct IssueWsTicketResponse {
-    pub ticket: String,
-    pub expires_in_seconds: u64,
-}
-
 /// Cryptographic material & Redis services powering Auth/MFA/Tickets/Rate-Limit.
 #[derive(Clone)]
 pub struct AuthService {
@@ -109,12 +97,53 @@ impl AuthService {
         })
     }
 
-    /// Generates an ephemeral Ed25519 keypair + random AES-256 key (useful for dev/tests).
+    /// Generates an ephemeral Ed25519 keypair + random AES-256 key (useful for isolated unit tests).
     pub fn new_ephemeral(redis: ConnectionManager) -> Result<Self, AppError> {
         let signing_key = SigningKey::generate(&mut OsRng);
         let mut aes_key = [0u8; 32];
         OsRng.fill_bytes(&mut aes_key);
         Self::new(&signing_key, aes_key, redis)
+    }
+
+    /// Loads persistent cryptographic keys from environment variables:
+    /// - `JWT_ED25519_PRIVATE_KEY_PEM`: PKCS#8 PEM (supports literal `\n` escapes) or 64-char hex seed.
+    /// - `TOTP_AES_256_KEY_HEX`: 64-char hex-encoded 32-byte AES-256-GCM key.
+    ///
+    /// When omitted in local development, derives deterministic fallback keys so
+    /// encrypted `totp_secret_enc` blobs in PostgreSQL remain decryptable across server restarts.
+    pub fn from_env(redis: ConnectionManager) -> Result<Self, AppError> {
+        let signing_key = match std::env::var("JWT_ED25519_PRIVATE_KEY_PEM") {
+            Ok(raw) if !raw.trim().is_empty() => parse_ed25519_private_key(&raw)?,
+            _ => {
+                tracing::warn!(
+                    "JWT_ED25519_PRIVATE_KEY_PEM not set; using deterministic dev Ed25519 key (set env var in production)"
+                );
+                let seed: [u8; 32] =
+                    Sha256::digest(b"tessera-v3.1-dev-ed25519-jwt-signing-key").into();
+                SigningKey::from_bytes(&seed)
+            }
+        };
+
+        let totp_aes_key: [u8; 32] = match std::env::var("TOTP_AES_256_KEY_HEX") {
+            Ok(raw) if !raw.trim().is_empty() => {
+                let decoded = hex::decode(raw.trim()).map_err(|e| {
+                    AppError::Internal(format!("invalid TOTP_AES_256_KEY_HEX: {e}"))
+                })?;
+                decoded.try_into().map_err(|_| {
+                    AppError::Internal(
+                        "TOTP_AES_256_KEY_HEX must decode to exactly 32 bytes (64 hex chars)".into(),
+                    )
+                })?
+            }
+            _ => {
+                tracing::warn!(
+                    "TOTP_AES_256_KEY_HEX not set; using deterministic dev AES-256-GCM key (set env var in production)"
+                );
+                Sha256::digest(b"tessera-v3.1-dev-aes256-totp-encryption-key").into()
+            }
+        };
+
+        Self::new(&signing_key, totp_aes_key, redis)
     }
 
     /// Argon2id password hash: 64 MiB memory, 3 iterations, 4 lanes parallelism.
@@ -433,11 +462,230 @@ pub fn build_refresh_cookie(token: String) -> Cookie<'static> {
         .build()
 }
 
+/// Parses an Ed25519 private key from either PKCS#8 PEM text or a 64-char hex seed.
+fn parse_ed25519_private_key(raw: &str) -> Result<SigningKey, AppError> {
+    let normalized = raw.trim().replace("\\n", "\n");
+    if normalized.contains("BEGIN") {
+        let b64: String = normalized
+            .lines()
+            .filter(|line| {
+                let l = line.trim();
+                !l.is_empty() && !l.starts_with("-----")
+            })
+            .map(str::trim)
+            .collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| AppError::Internal(format!("invalid Ed25519 PEM base64: {e}")))?;
+        return SigningKey::from_pkcs8_der(&der)
+            .map_err(|e| AppError::Internal(format!("invalid Ed25519 PKCS#8 DER: {e}")));
+    }
+
+    let seed = hex::decode(normalized)
+        .map_err(|e| AppError::Internal(format!("invalid JWT_ED25519_PRIVATE_KEY_PEM: {e}")))?;
+    let arr: [u8; 32] = seed.try_into().map_err(|_| {
+        AppError::Internal(
+            "JWT_ED25519_PRIVATE_KEY_PEM must be PKCS#8 PEM or 64-char hex seed".into(),
+        )
+    })?;
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+fn parse_org_role(s: &str) -> OrgRole {
+    match s {
+        "ORG_OWNER" => OrgRole::OrgOwner,
+        "ORG_ADMIN" => OrgRole::OrgAdmin,
+        _ => OrgRole::Member,
+    }
+}
+
+fn slugify(input: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.trim().to_lowercase().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch);
+            prev_dash = false;
+        } else if !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-');
+    if trimmed.is_empty() {
+        "studio".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 // =============================================================================
 // HTTP Handlers (`/api/v1/auth/*` & `/api/v1/ws-tickets`)
 // =============================================================================
 
 use crate::AppState;
+
+/// `POST /api/v1/auth/register` — registers a new user, provisions an isolated
+/// Organization + Default Workspace + Starter Scene + `main` Branch under FORCE RLS,
+/// and issues Ed25519 JWT + rotating HttpOnly Refresh Cookie.
+pub async fn register_handler(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    Json(req): Json<RegisterRequest>,
+) -> Result<(CookieJar, Json<LoginResponse>), AppError> {
+    let display_name = req.display_name.trim();
+    let email = req.email.trim().to_lowercase();
+    let org_name = req.org_name.trim();
+
+    if display_name.len() < 2 {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_NAME",
+            message: "display_name must be at least 2 characters".into(),
+        });
+    }
+    if !email.contains('@') || email.len() < 5 {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_EMAIL",
+            message: "valid email address is required".into(),
+        });
+    }
+    if req.password.len() < 6 {
+        return Err(AppError::BadRequest {
+            code: "ERR_WEAK_PASSWORD",
+            message: "password must be at least 6 characters".into(),
+        });
+    }
+    if org_name.len() < 2 {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_ORG_NAME",
+            message: "org_name must be at least 2 characters".into(),
+        });
+    }
+
+    state
+        .auth
+        .check_rate_limit(&format!("register:{email}"), 5, 0.2)
+        .await?;
+
+    let password_hash = AuthService::hash_password(&req.password)?;
+    let user_id = Uuid::new_v4();
+    let org_id = Uuid::new_v4();
+    let workspace_id = Uuid::new_v4();
+    let scene_id = Uuid::new_v4();
+    let base_slug = slugify(org_name);
+    let org_slug = format!("{}-{}", base_slug, &org_id.to_string()[..6]);
+
+    let mut tx = crate::db::begin_tenant_tx(&state.db, org_id, user_id).await?;
+
+    let (created_at,): (DateTime<Utc>,) = sqlx::query_as(
+        "INSERT INTO users (id, email, display_name, password_hash, totp_enabled, status)
+         VALUES ($1, $2, $3, $4, FALSE, 'ACTIVE')
+         RETURNING created_at",
+    )
+    .bind(user_id)
+    .bind(&email)
+    .bind(display_name)
+    .bind(&password_hash)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO organizations (id, name, slug, tier, status)
+         VALUES ($1, $2, $3, 'PRO', 'ACTIVE')",
+    )
+    .bind(org_id)
+    .bind(org_name)
+    .bind(&org_slug)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO organization_members (org_id, user_id, role, status)
+         VALUES ($1, $2, 'ORG_OWNER', 'ACTIVE')",
+    )
+    .bind(org_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO workspaces (id, org_id, name, slug, created_by)
+         VALUES ($1, $2, 'Default Studio', 'default-studio', $3)",
+    )
+    .bind(workspace_id)
+    .bind(org_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO workspace_members (org_id, workspace_id, user_id, role, can_approve_release, status)
+         VALUES ($1, $2, $3, 'ADMIN', TRUE, 'ACTIVE')",
+    )
+    .bind(org_id)
+    .bind(workspace_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO scenes (id, org_id, workspace_id, name, slug, description, created_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)",
+    )
+    .bind(scene_id)
+    .bind(org_id)
+    .bind(workspace_id)
+    .bind(format!("{org_name} — Hero Prototype v1"))
+    .bind(format!("{base_slug}-hero-v1"))
+    .bind("Starter 3D production scene provisioned automatically on studio registration.")
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO scene_branches (org_id, scene_id, name, is_main, status, review_status, created_by)
+         VALUES ($1, $2, 'main', TRUE, 'OPEN', 'WIP', $3)",
+    )
+    .bind(org_id)
+    .bind(scene_id)
+    .bind(user_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    let session_id = Uuid::new_v4();
+    let access_token = state.auth.issue_access_token(
+        user_id,
+        org_id,
+        session_id,
+        OrgRole::OrgOwner,
+        true,
+        false,
+        None,
+    )?;
+    let claims = state.auth.verify_access_token(&access_token)?;
+    let refresh_token = state.auth.issue_refresh_token(&claims).await?;
+    let jar = jar.add(build_refresh_cookie(refresh_token));
+
+    Ok((
+        jar,
+        Json(LoginResponse {
+            access_token,
+            expires_in_seconds: ACCESS_TOKEN_TTL_SECS as u64,
+            mfa_required: req.enable_mfa,
+            mfa_verified: false,
+            user: UserProfileDto {
+                id: user_id,
+                email,
+                display_name: display_name.to_string(),
+                totp_enabled: false,
+                status: UserStatus::Active,
+                created_at,
+            },
+        }),
+    ))
+}
 
 /// `POST /api/v1/auth/login`
 pub async fn login_handler(
@@ -481,19 +729,19 @@ pub async fn login_handler(
         return Err(AppError::Unauthorized("invalid email or password".into()));
     }
 
-    // Resolve primary org membership via controlled user-context transaction
-    let mut tx = state.db.begin().await?;
-    sqlx::query("SELECT set_config('app.current_user_id', $1, true)")
-        .bind(user_id.to_string())
-        .execute(&mut *tx)
-        .await?;
+    // Resolve primary org membership via controlled SECURITY DEFINER helper under FORCE RLS
+    let membership: Option<(Uuid, String, bool)> = sqlx::query_as(
+        "SELECT org_id, org_role::text, can_approve_release
+         FROM fn_auth_lookup_primary_org($1)",
+    )
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await?;
 
-    // Check caller's default active organization membership (if passed or first org)
-    // Note: organization_members requires org_id under RLS; callers switch org via JWT claim.
-    let org_id = Uuid::nil();
-    let org_role = OrgRole::Member;
-    let can_approve = false;
-    tx.commit().await?;
+    let (org_id, org_role, can_approve) = match membership {
+        Some((oid, role_str, approve)) => (oid, parse_org_role(&role_str), approve),
+        None => (Uuid::nil(), OrgRole::Member, false),
+    };
 
     let mfa_required = totp_enabled || AuthService::is_mfa_mandatory(org_role, can_approve);
     let mut mfa_verified = false;

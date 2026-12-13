@@ -92,7 +92,7 @@ export function LandingPage() {
   const [heroShading, setHeroShading] = useState<ShadingMode>("Lit PBR");
   const [activeStepIdx, setActiveStepIdx] = useState(0);
 
-  const activeStep = WORKFLOW_STEPS[activeStepIdx];
+  const activeStep = WORKFLOW_STEPS[activeStepIdx] ?? WORKFLOW_STEPS[0];
 
   const scrollToSection = (id: string) => {
     const el = document.getElementById(id);

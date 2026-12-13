@@ -25,6 +25,8 @@ export function ReleaseSignOffPage() {
   const [signoffMsg, setSignoffMsg] = useState<string | null>(null);
 
   const branch = branches.find((b) => b.id === activeBranchId) ?? branches[0];
+  const isLocked = branch?.is_release_locked ?? false;
+  const branchName = branch?.name ?? "main";
   const gates = releaseGates();
   const passedCount = gates.filter((g) => g.passed).length;
 
@@ -54,8 +56,8 @@ export function ReleaseSignOffPage() {
             </h1>
           </div>
           <StatusDot
-            tone={branch.is_release_locked ? "sage" : passedCount === 6 ? "sage" : "ochre"}
-            label={branch.is_release_locked ? "RELEASE LOCKED" : `${passedCount}/6 PASSED`}
+            tone={isLocked ? "sage" : passedCount === 6 ? "sage" : "ochre"}
+            label={isLocked ? "RELEASE LOCKED" : `${passedCount}/6 PASSED`}
           />
         </div>
 
@@ -131,7 +133,7 @@ export function ReleaseSignOffPage() {
             right={<Lock className="h-3.5 w-3.5 text-[#F2542D]" />}
           />
           <p className="mt-3 text-[12px] text-[#9898A0]">
-            Signing locks <span className="font-telemetry text-[#EDEDEC]">{branch.name}</span> (`is_release_locked = TRUE`), sealing all 8 write paths and writing `RELEASE_LOCK` snapshot + cryptographic audit log in one transaction.
+            Signing locks <span className="font-telemetry text-[#EDEDEC]">{branchName}</span> (`is_release_locked = TRUE`), sealing all 8 write paths and writing `RELEASE_LOCK` snapshot + cryptographic audit log in one transaction.
           </p>
           <div className="mt-3 space-y-3">
             <label className="grid gap-1 text-[12px] text-[#9898A0]">
@@ -144,25 +146,25 @@ export function ReleaseSignOffPage() {
               />
             </label>
             <PrimaryButton
-              disabled={branch.is_release_locked}
+              disabled={isLocked}
               onClick={handleSignOff}
               className="w-full"
             >
               <ShieldCheck className="h-4 w-4" />
-              {branch.is_release_locked
+              {isLocked
                 ? "Branch Permanently Locked"
                 : "Sign & Execute 10-Step Atomic Lock"}
             </PrimaryButton>
             {signoffMsg ? (
               <div
                 className={`font-telemetry text-[11px] ${
-                  branch.is_release_locked ? "text-[#34D399]" : "text-[#F87171]"
+                  isLocked ? "text-[#34D399]" : "text-[#F87171]"
                 }`}
               >
                 {signoffMsg}
               </div>
             ) : null}
-            {branch.is_release_locked ? (
+            {isLocked ? (
               <GhostButton
                 className="w-full justify-center"
                 onClick={() => setActiveScreen("15_audit_ledger")}

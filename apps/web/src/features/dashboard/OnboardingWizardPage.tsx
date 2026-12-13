@@ -5,7 +5,7 @@ import { createBudgetSpecFromForm, useStudioStore } from "../../store/useStudioS
 
 /** Screen 09 — 2-Step Organization Onboarding & New Scene Technical Budget Gate Wizard. */
 export function OnboardingWizardPage() {
-  const { activeOrgId, addScene, setActiveScreen } = useStudioStore();
+  const { activeWorkspaceId, createSceneAsync, setActiveScreen } = useStudioStore();
   const [step, setStep] = useState<1 | 2>(1);
   const [sceneName, setSceneName] = useState("Aero Front Wing Assembly");
   const [sceneSlug, setSceneSlug] = useState("aero-front-wing");
@@ -15,16 +15,13 @@ export function OnboardingWizardPage() {
   const [maxDraws, setMaxDraws] = useState(120);
   const [maxTex, setMaxTex] = useState(2048);
 
-  const handleCreate = () => {
-    addScene({
-      id: `scene-${Date.now()}`,
-      org_id: activeOrgId,
-      workspace_id: "ws-0001-ev-powertrain",
+  const handleCreate = async () => {
+    await createSceneAsync({
+      workspace_id: activeWorkspaceId,
       name: sceneName,
       slug: sceneSlug,
       description,
       budget: createBudgetSpecFromForm(maxPoly, maxVram, maxDraws, maxTex),
-      created_at: new Date().toISOString(),
     });
     setActiveScreen("07_catalog_dashboard");
   };

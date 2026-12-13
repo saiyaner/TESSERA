@@ -5,10 +5,11 @@ import { getQueryParam, navigateTo } from "../../router/useAppRouter";
 import { useStudioStore } from "../../store/useStudioStore";
 
 export function LoginPage() {
-  const { loginAccount, loginDemoAccount } = useStudioStore();
+  const { loginAccountAsync, loginDemoAccount } = useStudioStore();
   const [email, setEmail] = useState("nadia@kinetix.studio");
   const [password, setPassword] = useState("tessera123");
   const [totp, setTotp] = useState("482910");
+  const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const destination = () => {
@@ -17,15 +18,20 @@ export function LoginPage() {
     return "/dashboard";
   };
 
-  const handleSubmit = (e: FormEvent) => {
+  const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
-    const err = loginAccount(email, password, totp);
-    if (err) {
-      setErrorMsg(err);
-      return;
+    setSubmitting(true);
+    try {
+      const err = await loginAccountAsync(email, password, totp);
+      if (err) {
+        setErrorMsg(err);
+        return;
+      }
+      setErrorMsg(null);
+      navigateTo(destination(), true);
+    } finally {
+      setSubmitting(false);
     }
-    setErrorMsg(null);
-    navigateTo(destination(), true);
   };
 
   const handleDemoLogin = () => {
@@ -159,9 +165,9 @@ export function LoginPage() {
             </label>
 
             <div className="flex flex-col gap-2.5 pt-2">
-              <PrimaryButton type="submit" className="h-[40px] w-full text-[13px]">
+              <PrimaryButton type="submit" disabled={submitting} className="h-[40px] w-full text-[13px]">
                 <ShieldCheck className="h-4 w-4" />
-                Sign In to Dashboard
+                {submitting ? "Signing In..." : "Sign In to Dashboard"}
                 <ArrowRight className="h-3.5 w-3.5" />
               </PrimaryButton>
 

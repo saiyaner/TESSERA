@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import {
   ArrowLeft,
   Box,
@@ -40,6 +40,10 @@ export function StudioEditorShell({
   const {
     currentUser,
     logoutAccount,
+    connectionMode,
+    liveWsState,
+    connectLiveBranchWs,
+    disconnectLiveBranchWs,
     scenes,
     branches,
     activeBranchId,
@@ -56,12 +60,20 @@ export function StudioEditorShell({
 
   const activeScene = scenes.find((s) => s.id === sceneId) ?? scenes[0];
   const activeBranch = branches.find((b) => b.id === activeBranchId) ?? branches[0];
+
+  useEffect(() => {
+    if (connectionMode !== "LIVE_BACKEND" || !activeBranch?.id) return;
+    void connectLiveBranchWs(activeBranch.id);
+    return () => {
+      disconnectLiveBranchWs();
+    };
+  }, [connectionMode, activeBranch?.id, connectLiveBranchWs, disconnectLiveBranchWs]);
   const pendingOps = offlineOps.filter((o) => o.status === "PENDING").length;
   const rolledBackOps = offlineOps.filter((o) => o.status === "ROLLED_BACK").length;
   const passedGates = releaseGates().filter((g) => g.passed).length;
 
   const studioPath = (sub: StudioSection) => {
-    const encoded = encodeURIComponent(activeScene.id);
+    const encoded = encodeURIComponent(activeScene?.id ?? sceneId);
     return sub === "viewport" ? `/studio/${encoded}` : `/studio/${encoded}/${sub}`;
   };
 
@@ -83,18 +95,18 @@ export function StudioEditorShell({
 
           <span className="hidden text-[#5C5C64] sm:inline">/</span>
           <span className="max-w-[160px] truncate text-[12px] font-semibold text-[#EDEDEC] md:max-w-[220px]">
-            {activeScene.name}
+            {activeScene?.name ?? "3D Scene"}
           </span>
 
           <div className="inline-flex items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 py-0.5">
-            {activeBranch.is_release_locked ? (
+            {activeBranch?.is_release_locked ? (
               <Lock className="h-3 w-3 text-[#34D399]" />
             ) : (
               <GitBranch className="h-3 w-3 text-[#9898A0]" />
             )}
             <select
               aria-label="Active Branch"
-              value={activeBranch.id}
+              value={activeBranch?.id ?? ""}
               onChange={(e) => setActiveBranch(e.target.value)}
               className="bg-transparent font-telemetry text-[11px] text-[#EDEDEC] outline-none"
             >
@@ -154,7 +166,14 @@ export function StudioEditorShell({
             ) : (
               <>
                 <Wifi className="h-3.5 w-3.5 text-[#34D399]" />
-                <StatusDot tone="sage" label={`Synced • #${serverAckCursor.toLocaleString()}`} />
+                <StatusDot
+                  tone="sage"
+                  label={
+                    liveWsState === "CONNECTED"
+                      ? `Live WS • #${serverAckCursor.toLocaleString()}`
+                      : `Synced • #${serverAckCursor.toLocaleString()}`
+                  }
+                />
               </>
             )}
           </button>

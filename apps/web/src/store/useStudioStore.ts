@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { apiClient, ApiClientError } from "../api/client";
 import { navigateTo } from "../router/useAppRouter";
 import type {
   AnnotationSeverity,
@@ -7,6 +8,7 @@ import type {
   AuditLogDto,
   BranchDto,
   ConflictResolutionStrategy,
+  CreateSceneRequest,
   GuestShareLinkDto,
   MergeConflictDto,
   OrgRole,
@@ -17,10 +19,15 @@ import type {
   SceneDto,
   SpatialAnnotationDto,
   TechnicalBudgetSpec,
+  WorkspaceDto,
   WorkspaceMemberDto,
   WorkspaceRole,
 } from "../types/protocol";
-import type { SelectiveRollbackNotice } from "../sync/wsClient";
+import {
+  LiveBranchWsClient,
+  type LiveWsConnectionState,
+  type SelectiveRollbackNotice,
+} from "../sync/wsClient";
 
 export interface UserAccount {
   id: string;
@@ -67,9 +74,11 @@ function safeWriteJson(key: string, value: unknown): void {
 
 function makeInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "TS";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
-  return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  if (!first) return "TS";
+  if (parts.length === 1 || !last) return first.slice(0, 2).toUpperCase();
+  return ((first[0] ?? "T") + (last[0] ?? "S")).toUpperCase();
 }
 
 const DEFAULT_DEMO_ACCOUNT: UserAccount = {
@@ -169,10 +178,18 @@ interface StudioState {
   studioViewportMode: "desktop" | "tablet" | "mobile";
   setStudioViewportMode: (mode: "desktop" | "tablet" | "mobile") => void;
 
+  // Live Backend & Binary WebSocket State
+  connectionMode: "LIVE_BACKEND" | "DEMO_OFFLINE";
+  liveWsState: LiveWsConnectionState;
+  connectLiveBranchWs: (branchId: string) => Promise<void>;
+  disconnectLiveBranchWs: () => void;
+  sendLiveCursor: (pos: [number, number, number]) => void;
+
   // Authentication & Registered Accounts
   accounts: UserAccount[];
   currentUser: UserAccount | null;
   loginAccount: (email: string, password: string, totpCode?: string) => string | null;
+  loginAccountAsync: (email: string, password: string, totpCode?: string) => Promise<string | null>;
   loginDemoAccount: () => void;
   registerAccount: (input: {
     displayName: string;
@@ -181,6 +198,14 @@ interface StudioState {
     orgName: string;
     enableMfa: boolean;
   }) => string | null;
+  registerAccountAsync: (input: {
+    displayName: string;
+    email: string;
+    password: string;
+    orgName: string;
+    enableMfa: boolean;
+  }) => Promise<string | null>;
+  hydrateLiveWorkspace: () => Promise<void>;
   logoutAccount: () => void;
 
   // Toast Feedback
@@ -190,6 +215,8 @@ interface StudioState {
 
   // Auth & Multi-Tenant
   organizations: OrganizationDto[];
+  workspaces: WorkspaceDto[];
+  activeWorkspaceId: string;
   activeOrgId: string;
   setActiveOrg: (orgId: string) => void;
   mfaVerified: boolean;
@@ -204,6 +231,7 @@ interface StudioState {
   setActiveSceneId: (sceneId: string) => void;
   openSceneInStudio: (sceneId: string, subSection?: string) => void;
   addScene: (scene: SceneDto) => void;
+  createSceneAsync: (req: CreateSceneRequest) => Promise<SceneDto>;
   duplicateScene: (sceneId: string) => void;
   deleteScene: (sceneId: string) => void;
   branches: BranchDto[];
@@ -211,13 +239,17 @@ interface StudioState {
   setActiveBranch: (branchId: string) => void;
   forkBranch: (name: string) => void;
 
-  // 3D Viewport, Gizmo, Locks, Cursors & Hot-Swap
+  // 3D Viewport, Real GLB Asset, Gizmo, Locks, Cursors & Hot-Swap
+  activeGlbUrl: string | null;
+  activeGlbFileName: string | null;
+  setActiveGlb: (url: string | null, fileName: string | null) => void;
   nodes: SceneGraphNode[];
   selectedNodeId: string;
   selectNode: (id: string) => void;
   toggleNodeLock: (id: string) => void;
   nextFencingToken: number;
   updateNodePosition: (id: string, axis: "X" | "Y" | "Z", delta: number) => void;
+  setNodePosition: (id: string, position: [number, number, number]) => void;
   shadingMode: ShadingMode;
   setShadingMode: (mode: ShadingMode) => void;
   cameraMode: CameraMode;
@@ -336,6 +368,9 @@ function screenToPath(screen: ScreenRoute, activeSceneId: string): string {
   }
 }
 
+let liveWsClientInstance: LiveBranchWsClient | null = null;
+const LIVE_SESSION_ID = crypto.randomUUID();
+
 export const useStudioStore = create<StudioState>((set, get) => ({
   activeScreen: "07_catalog_dashboard",
   setActiveScreen: (activeScreen) => {
@@ -353,8 +388,221 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   studioViewportMode: "desktop",
   setStudioViewportMode: (studioViewportMode) => set({ studioViewportMode }),
 
+  connectionMode: "DEMO_OFFLINE",
+  liveWsState: "DISCONNECTED",
+  connectLiveBranchWs: async (branchId) => {
+    if (get().connectionMode !== "LIVE_BACKEND" || !apiClient.getAccessToken()) return;
+    liveWsClientInstance?.disconnect();
+    const client = new LiveBranchWsClient({
+      onStateChange: (liveWsState) => set({ liveWsState }),
+      onEvent: (evt) => {
+        if (evt.event === "NodeLockAcquired") {
+          const { node_uuid_path, holder_user_id, fencing_token } = evt.data;
+          set((s) => {
+            const memberName =
+              s.currentUser?.id === holder_user_id
+                ? s.currentUser.displayName.split(" ")[0]
+                : s.members.find((m) => m.user_id === holder_user_id)?.displayName.split(" ")[0];
+            const displayName = memberName ?? holder_user_id.slice(0, 6);
+            return {
+              nodes: s.nodes.map((n) =>
+                n.id === node_uuid_path
+                  ? {
+                      ...n,
+                      lockedBy: {
+                        displayName,
+                        fencingToken: fencing_token,
+                        color: "#22D3EE",
+                      },
+                    }
+                  : n
+              ),
+            };
+          });
+        } else if (evt.event === "NodeLockReleased" || evt.event === "NodeLockExpired") {
+          const { node_uuid_path } = evt.data;
+          set((s) => ({
+            nodes: s.nodes.map((n) =>
+              n.id === node_uuid_path ? { ...n, lockedBy: null } : n
+            ),
+          }));
+        } else if (evt.event === "CursorMovement") {
+          const { user_id, position } = evt.data;
+          set((s) => {
+            const exists = s.remoteCursors.some((c) => c.userId === user_id);
+            const nextPos: [number, number, number] = [position.x, position.y, position.z];
+            if (exists) {
+              return {
+                remoteCursors: s.remoteCursors.map((c) =>
+                  c.userId === user_id ? { ...c, position: nextPos } : c
+                ),
+              };
+            }
+            return {
+              remoteCursors: [
+                ...s.remoteCursors,
+                {
+                  userId: user_id,
+                  displayName: user_id.slice(0, 6),
+                  color: "#22D3EE",
+                  position: nextPos,
+                },
+              ],
+            };
+          });
+        } else if (evt.event === "CrdtUpdate") {
+          set((s) => ({ serverAckCursor: s.serverAckCursor + 1 }));
+        }
+      },
+      onAck: (ack) => {
+        if (ack.accepted && ack.branch_sequence > 0) {
+          set((s) => ({
+            serverAckCursor: Math.max(s.serverAckCursor, ack.branch_sequence),
+          }));
+        }
+      },
+    });
+    liveWsClientInstance = client;
+    await client.connect(branchId);
+  },
+  disconnectLiveBranchWs: () => {
+    liveWsClientInstance?.disconnect();
+    liveWsClientInstance = null;
+    set({ liveWsState: "DISCONNECTED" });
+  },
+  sendLiveCursor: (pos) => {
+    const user = get().currentUser;
+    if (!user || !liveWsClientInstance || get().liveWsState !== "CONNECTED") return;
+    liveWsClientInstance.sendCursorMovement(
+      user.id,
+      LIVE_SESSION_ID,
+      { x: pos[0], y: pos[1], z: pos[2] },
+      { x: 0, y: 0, z: 0 }
+    );
+  },
+
   accounts: initialAccounts,
   currentUser: initialSession,
+  hydrateLiveWorkspace: async () => {
+    try {
+      const [orgs, workspaces, scenes, branches] = await Promise.all([
+        apiClient.listOrganizations(),
+        apiClient.listWorkspaces(),
+        apiClient.listScenes(),
+        apiClient.listBranches(),
+      ]);
+      const firstOrg = orgs[0];
+      const firstWs = workspaces[0];
+      const firstScene = scenes[0];
+      const firstBranch = branches[0];
+      set((s) => ({
+        connectionMode: "LIVE_BACKEND",
+        organizations: orgs.length > 0 ? orgs : s.organizations,
+        activeOrgId: firstOrg?.id ?? s.activeOrgId,
+        workspaces: workspaces.length > 0 ? workspaces : s.workspaces,
+        activeWorkspaceId: firstWs?.id ?? s.activeWorkspaceId,
+        scenes: scenes.length > 0 ? scenes : s.scenes,
+        activeSceneId: firstScene?.id ?? s.activeSceneId,
+        branches: branches.length > 0 ? branches : s.branches,
+        activeBranchId: firstBranch?.id ?? s.activeBranchId,
+      }));
+    } catch {
+      // Keep current hydrated state if partial fetch fails
+    }
+  },
+  loginAccountAsync: async (email, password, totpCode) => {
+    try {
+      const res = await apiClient.login({
+        email: email.trim(),
+        password,
+        totp_code: totpCode && totpCode.trim().length > 0 ? totpCode.trim() : null,
+      });
+      const liveAccount: UserAccount = {
+        id: res.user.id,
+        displayName: res.user.display_name,
+        email: res.user.email,
+        passwordHash: "",
+        orgId: get().activeOrgId,
+        orgName: "Live Studio Workspace",
+        role: "ORG_OWNER",
+        mfaEnabled: res.user.totp_enabled,
+        avatarColor: "#F2542D",
+        initials: makeInitials(res.user.display_name),
+        createdAt: res.user.created_at,
+      };
+      safeWriteJson(AUTH_STORAGE_KEY, liveAccount);
+      set({
+        connectionMode: "LIVE_BACKEND",
+        currentUser: liveAccount,
+        mfaVerified: res.mfa_verified || !res.mfa_required,
+        totpEnrolled: res.user.totp_enabled,
+        toastMessage: `Terhubung ke sync-server sebagai ${res.user.display_name}.`,
+      });
+      await get().hydrateLiveWorkspace();
+      return null;
+    } catch (err) {
+      // Explicit fallback ONLY when backend is unreachable or Demo account is used locally
+      if (err instanceof ApiClientError && !err.isNetworkError) {
+        if (email.trim().toLowerCase() !== DEFAULT_DEMO_ACCOUNT.email) {
+          return err.message;
+        }
+      }
+      const localErr = get().loginAccount(email, password, totpCode);
+      if (!localErr) {
+        set({
+          connectionMode: "DEMO_OFFLINE",
+          toastMessage: "Backend tidak terjangkau — berjalan pada mode Demo/Offline lokal.",
+        });
+      }
+      return localErr;
+    }
+  },
+  registerAccountAsync: async (input) => {
+    try {
+      const res = await apiClient.register({
+        display_name: input.displayName.trim(),
+        email: input.email.trim().toLowerCase(),
+        password: input.password,
+        org_name: input.orgName.trim(),
+        enable_mfa: input.enableMfa,
+      });
+      const liveAccount: UserAccount = {
+        id: res.user.id,
+        displayName: res.user.display_name,
+        email: res.user.email,
+        passwordHash: "",
+        orgId: get().activeOrgId,
+        orgName: input.orgName.trim(),
+        role: "ORG_OWNER",
+        mfaEnabled: input.enableMfa,
+        avatarColor: "#F2542D",
+        initials: makeInitials(res.user.display_name),
+        createdAt: res.user.created_at,
+      };
+      safeWriteJson(AUTH_STORAGE_KEY, liveAccount);
+      set({
+        connectionMode: "LIVE_BACKEND",
+        currentUser: liveAccount,
+        mfaVerified: true,
+        totpEnrolled: input.enableMfa,
+        toastMessage: `Workspace "${input.orgName.trim()}" berhasil dibuat di PostgreSQL!`,
+      });
+      await get().hydrateLiveWorkspace();
+      return null;
+    } catch (err) {
+      if (err instanceof ApiClientError && !err.isNetworkError) {
+        return err.message;
+      }
+      const localErr = get().registerAccount(input);
+      if (!localErr) {
+        set({
+          connectionMode: "DEMO_OFFLINE",
+          toastMessage: `Workspace "${input.orgName.trim()}" dibuat pada mode Demo/Offline lokal.`,
+        });
+      }
+      return localErr;
+    }
+  },
   loginAccount: (email, password, totpCode) => {
     const cleanEmail = email.trim().toLowerCase();
     if (!cleanEmail || !password.trim()) {
@@ -471,9 +719,14 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     return null;
   },
   logoutAccount: () => {
+    liveWsClientInstance?.disconnect();
+    liveWsClientInstance = null;
+    apiClient.setAccessToken(null);
     safeWriteJson(AUTH_STORAGE_KEY, null);
     set({
       currentUser: null,
+      connectionMode: "DEMO_OFFLINE",
+      liveWsState: "DISCONNECTED",
       toastMessage: "Anda telah keluar dari sesi TESSERA Studio.",
     });
     navigateTo("/");
@@ -506,6 +759,22 @@ export const useStudioStore = create<StudioState>((set, get) => ({
     },
   ],
   activeOrgId: initialSession?.orgId ?? ORG_ID,
+  workspaces: [
+    {
+      id: WS_ID,
+      org_id: ORG_ID,
+      name: "EV Powertrain Studio",
+      slug: "ev-powertrain",
+      default_budget: {
+        max_poly_budget: 150000,
+        max_vram_mb: 128,
+        max_draw_calls: 120,
+        max_texture_res: 2048,
+      },
+      created_at: "2026-01-14T08:05:00Z",
+    },
+  ],
+  activeWorkspaceId: WS_ID,
   setActiveOrg: (activeOrgId) => set({ activeOrgId }),
   mfaVerified: true,
   setMfaVerified: (mfaVerified) => set({ mfaVerified }),
@@ -578,6 +847,37 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       activeSceneId: scene.id,
       toastMessage: `Scene "${scene.name}" berhasil dibuat dengan branch main.`,
     })),
+  createSceneAsync: async (req) => {
+    if (get().connectionMode === "LIVE_BACKEND" && apiClient.getAccessToken()) {
+      try {
+        const created = await apiClient.createScene(req);
+        const updatedBranches = await apiClient.listBranches(created.id);
+        set((s) => ({
+          scenes: [created, ...s.scenes],
+          sceneStatuses: { ...s.sceneStatuses, [created.id]: "WIP" },
+          activeSceneId: created.id,
+          branches: updatedBranches.length > 0 ? updatedBranches : s.branches,
+          activeBranchId: updatedBranches[0]?.id ?? s.activeBranchId,
+          toastMessage: `Scene "${created.name}" berhasil disimpan ke PostgreSQL.`,
+        }));
+        return created;
+      } catch {
+        // Fallback locally if server rejects or disconnects
+      }
+    }
+    const localScene: SceneDto = {
+      id: `scene-${Date.now()}`,
+      org_id: get().activeOrgId,
+      workspace_id: req.workspace_id,
+      name: req.name,
+      slug: req.slug,
+      description: req.description,
+      budget: req.budget,
+      created_at: new Date().toISOString(),
+    };
+    get().addScene(localScene);
+    return localScene;
+  },
   duplicateScene: (sceneId) =>
     set((s) => {
       const orig = s.scenes.find((x) => x.id === sceneId);
@@ -602,7 +902,8 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         return { toastMessage: "Minimal satu scene harus tetap ada di workspace." };
       }
       const nextScenes = s.scenes.filter((x) => x.id !== sceneId);
-      const nextActive = s.activeSceneId === sceneId ? nextScenes[0].id : s.activeSceneId;
+      const nextActive =
+        s.activeSceneId === sceneId ? (nextScenes[0]?.id ?? s.activeSceneId) : s.activeSceneId;
       return {
         scenes: nextScenes,
         activeSceneId: nextActive,
@@ -647,6 +948,7 @@ export const useStudioStore = create<StudioState>((set, get) => ({
   forkBranch: (name) =>
     set((s) => {
       const parent = s.branches.find((b) => b.id === s.activeBranchId) ?? s.branches[0];
+      if (!parent) return s;
       const forked: BranchDto = {
         id: `branch-${Date.now()}`,
         org_id: parent.org_id,
@@ -669,6 +971,9 @@ export const useStudioStore = create<StudioState>((set, get) => ({
       };
     }),
 
+  activeGlbUrl: null,
+  activeGlbFileName: null,
+  setActiveGlb: (activeGlbUrl, activeGlbFileName) => set({ activeGlbUrl, activeGlbFileName }),
   nodes: [
     {
       id: "root/chassis",
@@ -726,12 +1031,18 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         };
       }
       if (target.lockedBy && target.lockedBy.displayName === me) {
+        if (liveWsClientInstance && s.liveWsState === "CONNECTED") {
+          liveWsClientInstance.sendReleaseNodeLock(id, target.lockedBy.fencingToken);
+        }
         return {
           nodes: s.nodes.map((n) => (n.id === id ? { ...n, lockedBy: null } : n)),
           toastMessage: `Lock pada ${target.name} dilepas.`,
         };
       }
       const token = s.nextFencingToken;
+      if (liveWsClientInstance && s.liveWsState === "CONNECTED") {
+        liveWsClientInstance.sendAcquireNodeLock(id, crypto.randomUUID());
+      }
       return {
         nextFencingToken: token + 1,
         nodes: s.nodes.map((n) =>
@@ -741,6 +1052,28 @@ export const useStudioStore = create<StudioState>((set, get) => ({
         ),
         toastMessage: `Lock diperoleh pada ${target.name} (token #${token}).`,
       };
+    }),
+  setNodePosition: (id, position) =>
+    set((s) => {
+      const rounded: [number, number, number] = [
+        Math.round(position[0] * 100) / 100,
+        Math.round(position[1] * 100) / 100,
+        Math.round(position[2] * 100) / 100,
+      ];
+      const nodes = s.nodes.map((n) => (n.id === id ? { ...n, position: rounded } : n));
+      if (liveWsClientInstance && s.liveWsState === "CONNECTED") {
+        const target = s.nodes.find((n) => n.id === id);
+        const bytes = new TextEncoder().encode(JSON.stringify({ id, position: rounded }));
+        liveWsClientInstance.sendCrdtUpdate(
+          crypto.randomUUID(),
+          `${Date.now().toString(16)}`,
+          bytes,
+          target?.lockedBy
+            ? [{ node_uuid_path: id, fencing_token: target.lockedBy.fencingToken }]
+            : []
+        );
+      }
+      return { nodes, serverAckCursor: s.serverAckCursor + 1 };
     }),
   updateNodePosition: (id, axis, delta) =>
     set((s) => {

@@ -128,12 +128,14 @@ export function BranchLineagePage() {
           />
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2 font-telemetry text-[12px]">
             <span className="text-[#EDEDEC]">
-              {activeSnap.id} &bull; {activeSnap.branchName} &bull; Seq #{activeSnap.sequence}
+              {activeSnap?.id ?? "—"} &bull; {activeSnap?.branchName ?? "main"} &bull; Seq #
+              {activeSnap?.sequence ?? 0}
             </span>
             <span className="text-[#9898A0]">
-              {activeSnap.reason} &bull; {activeSnap.author} &bull; {activeSnap.createdAt}
+              {activeSnap?.reason ?? "INITIAL"} &bull; {activeSnap?.author ?? "System"} &bull;{" "}
+              {activeSnap?.createdAt ?? "—"}
             </span>
-            <span className="text-[#34D399]">SHA-256 {activeSnap.sha256Short}</span>
+            <span className="text-[#34D399]">SHA-256 {activeSnap?.sha256Short ?? "—"}</span>
           </div>
         </div>
       </div>
