@@ -1,0 +1,720 @@
+import { useThree } from "@react-three/fiber";
+import { useEffect, useMemo, useRef, useState } from "react";
+import * as THREE from "three";
+import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
+import type { SceneGraphNode } from "../../../store/useSceneDocStore";
+import type { EditorMode, EditSubMode, ShadingMode } from "../../../store/useViewportStore";
+import { meshKernelClient } from "../../../sync/meshKernelClient";
+import { getVertexIdsForSelection, type EvaluatedMeshData } from "../../../sync/meshKernelTs";
+import {
+  DEFAULT_PRIMITIVE_PARAMS,
+  type MaterialSpec,
+  type PrimitiveSpec,
+} from "../../../sync/yjsSceneBinding";
+import { EditModeOverlay } from "./EditModeOverlay";
+import {
+  evaluateCsgGeometry,
+  geometryCacheKey,
+  installBvhAcceleration,
+  studioSceneRegistry,
+  type CsgOperand,
+} from "./SceneRegistry";
+
+function applyShadingToObject(root: THREE.Object3D, shadingMode: ShadingMode): void {
+  const isWire = shadingMode === "Wireframe";
+  const isNormals = shadingMode === "Normals";
+  const isClay = shadingMode === "Clay";
+
+  root.traverse((obj) => {
+    if (!(obj instanceof THREE.Mesh)) return;
+    if (isNormals) {
+      obj.userData.origMaterial ??= obj.material;
+      obj.material = new THREE.MeshNormalMaterial({ wireframe: false });
+    } else if (isClay) {
+      obj.userData.origMaterial ??= obj.material;
+      obj.material = new THREE.MeshStandardMaterial({
+        color: "#C8C4BE",
+        metalness: 0.04,
+        roughness: 0.9,
+      });
+    } else {
+      if (obj.userData.origMaterial) {
+        const currentMat = obj.material;
+        obj.material = obj.userData.origMaterial as THREE.Material | THREE.Material[];
+        if (currentMat instanceof THREE.Material) {
+          currentMat.dispose();
+        }
+      }
+      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+      for (const m of mats) {
+        if (m && "wireframe" in m) {
+          (m as THREE.MeshStandardMaterial).wireframe = isWire;
+        }
+      }
+    }
+  });
+}
+
+export function LoadedGlbModel({
+  url,
+  shadingMode,
+  onLoaded,
+}: {
+  url: string;
+  shadingMode: ShadingMode;
+  onLoaded?: () => void;
+}) {
+  const [loadedScene, setLoadedScene] = useState<THREE.Group | null>(null);
+  const { invalidate } = useThree();
+  const onLoadedRef = useRef(onLoaded);
+  onLoadedRef.current = onLoaded;
+
+  useEffect(() => {
+    installBvhAcceleration();
+    let cancelled = false;
+    let ownedRoot: THREE.Group | null = null;
+    const loader = new GLTFLoader();
+
+    loader.load(
+      url,
+      (gltf: GLTF) => {
+        if (cancelled) {
+          studioSceneRegistry.disposeObjectSubtree(gltf.scene);
+          return;
+        }
+        const root = gltf.scene;
+        ownedRoot = root;
+
+        root.traverse((obj) => {
+          if (obj instanceof THREE.Mesh) {
+            obj.castShadow = true;
+            obj.receiveShadow = true;
+            if (obj.geometry && !obj.geometry.boundsTree) {
+              obj.geometry.computeBoundsTree();
+            }
+          }
+        });
+
+        const box = new THREE.Box3().setFromObject(root);
+        if (!box.isEmpty()) {
+          const size = new THREE.Vector3();
+          const center = new THREE.Vector3();
+          box.getSize(size);
+          box.getCenter(center);
+          const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+          const scale = 2.6 / maxDim;
+          root.scale.setScalar(scale);
+          root.position.set(
+            -center.x * scale,
+            -box.min.y * scale - 0.72,
+            -center.z * scale
+          );
+        }
+
+        setLoadedScene(root);
+        onLoadedRef.current?.();
+        invalidate();
+      },
+      undefined,
+      () => {
+        if (!cancelled) {
+          setLoadedScene(null);
+          invalidate();
+        }
+      }
+    );
+
+    return () => {
+      cancelled = true;
+      if (ownedRoot) {
+        studioSceneRegistry.disposeObjectSubtree(ownedRoot);
+      }
+    };
+  }, [url, invalidate]);
+
+  useEffect(() => {
+    if (!loadedScene) return;
+    applyShadingToObject(loadedScene, shadingMode);
+    invalidate();
+  }, [loadedScene, shadingMode, invalidate]);
+
+  if (!loadedScene) return null;
+  return <primitive object={loadedScene} />;
+}
+
+function getEffectivePrimitiveSpec(spec: PrimitiveSpec, shadingMode: ShadingMode): PrimitiveSpec {
+  if (shadingMode !== "LOD1" && shadingMode !== "LOD2") return spec;
+  const factor = shadingMode === "LOD2" ? 0.3 : 0.55;
+  const nextParams: Record<string, number> = { ...spec.params };
+  for (const key of Object.keys(nextParams)) {
+    if (key.toLowerCase().includes("segment")) {
+      const val = nextParams[key] ?? 1;
+      const minVal = key === "radialSegments" || key === "tubularSegments" ? 6 : 1;
+      nextParams[key] = Math.max(minVal, Math.round(val * factor));
+    }
+  }
+  return { type: spec.type, params: nextParams };
+}
+
+function NodeMaterial({
+  material,
+  shadingMode,
+  isGhost = false,
+}: {
+  material: MaterialSpec | null;
+  shadingMode: ShadingMode;
+  isGhost?: boolean;
+}) {
+  if (isGhost) {
+    return (
+      <meshBasicMaterial
+        color="#22D3EE"
+        wireframe
+        transparent
+        opacity={0.45}
+        depthWrite={false}
+      />
+    );
+  }
+
+  if (shadingMode === "Normals") {
+    return <meshNormalMaterial />;
+  }
+
+  if (shadingMode === "Clay") {
+    return <meshStandardMaterial color="#C8C4BE" metalness={0.04} roughness={0.9} />;
+  }
+
+  const isWire = shadingMode === "Wireframe";
+  const opacity = material?.opacity ?? 1;
+  const transparent = opacity < 0.99;
+
+  return (
+    <meshPhysicalMaterial
+      color={material?.color ?? "#B4B4BC"}
+      metalness={material?.metalness ?? 0.15}
+      roughness={material?.roughness ?? 0.55}
+      clearcoat={material?.clearcoat ?? 0}
+      clearcoatRoughness={0.12}
+      opacity={opacity}
+      transparent={transparent}
+      emissive={material?.emissive ?? "#000000"}
+      emissiveIntensity={material?.emissiveIntensity ?? 0}
+      wireframe={isWire}
+    />
+  );
+}
+
+function PrimitiveMesh({
+  spec,
+  material,
+  shadingMode,
+  isGhost = false,
+  onClick,
+}: {
+  spec: PrimitiveSpec;
+  material: MaterialSpec | null;
+  shadingMode: ShadingMode;
+  isGhost?: boolean;
+  onClick: (shiftKey: boolean) => void;
+}) {
+  const { invalidate } = useThree();
+  const effectiveSpec = useMemo(
+    () => getEffectivePrimitiveSpec(spec, shadingMode),
+    [spec, shadingMode]
+  );
+  const specKey = useMemo(() => geometryCacheKey(effectiveSpec), [effectiveSpec]);
+  const [geometry, setGeometry] = useState<THREE.BufferGeometry | null>(null);
+
+  useEffect(() => {
+    const acquired = studioSceneRegistry.acquireGeometry(effectiveSpec);
+    setGeometry(acquired);
+    invalidate();
+    return () => {
+      studioSceneRegistry.releaseGeometry(effectiveSpec);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [specKey, invalidate]);
+
+  if (!geometry) return null;
+
+  return (
+    <mesh
+      geometry={geometry}
+      dispose={null}
+      castShadow={!isGhost}
+      receiveShadow={!isGhost}
+      userData={isGhost ? { isStudioHelper: true } : undefined}
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick(e.shiftKey);
+      }}
+    >
+      <NodeMaterial material={material} shadingMode={shadingMode} isGhost={isGhost} />
+    </mesh>
+  );
+}
+
+function CsgResultMesh({
+  node,
+  childrenNodes,
+  shadingMode,
+  onClick,
+}: {
+  node: SceneGraphNode;
+  childrenNodes: SceneGraphNode[];
+  shadingMode: ShadingMode;
+  onClick: (shiftKey: boolean) => void;
+}) {
+  const { invalidate } = useThree();
+  const [geometry, setGeometry] = useState<THREE.BufferGeometry | null>(null);
+
+  const op = node.csg?.op ?? "union";
+  const orderedOperands = useMemo<CsgOperand[]>(() => {
+    const order = node.csg?.childOrder ?? [];
+    const byId = new Map(childrenNodes.map((c) => [c.id, c]));
+    const ordered: SceneGraphNode[] = [];
+    for (const cid of order) {
+      const found = byId.get(cid);
+      if (found) ordered.push(found);
+    }
+    for (const c of childrenNodes) {
+      if (!ordered.some((o) => o.id === c.id)) ordered.push(c);
+    }
+    return ordered
+      .filter((c) => c.visible && c.primitive !== null)
+      .map((c) => ({
+        spec: c.primitive as PrimitiveSpec,
+        transform: c.transform,
+      }));
+  }, [node.csg?.childOrder, childrenNodes]);
+
+  const csgKey = useMemo(() => JSON.stringify({ op, orderedOperands }), [op, orderedOperands]);
+
+  useEffect(() => {
+    let nextGeom: THREE.BufferGeometry | null = null;
+    try {
+      nextGeom = evaluateCsgGeometry(op, orderedOperands);
+      setGeometry(nextGeom);
+    } catch {
+      setGeometry(null);
+    }
+    invalidate();
+    return () => {
+      if (nextGeom) {
+        nextGeom.disposeBoundsTree?.();
+        nextGeom.dispose();
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [csgKey, invalidate]);
+
+  if (!geometry) return null;
+
+  return (
+    <mesh
+      geometry={geometry}
+      dispose={null}
+      castShadow
+      receiveShadow
+      onClick={(e) => {
+        e.stopPropagation();
+        onClick(e.shiftKey);
+      }}
+    >
+      <NodeMaterial material={node.material} shadingMode={shadingMode} />
+    </mesh>
+  );
+}
+
+function EditableMeshView({
+  node,
+  shadingMode,
+  isEditTarget,
+  editSubMode,
+  selectedVertexIds,
+  selectedEdgeIds,
+  selectedFaceIds,
+  onSelectNode,
+  onSelectEditElement,
+}: {
+  node: SceneGraphNode;
+  shadingMode: ShadingMode;
+  isEditTarget: boolean;
+  editSubMode: EditSubMode;
+  selectedVertexIds: number[];
+  selectedEdgeIds: number[];
+  selectedFaceIds: number[];
+  onSelectNode: (shiftKey: boolean) => void;
+  onSelectEditElement?: (kind: EditSubMode, id: number, additive?: boolean) => void;
+}) {
+  const { invalidate } = useThree();
+  const [meshData, setMeshData] = useState<EvaluatedMeshData | null>(null);
+  const [geometry, setGeometry] = useState<THREE.BufferGeometry | null>(null);
+
+  const baseSpec = useMemo<PrimitiveSpec>(
+    () =>
+      node.primitive ?? {
+        type: "box",
+        params: { ...DEFAULT_PRIMITIVE_PARAMS.box },
+      },
+    [node.primitive]
+  );
+  const opsKey = useMemo(
+    () => JSON.stringify({ baseSpec, ops: node.meshOps ?? [] }),
+    [baseSpec, node.meshOps]
+  );
+
+  useEffect(() => {
+    installBvhAcceleration();
+    let cancelled = false;
+    let builtGeom: THREE.BufferGeometry | null = null;
+
+    void meshKernelClient.evaluate(baseSpec, node.meshOps ?? []).then((data) => {
+      if (cancelled) return;
+      const g = new THREE.BufferGeometry();
+      g.setAttribute("position", new THREE.BufferAttribute(data.positions.slice(), 3));
+      g.setAttribute("normal", new THREE.BufferAttribute(data.normals.slice(), 3));
+      g.setAttribute("uv", new THREE.BufferAttribute(data.uvs.slice(), 2));
+      g.setIndex(new THREE.BufferAttribute(data.indices.slice(), 1));
+      g.computeBoundingSphere();
+      g.computeBoundsTree();
+      builtGeom = g;
+      setMeshData(data);
+      setGeometry(g);
+      invalidate();
+    });
+
+    return () => {
+      cancelled = true;
+      if (builtGeom) {
+        builtGeom.disposeBoundsTree?.();
+        builtGeom.dispose();
+      }
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [opsKey, invalidate]);
+
+  const selectionCentroid = useMemo<[number, number, number] | null>(() => {
+    if (!isEditTarget || !meshData) return null;
+    const ids =
+      editSubMode === "vertex"
+        ? selectedVertexIds
+        : editSubMode === "edge"
+          ? selectedEdgeIds
+          : selectedFaceIds;
+    if (ids.length === 0) return null;
+    const vertIds = getVertexIdsForSelection(meshData, editSubMode, ids);
+    if (vertIds.length === 0) return null;
+    let cx = 0;
+    let cy = 0;
+    let cz = 0;
+    for (const vi of vertIds) {
+      cx += meshData.controlVertices[vi * 3] ?? 0;
+      cy += meshData.controlVertices[vi * 3 + 1] ?? 0;
+      cz += meshData.controlVertices[vi * 3 + 2] ?? 0;
+    }
+    const inv = 1 / vertIds.length;
+    return [cx * inv, cy * inv, cz * inv];
+  }, [isEditTarget, meshData, editSubMode, selectedVertexIds, selectedEdgeIds, selectedFaceIds]);
+
+  if (!geometry || !meshData) return null;
+
+  return (
+    <>
+      <mesh
+        geometry={geometry}
+        dispose={null}
+        castShadow
+        receiveShadow
+        onClick={(e) => {
+          e.stopPropagation();
+          if (isEditTarget) {
+            if (editSubMode === "face" && typeof e.faceIndex === "number") {
+              const faceId = meshData.triFaceIds[e.faceIndex];
+              if (faceId !== undefined) {
+                onSelectEditElement?.("face", faceId, e.shiftKey);
+              }
+            }
+            return;
+          }
+          onSelectNode(e.shiftKey);
+        }}
+      >
+        <NodeMaterial material={node.material} shadingMode={shadingMode} />
+      </mesh>
+
+      {isEditTarget ? (
+        <EditModeOverlay
+          meshData={meshData}
+          editSubMode={editSubMode}
+          selectedVertexIds={selectedVertexIds}
+          selectedEdgeIds={selectedEdgeIds}
+          selectedFaceIds={selectedFaceIds}
+          selectionCentroid={selectionCentroid}
+          onSelectElement={(kind, id, additive) =>
+            onSelectEditElement?.(kind, id, additive)
+          }
+        />
+      ) : null}
+    </>
+  );
+}
+
+interface NodeItemProps {
+  node: SceneGraphNode;
+  childrenByParent: Map<string | null, SceneGraphNode[]>;
+  shadingMode: ShadingMode;
+  selectedNodeIds: string[];
+  primarySelectedNodeId: string;
+  editorMode: EditorMode;
+  editSubMode: EditSubMode;
+  selectedVertexIds: number[];
+  selectedEdgeIds: number[];
+  selectedFaceIds: number[];
+  onSelectNode: (id: string, additive?: boolean) => void;
+  onSelectEditElement?: (kind: EditSubMode, id: number, additive?: boolean) => void;
+  hideSandboxChassis: boolean;
+  isCsgGhost?: boolean;
+}
+
+function SceneNodeItem({
+  node,
+  childrenByParent,
+  shadingMode,
+  selectedNodeIds,
+  primarySelectedNodeId,
+  editorMode,
+  editSubMode,
+  selectedVertexIds,
+  selectedEdgeIds,
+  selectedFaceIds,
+  onSelectNode,
+  onSelectEditElement,
+  hideSandboxChassis,
+  isCsgGhost = false,
+}: NodeItemProps) {
+  const groupRef = useRef<THREE.Group | null>(null);
+  const children = childrenByParent.get(node.id) ?? [];
+
+  useEffect(() => {
+    const grp = groupRef.current;
+    if (!grp) return;
+    studioSceneRegistry.registerObject(node.id, grp);
+    return () => {
+      studioSceneRegistry.unregisterObject(node.id, grp);
+    };
+  }, [node.id]);
+
+  const isSandboxChassisNode =
+    hideSandboxChassis && (node.id === "root/chassis" || node.id.startsWith("root/chassis/"));
+
+  if (isSandboxChassisNode) {
+    return null;
+  }
+
+  const isSelected = selectedNodeIds.includes(node.id);
+  const isEditTarget =
+    editorMode === "edit" &&
+    !isCsgGhost &&
+    node.id === primarySelectedNodeId &&
+    (node.kind === "primitive" || node.kind === "editable_mesh");
+  const childSelected = children.some((c) => selectedNodeIds.includes(c.id));
+  const showCsgGhosts = node.kind === "csg" && (isSelected || childSelected);
+
+  const handleSelect = (shiftKey: boolean) => {
+    onSelectNode(node.id, shiftKey);
+  };
+
+  return (
+    <group
+      ref={groupRef}
+      name={node.name}
+      position={node.position}
+      rotation={node.rotation}
+      scale={node.scale}
+      visible={node.visible}
+    >
+      {node.kind === "editable_mesh" || (isEditTarget && node.kind === "primitive") ? (
+        <EditableMeshView
+          node={node}
+          shadingMode={shadingMode}
+          isEditTarget={isEditTarget}
+          editSubMode={editSubMode}
+          selectedVertexIds={selectedVertexIds}
+          selectedEdgeIds={selectedEdgeIds}
+          selectedFaceIds={selectedFaceIds}
+          onSelectNode={handleSelect}
+          onSelectEditElement={onSelectEditElement}
+        />
+      ) : node.kind === "primitive" && node.primitive ? (
+        <PrimitiveMesh
+          spec={node.primitive}
+          material={node.material}
+          shadingMode={shadingMode}
+          isGhost={isCsgGhost}
+          onClick={handleSelect}
+        />
+      ) : null}
+
+      {node.kind === "csg" ? (
+        <CsgResultMesh
+          node={node}
+          childrenNodes={children}
+          shadingMode={shadingMode}
+          onClick={handleSelect}
+        />
+      ) : null}
+
+      {node.kind === "light" && node.lighting ? (
+        <group>
+          {node.lighting.lightType === "point" ? (
+            <pointLight
+              color={node.lighting.color}
+              intensity={node.lighting.intensity}
+              distance={node.lighting.distance ?? 18}
+              castShadow={node.lighting.castShadow ?? false}
+            />
+          ) : node.lighting.lightType === "spot" ? (
+            <spotLight
+              color={node.lighting.color}
+              intensity={node.lighting.intensity}
+              distance={node.lighting.distance ?? 18}
+              angle={node.lighting.angle ?? Math.PI / 5}
+              penumbra={0.35}
+              castShadow={node.lighting.castShadow ?? false}
+            />
+          ) : (
+            <directionalLight
+              color={node.lighting.color}
+              intensity={node.lighting.intensity}
+              castShadow={node.lighting.castShadow ?? false}
+            />
+          )}
+          <mesh
+            userData={{ isStudioHelper: true }}
+            onClick={(e) => {
+              e.stopPropagation();
+              handleSelect(e.shiftKey);
+            }}
+          >
+            <octahedronGeometry args={[0.13, 0]} />
+            <meshBasicMaterial
+              color={isSelected ? "#F2542D" : node.lighting.color}
+              wireframe
+            />
+          </mesh>
+        </group>
+      ) : null}
+
+      {/* For CSG nodes, operand children are consumed by Boolean result; only render translucent ghosts when selected */}
+      {node.kind === "csg"
+        ? showCsgGhosts
+          ? children.map((child) => (
+              <SceneNodeItem
+                key={child.id}
+                node={child}
+                childrenByParent={childrenByParent}
+                shadingMode={shadingMode}
+                selectedNodeIds={selectedNodeIds}
+                primarySelectedNodeId={primarySelectedNodeId}
+                editorMode={editorMode}
+                editSubMode={editSubMode}
+                selectedVertexIds={selectedVertexIds}
+                selectedEdgeIds={selectedEdgeIds}
+                selectedFaceIds={selectedFaceIds}
+                onSelectNode={onSelectNode}
+                onSelectEditElement={onSelectEditElement}
+                hideSandboxChassis={hideSandboxChassis}
+                isCsgGhost
+              />
+            ))
+          : null
+        : children.map((child) => (
+            <SceneNodeItem
+              key={child.id}
+              node={child}
+              childrenByParent={childrenByParent}
+              shadingMode={shadingMode}
+              selectedNodeIds={selectedNodeIds}
+              primarySelectedNodeId={primarySelectedNodeId}
+              editorMode={editorMode}
+              editSubMode={editSubMode}
+              selectedVertexIds={selectedVertexIds}
+              selectedEdgeIds={selectedEdgeIds}
+              selectedFaceIds={selectedFaceIds}
+              onSelectNode={onSelectNode}
+              onSelectEditElement={onSelectEditElement}
+              hideSandboxChassis={hideSandboxChassis}
+              isCsgGhost={isCsgGhost}
+            />
+          ))}
+    </group>
+  );
+}
+
+export function SceneNodeRenderer({
+  nodes,
+  shadingMode,
+  selectedNodeIds,
+  primarySelectedNodeId = "",
+  editorMode = "object",
+  editSubMode = "face",
+  selectedVertexIds = [],
+  selectedEdgeIds = [],
+  selectedFaceIds = [],
+  onSelectNode,
+  onSelectEditElement,
+  hideSandboxChassis = false,
+}: {
+  nodes: SceneGraphNode[];
+  shadingMode: ShadingMode;
+  selectedNodeIds: string[];
+  primarySelectedNodeId?: string;
+  editorMode?: EditorMode;
+  editSubMode?: EditSubMode;
+  selectedVertexIds?: number[];
+  selectedEdgeIds?: number[];
+  selectedFaceIds?: number[];
+  onSelectNode: (id: string, additive?: boolean) => void;
+  onSelectEditElement?: (kind: EditSubMode, id: number, additive?: boolean) => void;
+  hideSandboxChassis?: boolean;
+}) {
+  const { rootNodes, childrenByParent } = useMemo(() => {
+    const idSet = new Set(nodes.map((n) => n.id));
+    const map = new Map<string | null, SceneGraphNode[]>();
+    for (const node of nodes) {
+      const parentKey = node.parentId && idSet.has(node.parentId) ? node.parentId : null;
+      const list = map.get(parentKey);
+      if (list) list.push(node);
+      else map.set(parentKey, [node]);
+    }
+    return {
+      rootNodes: map.get(null) ?? [],
+      childrenByParent: map,
+    };
+  }, [nodes]);
+
+  return (
+    <group name="tessera_scene_nodes">
+      {rootNodes.map((node) => (
+        <SceneNodeItem
+          key={node.id}
+          node={node}
+          childrenByParent={childrenByParent}
+          shadingMode={shadingMode}
+          selectedNodeIds={selectedNodeIds}
+          primarySelectedNodeId={primarySelectedNodeId}
+          editorMode={editorMode}
+          editSubMode={editSubMode}
+          selectedVertexIds={selectedVertexIds}
+          selectedEdgeIds={selectedEdgeIds}
+          selectedFaceIds={selectedFaceIds}
+          onSelectNode={onSelectNode}
+          onSelectEditElement={onSelectEditElement}
+          hideSandboxChassis={hideSandboxChassis}
+        />
+      ))}
+    </group>
+  );
+}

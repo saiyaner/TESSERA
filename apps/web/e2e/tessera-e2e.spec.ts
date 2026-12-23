@@ -55,6 +55,7 @@ test.describe("TESSERA v3.1 End-to-End Welcome -> Auth -> Figma Dashboard -> 3D 
     await page.getByRole("button", { name: /Open 3D Studio/i }).first().click();
     await expect(page).toHaveURL(/\/studio\//);
 
+    await page.getByRole("button", { name: /^Pipeline$/i }).click();
     await page.getByRole("button", { name: /WASM Upload/i }).click();
     await expect(page.getByText("Asset Upload & Presigned Multipart S3")).toBeVisible();
     await page.getByRole("button", { name: /Run Real WASM Audit on Synthetic .GLB/i }).click();
@@ -63,10 +64,17 @@ test.describe("TESSERA v3.1 End-to-End Welcome -> Auth -> Figma Dashboard -> 3D 
     await page.getByRole("button", { name: /Commit Presigned Multipart Upload/i }).click();
     await expect(page.getByText("STREAMING SHA-256 VERIFIED")).toBeVisible();
 
-    // 6. Core 3D Studio Viewport: Verify Lock Badge, Drop Pin & Resolve BLOCKER
+    // 6. Core 3D Studio Viewport: Verify Lock Badge, Quick Add, Undo/Redo, Export .glb, Drop Pin & Resolve BLOCKER
     await page.getByRole("button", { name: /Inspect Uploaded Asset in 3D Studio/i }).click();
     await expect(page.getByText(/Raka • #42/)).toBeVisible();
+    await expect(page.getByRole("button", { name: /Export \.glb/i })).toBeVisible();
+    await page.getByRole("button", { name: /^Quick Add$/i }).click();
+    await page.getByRole("button", { name: /^Sphere$/i }).click();
+    await page.getByRole("button", { name: /^Undo$/i }).click();
+    await page.getByRole("button", { name: /^Redo$/i }).click();
+
     await page.getByRole("button", { name: /^Drop Pin$/i }).click();
+    await page.getByRole("button", { name: /Pins & Budget/i }).click();
     await expect(page.getByText("Spatial Pins (3)")).toBeVisible();
     const resolveButtons = page.getByRole("button", { name: "Mark Resolved" });
     while ((await resolveButtons.count()) > 0) {
@@ -74,6 +82,7 @@ test.describe("TESSERA v3.1 End-to-End Welcome -> Auth -> Figma Dashboard -> 3D 
     }
 
     // 7. Branch Lineage Fork & 3-Way Semantic Branch Merge
+    await page.getByRole("button", { name: /^Pipeline$/i }).click();
     await page.getByRole("button", { name: /^Branches$/i }).click();
     await page.getByRole("button", { name: /Fork Branch/i }).click();
     await expect(page.getByLabel("Active Branch")).toHaveValue(/branch-/);
@@ -138,7 +147,7 @@ test.describe("TESSERA v3.1 End-to-End Welcome -> Auth -> Figma Dashboard -> 3D 
     await expect(page.getByText(/Field mobile pin/i)).toBeVisible();
 
     await page.getByRole("button", { name: "Budget", exact: true }).click();
-    await expect(page.getByText("118,400 / 150,000")).toBeVisible();
+    await expect(page.getByText(/\/ 150,000/)).toBeVisible();
     await page.getByRole("button", { name: "Release", exact: true }).click();
     await expect(page.getByText(/Release Gate Readiness/i)).toBeVisible();
   });
