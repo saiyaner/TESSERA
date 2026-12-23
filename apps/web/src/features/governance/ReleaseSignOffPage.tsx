@@ -1,10 +1,13 @@
 import { useState } from "react";
 import { Lock, ShieldAlert, ShieldCheck } from "lucide-react";
 import { GhostButton, PrimaryButton, SectionHeader, StatusDot } from "../../components/ui";
-import { useStudioStore } from "../../store/useStudioStore";
+import { useAuthStore } from "../../store/useAuthStore";
+import { useGovernanceStore } from "../../store/useGovernanceStore";
+import { useViewportStore } from "../../store/useViewportStore";
 
 /** Screen 13 — Dedicated 6-Gate Release Sign-Off & Bounded Admin Override (+25% max). */
 export function ReleaseSignOffPage() {
+  const isDemoSandbox = useAuthStore((s) => s.isDemoSandbox);
   const {
     branches,
     activeBranchId,
@@ -13,9 +16,8 @@ export function ReleaseSignOffPage() {
     budgetOverridePct,
     budgetOverrideReason,
     finalizeReleaseLockAsync,
-    isDemoSandbox,
-    setActiveScreen,
-  } = useStudioStore();
+  } = useGovernanceStore();
+  const setActiveScreen = useViewportStore((s) => s.setActiveScreen);
 
   const [overridePct, setOverridePct] = useState(10);
   const [overrideReason, setOverrideReason] = useState(

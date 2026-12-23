@@ -2,10 +2,11 @@ import { useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Box, KeyRound, ShieldCheck, Sparkles } from "lucide-react";
 import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
 import { getQueryParam, navigateTo } from "../../router/useAppRouter";
-import { useStudioStore } from "../../store/useStudioStore";
+import { useAuthStore } from "../../store/useAuthStore";
 
 export function LoginPage() {
-  const { loginAccountAsync, enterDemoSandbox } = useStudioStore();
+  const loginAccountAsync = useAuthStore((s) => s.loginAccountAsync);
+  const enterDemoSandbox = useAuthStore((s) => s.enterDemoSandbox);
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");

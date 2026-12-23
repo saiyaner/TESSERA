@@ -2,10 +2,11 @@ import { useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Box, Building2, ShieldCheck, Sparkles, UserPlus } from "lucide-react";
 import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
 import { navigateTo } from "../../router/useAppRouter";
-import { useStudioStore } from "../../store/useStudioStore";
+import { useAuthStore } from "../../store/useAuthStore";
 
 export function RegisterPage() {
-  const { registerAccountAsync, enterDemoSandbox } = useStudioStore();
+  const registerAccountAsync = useAuthStore((s) => s.registerAccountAsync);
+  const enterDemoSandbox = useAuthStore((s) => s.enterDemoSandbox);
   const [displayName, setDisplayName] = useState("");
   const [email, setEmail] = useState("");
   const [orgName, setOrgName] = useState("");

@@ -17,6 +17,12 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (/[/\\]node_modules[/\\](three-mesh-bvh|three-bvh-csg)[/\\]/.test(id)) {
+            return "vendor-bvh";
+          }
+          if (/[/\\]node_modules[/\\]yjs[/\\]/.test(id)) {
+            return "vendor-yjs";
+          }
           if (/[/\\]node_modules[/\\](three|@react-three)[/\\]/.test(id)) {
             return "vendor-three";
           }

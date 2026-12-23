@@ -2,15 +2,40 @@ import { apiClient, WS_BASE_URL } from "../api/client";
 import {
   FRAME_FLAGS,
   type AcquireNodeLockRequest,
+  type BranchSnapshotResponse,
   type FrameAck,
   type NodeLockProof,
   type ReleaseNodeLockRequest,
+  type RenewNodeLockRequest,
   type ReplayFromSequence,
   type Vec3,
   type WsEvent,
 } from "../types/protocol";
 import { decodeBinaryFrame, encodeBinaryFrame, type BinaryWsFrame } from "./binaryFrame";
 import { OfflineSyncDb, type PendingOperationRecord } from "./indexedDb";
+
+/** Encodes raw bytes to standard Base64 without relying on Node `Buffer`. */
+export function uint8ToBase64(bytes: Uint8Array): string {
+  if (bytes.byteLength === 0) return "";
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+    const slice = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...slice);
+  }
+  return btoa(binary);
+}
+
+/** Decodes a standard Base64 string into raw bytes without relying on Node `Buffer`. */
+export function base64ToUint8(b64: string): Uint8Array {
+  if (!b64) return new Uint8Array(0);
+  const binary = atob(b64);
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  return out;
+}
 
 export interface SelectiveRollbackNotice {
   clientOpId: string;
@@ -59,7 +84,7 @@ export class TesseraSyncEngine {
 
     const payloadObj: ReplayFromSequence = {
       branch_id: branchId,
-      local_state_vector: Array.from(stateVector),
+      local_state_vector: uint8ToBase64(stateVector),
       last_acked_branch_sequence: ackCursor,
     };
 
@@ -121,7 +146,7 @@ export class TesseraSyncEngine {
         branch_id: op.branch_id,
         client_op_id: op.client_op_id,
         payload_hash: op.payload_hash,
-        update_bytes: Array.from(op.update_bytes),
+        update_bytes: uint8ToBase64(op.update_bytes),
         lock_proofs: [
           {
             node_uuid_path: op.node_uuid_path,
@@ -201,23 +226,36 @@ export interface LiveWsHandlers {
   onStateChange?: (state: LiveWsConnectionState) => void;
   onEvent?: (event: WsEvent, frame: BinaryWsFrame) => void;
   onAck?: (ack: FrameAck, frame: BinaryWsFrame) => void;
+  onSnapshotBootstrap?: (snapshot: BranchSnapshotResponse) => void;
+  onSelectiveRollback?: (notices: SelectiveRollbackNotice[]) => void;
+  onReconnected?: () => void;
   onError?: (reason: string) => void;
 }
 
 const textDecoder = new TextDecoder();
+const LOCK_HEARTBEAT_INTERVAL_MS = 5_000;
+const MAX_RECONNECT_DELAY_MS = 15_000;
 
 /**
  * Live browser WebSocket client speaking TESSERA's 34-byte Big-Endian binary framing.
- * Authenticates strictly via single-use 30s tickets from `POST /api/v1/ws-tickets`
- * (never passing a JWT in the WebSocket query string).
+ * - Authenticates strictly via single-use 30s tickets from `POST /api/v1/ws-tickets`
+ * - Automatically renews held node fencing locks every 5s
+ * - Reconnects with exponential backoff, sends `ReplayFromSequence`, and flushes IndexedDB v2 pending ops
+ * - Bootstraps full Yrs state via REST if the server returns `ERR_SNAPSHOT_TOO_LARGE_USE_REST`
  */
 export class LiveBranchWsClient {
-  private readonly engine: TesseraSyncEngine;
+  readonly engine: TesseraSyncEngine;
   private socket: WebSocket | null = null;
   private branchId: string | null = null;
   private state: LiveWsConnectionState = "DISCONNECTED";
   private nextMsgId = 100n;
   private handlers: LiveWsHandlers;
+  private readonly heldLocks = new Map<string, number>();
+  private lockHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private reconnectAttempt = 0;
+  private intentionalDisconnect = false;
+  private hasConnectedOnce = false;
 
   constructor(handlers: LiveWsHandlers = {}, engine = new TesseraSyncEngine()) {
     this.handlers = handlers;
@@ -226,6 +264,69 @@ export class LiveBranchWsClient {
 
   getState(): LiveWsConnectionState {
     return this.state;
+  }
+
+  /** Tracks a node lock owned by this session so it is renewed every 5s automatically. */
+  trackHeldLock(nodeUuidPath: string, fencingToken: number): void {
+    this.heldLocks.set(nodeUuidPath, fencingToken);
+    this.ensureLockHeartbeatLoop();
+  }
+
+  /** Stops renewing a released or expired node lock. */
+  untrackHeldLock(nodeUuidPath: string): void {
+    this.heldLocks.delete(nodeUuidPath);
+    if (this.heldLocks.size === 0) {
+      this.stopLockHeartbeatLoop();
+    }
+  }
+
+  getHeldLockToken(nodeUuidPath: string): number | undefined {
+    return this.heldLocks.get(nodeUuidPath);
+  }
+
+  getHeldLocksSnapshot(): NodeLockProof[] {
+    return Array.from(this.heldLocks.entries()).map(([node_uuid_path, fencing_token]) => ({
+      node_uuid_path,
+      fencing_token,
+    }));
+  }
+
+  private ensureLockHeartbeatLoop(): void {
+    if (this.lockHeartbeatTimer !== null) return;
+    this.lockHeartbeatTimer = setInterval(() => {
+      if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return;
+      for (const [nodeUuidPath, fencingToken] of this.heldLocks.entries()) {
+        this.sendRenewNodeLock(nodeUuidPath, fencingToken);
+      }
+    }, LOCK_HEARTBEAT_INTERVAL_MS);
+  }
+
+  private stopLockHeartbeatLoop(): void {
+    if (this.lockHeartbeatTimer !== null) {
+      clearInterval(this.lockHeartbeatTimer);
+      this.lockHeartbeatTimer = null;
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+  }
+
+  private scheduleReconnect(): void {
+    if (this.intentionalDisconnect || !this.branchId || this.reconnectTimer !== null) return;
+    const baseDelay = Math.min(MAX_RECONNECT_DELAY_MS, 1000 * 2 ** this.reconnectAttempt);
+    const jitter = Math.floor(Math.random() * 250);
+    const targetBranchId = this.branchId;
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.intentionalDisconnect && this.branchId === targetBranchId) {
+        void this.openSocket(targetBranchId);
+      }
+    }, baseDelay + jitter);
   }
 
   private setState(next: LiveWsConnectionState): void {
@@ -239,9 +340,31 @@ export class LiveBranchWsClient {
     return id;
   }
 
+  /** Fetches the full rehydrated Yrs state + active node locks via REST bootstrap endpoint. */
+  async bootstrapFromRestSnapshot(branchId: string): Promise<BranchSnapshotResponse | null> {
+    try {
+      const snapshot = await apiClient.getBranchSnapshot(branchId);
+      this.handlers.onSnapshotBootstrap?.(snapshot);
+      return snapshot;
+    } catch (err) {
+      this.handlers.onError?.(
+        err instanceof Error ? err.message : "Failed to fetch branch snapshot"
+      );
+      return null;
+    }
+  }
+
   async connect(branchId: string): Promise<boolean> {
     this.disconnect();
+    this.intentionalDisconnect = false;
+    this.hasConnectedOnce = false;
+    this.reconnectAttempt = 0;
     this.branchId = branchId;
+    return this.openSocket(branchId);
+  }
+
+  private async openSocket(branchId: string): Promise<boolean> {
+    this.clearReconnectTimer();
     this.setState("CONNECTING");
 
     let ticket: string;
@@ -253,6 +376,7 @@ export class LiveBranchWsClient {
       this.handlers.onError?.(
         err instanceof Error ? err.message : "Failed to issue one-time WS ticket"
       );
+      this.scheduleReconnect();
       return false;
     }
 
@@ -264,21 +388,18 @@ export class LiveBranchWsClient {
       let settled = false;
 
       ws.onopen = () => {
+        const wasReconnect = this.hasConnectedOnce;
+        this.hasConnectedOnce = true;
+        this.reconnectAttempt = 0;
         this.setState("CONNECTED");
         if (!settled) {
           settled = true;
           resolve(true);
         }
-        void this.engine
-          .buildReplayHandshakeFrame(branchId)
-          .then((frame) => {
-            if (ws.readyState === WebSocket.OPEN) {
-              ws.send(frame);
-            }
-          })
-          .catch(() => {
-            // Non-fatal if IndexedDB unavailable in restricted context
-          });
+        if (wasReconnect) {
+          this.handlers.onReconnected?.();
+        }
+        void this.sendReplayAndFlushPending(ws, branchId);
       };
 
       ws.onmessage = (ev: MessageEvent) => {
@@ -289,6 +410,20 @@ export class LiveBranchWsClient {
           if (decoded.messageType === "FrameAck") {
             const ack = JSON.parse(jsonText) as FrameAck;
             this.handlers.onAck?.(ack, decoded);
+            if (!ack.accepted && ack.error_code === "ERR_SNAPSHOT_TOO_LARGE_USE_REST") {
+              void this.bootstrapFromRestSnapshot(branchId);
+            } else {
+              void this.engine
+                .reconcileServerAcks(branchId, [ack])
+                .then((res) => {
+                  if (res.rolledBack.length > 0) {
+                    this.handlers.onSelectiveRollback?.(res.rolledBack);
+                  }
+                })
+                .catch(() => {
+                  // IndexedDB unavailable in restricted environments
+                });
+            }
           } else {
             const evt = JSON.parse(jsonText) as WsEvent;
             this.handlers.onEvent?.(evt, decoded);
@@ -312,6 +447,9 @@ export class LiveBranchWsClient {
         if (this.socket === ws) {
           this.socket = null;
           this.setState("DISCONNECTED");
+          if (!this.intentionalDisconnect) {
+            this.scheduleReconnect();
+          }
         }
         if (!settled) {
           settled = true;
@@ -321,7 +459,28 @@ export class LiveBranchWsClient {
     });
   }
 
+  private async sendReplayAndFlushPending(ws: WebSocket, branchId: string): Promise<void> {
+    try {
+      const handshake = await this.engine.buildReplayHandshakeFrame(branchId);
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(handshake);
+      }
+      const pendingOps = await this.engine.db.listPendingOps(branchId);
+      for (const op of pendingOps) {
+        if (op.status !== "PENDING") continue;
+        if (ws.readyState !== WebSocket.OPEN) break;
+        ws.send(this.engine.buildDurableOpFrame(op));
+      }
+    } catch {
+      // Non-fatal if IndexedDB unavailable in restricted context
+    }
+  }
+
   disconnect(): void {
+    this.intentionalDisconnect = true;
+    this.clearReconnectTimer();
+    this.stopLockHeartbeatLoop();
+    this.heldLocks.clear();
     if (this.socket) {
       try {
         this.socket.close();
@@ -350,6 +509,24 @@ export class LiveBranchWsClient {
     const frame = encodeBinaryFrame({
       flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
       messageType: "AcquireNodeLock",
+      messageId: this.allocId(),
+      correlationId: 0n,
+      branchSequence: 0n,
+      payload: textEncoder.encode(JSON.stringify(req)),
+    });
+    return this.sendRaw(frame);
+  }
+
+  sendRenewNodeLock(nodeUuidPath: string, fencingToken: number): boolean {
+    if (!this.branchId) return false;
+    const req: RenewNodeLockRequest = {
+      branch_id: this.branchId,
+      node_uuid_path: nodeUuidPath,
+      fencing_token: fencingToken,
+    };
+    const frame = encodeBinaryFrame({
+      flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
+      messageType: "RenewNodeLock",
       messageId: this.allocId(),
       correlationId: 0n,
       branchSequence: 0n,
@@ -402,7 +579,7 @@ export class LiveBranchWsClient {
         branch_id: this.branchId,
         client_op_id: clientOpId,
         payload_hash: payloadHash,
-        update_bytes: Array.from(updateBytes),
+        update_bytes: uint8ToBase64(updateBytes),
         lock_proofs: lockProofs,
       },
     };

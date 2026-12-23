@@ -15,7 +15,9 @@ import { WorkerArtifactsPage } from "./features/governance/WorkerArtifactsPage";
 import { LandingPage } from "./features/landing/LandingPage";
 import { StudioEditorShell } from "./features/studio/StudioEditorShell";
 import { useAppRouter } from "./router/useAppRouter";
-import { useStudioStore } from "./store/useStudioStore";
+import { useAuthStore } from "./store/useAuthStore";
+import { useGovernanceStore } from "./store/useGovernanceStore";
+import { useViewportStore } from "./store/useViewportStore";
 
 const AssetUploadPage = lazy(() =>
   import("./features/studio/AssetUploadPage").then((m) => ({ default: m.AssetUploadPage }))
@@ -45,12 +47,11 @@ export default function App() {
     currentUser,
     isDemoSandbox,
     exitDemoSandbox,
-    activeSceneId,
-    setActiveSceneId,
-    studioViewportMode,
     toastMessage,
     clearToast,
-  } = useStudioStore();
+  } = useAuthStore();
+  const { activeSceneId, setActiveSceneId } = useGovernanceStore();
+  const studioViewportMode = useViewportStore((s) => s.studioViewportMode);
 
   // Auto-dismiss transient feedback toast
   useEffect(() => {

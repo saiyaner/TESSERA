@@ -1,11 +1,11 @@
 import { useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { PrimaryButton, SectionHeader, StatusDot } from "../../components/ui";
-import { useStudioStore } from "../../store/useStudioStore";
+import { useGovernanceStore } from "../../store/useGovernanceStore";
 
 /** Screen 15 — Full-Page Immutable Audit Ledger, SHA-256 Chain & WORM Verifier + JSON Diff. */
 export function AuditLedgerPage() {
-  const { auditLogs, wormVerified, verifyWormChain } = useStudioStore();
+  const { auditLogs, wormVerified, verifyWormChain } = useGovernanceStore();
   const [selectedId, setSelectedId] = useState(auditLogs[0]?.id ?? "");
 
   const selected = auditLogs.find((a) => a.id === selectedId) ?? auditLogs[0];

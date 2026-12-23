@@ -18,7 +18,7 @@ import {
   OfflineSyncDb,
   sha256Hex,
 } from "./indexedDb";
-import { TesseraSyncEngine } from "./wsClient";
+import { base64ToUint8, TesseraSyncEngine } from "./wsClient";
 
 describe("Binary WebSocket Framing (Big-Endian, 256 KiB Cap)", () => {
   it("round-trips header fields and payload faithfully", () => {
@@ -132,7 +132,8 @@ describe("IndexedDB v2 Offline Store & Selective Rollback Reconciliation (AC-08)
       new TextDecoder().decode(decodedHandshake.payload)
     ) as ReplayFromSequence;
     expect(handshakePayload.last_acked_branch_sequence).toBe(1420);
-    expect(handshakePayload.local_state_vector).toEqual([1, 0, 5]);
+    expect(handshakePayload.local_state_vector).toBe("AQAF");
+    expect(Array.from(base64ToUint8(handshakePayload.local_state_vector))).toEqual([1, 0, 5]);
 
     // 4. Enqueue 3 offline operations with SHA-256 payload_hash
     const bytesA = new Uint8Array([1, 2, 3, 4]);
@@ -157,6 +158,18 @@ describe("IndexedDB v2 Offline Store & Selective Rollback Reconciliation (AC-08)
       last_known_fencing_token: 51,
       update_bytes: new Uint8Array([4, 5, 6]),
     });
+
+    // Verify durable CrdtUpdate encodes update_bytes as Base64 and round-trips faithfully
+    const durableWire = engine.buildDurableOpFrame(opValid);
+    const decodedDurable = decodeBinaryFrame(durableWire);
+    expect(decodedDurable.messageType).toBe("CrdtUpdate");
+    const durableEvt = JSON.parse(new TextDecoder().decode(decodedDurable.payload)) as {
+      event: string;
+      data: { update_bytes: string };
+    };
+    expect(durableEvt.event).toBe("CrdtUpdate");
+    expect(durableEvt.data.update_bytes).toBe("AQIDBA==");
+    expect(Array.from(base64ToUint8(durableEvt.data.update_bytes))).toEqual([1, 2, 3, 4]);
 
     // 5. Reconcile ACKs: opValid succeeds, opStale fails ERR_STALE_FENCING_TOKEN (selective rollback),
     //    opUnflushed remains PENDING untouched!
