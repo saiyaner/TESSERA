@@ -8,6 +8,7 @@
 use crate::db::begin_tenant_tx;
 use crate::error::AppError;
 use chrono::{DateTime, Utc};
+use shared_protocol::rest::ActiveNodeLockDto;
 use shared_protocol::ws::NodeLockProof;
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -351,4 +352,46 @@ pub async fn validate_node_operations_in_tx(
     }
 
     Ok(())
+}
+
+/// Returns all currently active (unreleased, unexpired) pessimistic node locks on a branch.
+pub async fn list_active_node_locks(
+    pool: &PgPool,
+    org_id: Uuid,
+    scene_id: Uuid,
+    branch_id: Uuid,
+    actor_id: Uuid,
+) -> Result<Vec<ActiveNodeLockDto>, AppError> {
+    let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+    let rows: Vec<(String, Uuid, Uuid, i64, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT node_id, holder_user_id, holder_session_id, fencing_token, expires_at
+         FROM scene_node_locks
+         WHERE org_id = $1
+           AND scene_id = $2
+           AND branch_id = $3
+           AND released_at IS NULL
+           AND expires_at > NOW()
+         ORDER BY node_id ASC",
+    )
+    .bind(org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(rows
+        .into_iter()
+        .map(
+            |(node_uuid_path, holder_user_id, holder_session_id, fencing_token, expires_at)| {
+                ActiveNodeLockDto {
+                    node_uuid_path,
+                    holder_user_id,
+                    holder_session_id,
+                    fencing_token: fencing_token as u64,
+                    expires_at,
+                }
+            },
+        )
+        .collect())
 }

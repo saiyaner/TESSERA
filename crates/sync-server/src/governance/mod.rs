@@ -9,7 +9,10 @@ use crate::auth::{AuthService, AuthenticatedUser, JwtClaims};
 use crate::db::begin_tenant_tx;
 use crate::error::AppError;
 use crate::AppState;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
+use axum::http::header::CONTENT_TYPE;
+use axum::http::StatusCode;
+use axum::response::Response;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use rand::rngs::OsRng;
@@ -752,7 +755,9 @@ pub async fn redeem_guest_share_link(
         branch_name,
         watermark_text,
         allow_commenting,
-        asset_download_url: format!("/api/v1/guest-reviews/branches/{branch_id}/asset"),
+        asset_download_url: format!(
+            "/api/v1/guest-reviews/branches/{branch_id}/asset?token={raw_token}"
+        ),
         remaining_views: (max_views - view_count).max(0) as u32,
     })
 }
@@ -825,29 +830,225 @@ pub async fn list_audit_logs(
         .collect())
 }
 
+/// Formats a `serde_json::Value` using PostgreSQL `jsonb_out` canonical ordering
+/// (object keys sorted by `(byte_len, lex_bytes)` with `": "` and `", "` separators).
+pub fn format_pg_jsonb(val: &serde_json::Value) -> String {
+    match val {
+        serde_json::Value::Null => "null".to_string(),
+        serde_json::Value::Bool(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        serde_json::Value::Number(n) => n.to_string(),
+        serde_json::Value::String(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()),
+        serde_json::Value::Array(items) => {
+            let parts: Vec<String> = items.iter().map(format_pg_jsonb).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+            entries.sort_by(|(ka, _), (kb, _)| ka.len().cmp(&kb.len()).then_with(|| ka.as_bytes().cmp(kb.as_bytes())));
+            let parts: Vec<String> = entries
+                .into_iter()
+                .map(|(k, v)| {
+                    let ks = serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into());
+                    format!("{ks}: {}", format_pg_jsonb(v))
+                })
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+    }
+}
+
+/// Inputs matching the 15 canonical attributes hashed by `fn_audit_log_hash_chain` (Migration `0005`).
+pub struct AuditHashInput<'a> {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub chain_sequence: i64,
+    pub prev_hash: &'a str,
+    pub actor_type: &'a str,
+    pub actor_user_id: Option<Uuid>,
+    pub actor_guest_link_id: Option<Uuid>,
+    pub actor_session_id: Option<Uuid>,
+    pub action: &'a str,
+    pub resource_type: &'a str,
+    pub resource_id: Option<Uuid>,
+    pub branch_id: Option<Uuid>,
+    pub before_state_pg_text: Option<&'a str>,
+    pub after_state_pg_text: Option<&'a str>,
+    pub created_at: DateTime<Utc>,
+}
+
+fn json_str_or_null(opt: Option<&str>) -> String {
+    match opt {
+        Some(s) => serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()),
+        None => "null".to_string(),
+    }
+}
+
+/// Recomputes the exact PostgreSQL `fn_audit_log_hash_chain` canonical 15-attribute SHA-256 hex digest.
+///
+/// Field ordering matches PostgreSQL `jsonb_out` (`(key.len(), key.as_bytes())`).
+pub fn compute_canonical_audit_event_hash(input: &AuditHashInput<'_>) -> String {
+    let id_s = input.id.to_string();
+    let org_s = input.org_id.to_string();
+    let branch_s = input.branch_id.map(|u| u.to_string());
+    let created_s = input.created_at.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string();
+    let res_id_s = input.resource_id.map(|u| u.to_string());
+    let actor_user_s = input.actor_user_id.map(|u| u.to_string());
+    let actor_sess_s = input.actor_session_id.map(|u| u.to_string());
+    let actor_guest_s = input.actor_guest_link_id.map(|u| u.to_string());
+
+    let canonical = format!(
+        "{{\"id\": {}, \"action\": {}, \"org_id\": {}, \"branch_id\": {}, \"prev_hash\": {}, \"actor_type\": {}, \"created_at\": {}, \"after_state\": {}, \"resource_id\": {}, \"before_state\": {}, \"actor_user_id\": {}, \"resource_type\": {}, \"chain_sequence\": {}, \"actor_session_id\": {}, \"actor_guest_link_id\": {}}}",
+        json_str_or_null(Some(&id_s)),
+        json_str_or_null(Some(input.action)),
+        json_str_or_null(Some(&org_s)),
+        json_str_or_null(branch_s.as_deref()),
+        json_str_or_null(Some(input.prev_hash.trim())),
+        json_str_or_null(Some(input.actor_type)),
+        json_str_or_null(Some(&created_s)),
+        input.after_state_pg_text.unwrap_or("null"),
+        json_str_or_null(res_id_s.as_deref()),
+        input.before_state_pg_text.unwrap_or("null"),
+        json_str_or_null(actor_user_s.as_deref()),
+        json_str_or_null(Some(input.resource_type)),
+        input.chain_sequence,
+        json_str_or_null(actor_sess_s.as_deref()),
+        json_str_or_null(actor_guest_s.as_deref()),
+    );
+
+    hex::encode(Sha256::digest(canonical.as_bytes()))
+}
+
 pub async fn verify_audit_chain(
     pool: &PgPool,
     claims: &JwtClaims,
 ) -> Result<AuditChainVerificationDto, AppError> {
-    let logs = list_audit_logs(pool, claims).await?;
+    const BATCH_SIZE: i64 = 1000;
+
+    let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
+    let mut cursor_seq = 0i64;
     let mut expected_seq = 1u64;
     let mut expected_prev = "0".repeat(64);
     let mut contiguous = true;
     let mut hash_chain_valid = true;
+    let mut verified_events = 0u64;
+    let mut head_chain_sequence = 0u64;
+    let mut head_event_hash = "0".repeat(64);
+    let mut all_hashes: Vec<(u64, String)> = Vec::new();
 
-    for entry in &logs {
-        if entry.chain_sequence != expected_seq {
-            contiguous = false;
+    type AuditVerifyRow = (
+        Uuid,
+        Uuid,
+        i64,
+        String,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        String,
+        String,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<String>,
+        Option<String>,
+        String,
+        String,
+        DateTime<Utc>,
+    );
+
+    // Unbounded keyset-paginated sweep across the entire org audit history (no LIMIT 500 cap)
+    loop {
+        let rows: Vec<AuditVerifyRow> = sqlx::query_as(
+            "SELECT id, org_id, chain_sequence, actor_type::text, actor_user_id, actor_guest_link_id,
+                    actor_session_id, action, resource_type, resource_id, branch_id,
+                    before_state::text, after_state::text, prev_hash, event_hash, created_at
+             FROM audit_logs
+             WHERE org_id = $1 AND chain_sequence > $2
+             ORDER BY chain_sequence ASC
+             LIMIT $3",
+        )
+        .bind(claims.org_id)
+        .bind(cursor_seq)
+        .bind(BATCH_SIZE)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if rows.is_empty() {
+            break;
         }
-        if entry.prev_hash != expected_prev {
-            hash_chain_valid = false;
+
+        let batch_len = rows.len() as i64;
+        for row in rows {
+            let (
+                id,
+                org_id,
+                chain_sequence,
+                actor_type,
+                actor_user_id,
+                actor_guest_link_id,
+                actor_session_id,
+                action,
+                resource_type,
+                resource_id,
+                branch_id,
+                before_state_text,
+                after_state_text,
+                prev_hash,
+                event_hash,
+                created_at,
+            ) = row;
+
+            let seq_u64 = chain_sequence as u64;
+            let prev_trimmed = prev_hash.trim();
+            let event_trimmed = event_hash.trim();
+
+            if seq_u64 != expected_seq {
+                contiguous = false;
+            }
+            if prev_trimmed != expected_prev {
+                hash_chain_valid = false;
+            }
+
+            let recomputed = compute_canonical_audit_event_hash(&AuditHashInput {
+                id,
+                org_id,
+                chain_sequence,
+                prev_hash: prev_trimmed,
+                actor_type: &actor_type,
+                actor_user_id,
+                actor_guest_link_id,
+                actor_session_id,
+                action: &action,
+                resource_type: &resource_type,
+                resource_id,
+                branch_id,
+                before_state_pg_text: before_state_text.as_deref(),
+                after_state_pg_text: after_state_text.as_deref(),
+                created_at,
+            });
+            if recomputed != event_trimmed {
+                hash_chain_valid = false;
+            }
+
+            expected_prev = event_trimmed.to_string();
+            head_event_hash = expected_prev.clone();
+            head_chain_sequence = seq_u64;
+            cursor_seq = chain_sequence;
+            expected_seq = seq_u64 + 1;
+            verified_events += 1;
+            all_hashes.push((seq_u64, expected_prev.clone()));
         }
-        expected_prev = entry.event_hash.clone();
-        expected_seq += 1;
+
+        if batch_len < BATCH_SIZE {
+            break;
+        }
     }
 
-    // Verify stored Merkle Root checkpoints against the actual event_hashes in range
-    let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
+    // Verify stored Merkle Root checkpoints against the full verified event_hash sequence
     let checkpoints: Vec<(i64, i64, String)> = sqlx::query_as(
         "SELECT start_chain_sequence, end_chain_sequence, merkle_root
          FROM audit_hash_checkpoints
@@ -861,10 +1062,10 @@ pub async fn verify_audit_chain(
 
     let mut worm_anchor_verified = true;
     for (start_seq, end_seq, stored_root) in checkpoints {
-        let leaf_hashes: Vec<String> = logs
+        let leaf_hashes: Vec<String> = all_hashes
             .iter()
-            .filter(|l| l.chain_sequence >= start_seq as u64 && l.chain_sequence <= end_seq as u64)
-            .map(|l| l.event_hash.clone())
+            .filter(|(seq, _)| *seq >= start_seq as u64 && *seq <= end_seq as u64)
+            .map(|(_, h)| h.clone())
             .collect();
         if leaf_hashes.len() as i64 != (end_seq - start_seq + 1) {
             worm_anchor_verified = false;
@@ -878,12 +1079,9 @@ pub async fn verify_audit_chain(
 
     Ok(AuditChainVerificationDto {
         org_id: claims.org_id,
-        verified_events: logs.len() as u64,
-        head_chain_sequence: logs.last().map(|l| l.chain_sequence).unwrap_or(0),
-        head_event_hash: logs
-            .last()
-            .map(|l| l.event_hash.clone())
-            .unwrap_or_else(|| "0".repeat(64)),
+        verified_events,
+        head_chain_sequence,
+        head_event_hash,
         contiguous,
         hash_chain_valid,
         worm_anchor_verified,
@@ -987,6 +1185,94 @@ pub async fn redeem_guest_link_handler(
     Ok(Json(dto))
 }
 
+#[derive(Debug, Deserialize)]
+pub struct GuestAssetQuery {
+    pub token: String,
+}
+
+/// `DELETE /api/v1/guest-links/{lid}` — revokes a guest share link and appends an audit entry.
+pub async fn revoke_guest_link_handler(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path(link_id): Path<Uuid>,
+) -> Result<StatusCode, AppError> {
+    let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+    let updated: Option<(Uuid,)> = sqlx::query_as(
+        "UPDATE guest_share_links
+         SET revoked_at = NOW()
+         WHERE org_id = $1 AND id = $2 AND revoked_at IS NULL
+         RETURNING branch_id",
+    )
+    .bind(claims.org_id)
+    .bind(link_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((branch_id,)) = updated else {
+        return Err(AppError::NotFound(format!(
+            "active guest share link {link_id} not found"
+        )));
+    };
+
+    sqlx::query(
+        "INSERT INTO audit_logs (
+            org_id, actor_type, actor_user_id, actor_session_id,
+            action, resource_type, resource_id, branch_id, after_state
+         ) VALUES ($1, 'USER', $2, $3, 'GUEST_SHARE_LINK_REVOKED', 'guest_share_link', $4, $5, $6)",
+    )
+    .bind(claims.org_id)
+    .bind(claims.sub)
+    .bind(claims.session_id)
+    .bind(link_id)
+    .bind(branch_id)
+    .bind(serde_json::json!({ "revoked": true }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `GET /api/v1/guest-reviews/branches/{bid}/asset?token=...` — streams the active GLB asset
+/// (derived `MESHOPT_GLB` if available, else raw uploaded `.glb`) for a valid guest share token.
+pub async fn guest_branch_asset_handler(
+    State(state): State<AppState>,
+    Path(branch_id): Path<Uuid>,
+    Query(query): Query<GuestAssetQuery>,
+) -> Result<Response, AppError> {
+    let token_hash = hex::encode(Sha256::digest(query.token.as_bytes()));
+    let row: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT raw_storage_key, derived_storage_key
+         FROM fn_lookup_guest_branch_asset($1, $2)",
+    )
+    .bind(&token_hash)
+    .bind(branch_id)
+    .fetch_optional(&state.db)
+    .await?;
+
+    let Some((raw_key, derived_key)) = row else {
+        return Err(AppError::Gone {
+            code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
+            message: "guest share link is revoked, expired, exhausted, or branch has no active asset".into(),
+        });
+    };
+
+    let bytes = if let Some(ref dkey) = derived_key {
+        match state.s3.get_object_bytes(&state.s3.buckets.artifacts, dkey).await {
+            Ok(b) => b,
+            Err(_) => state.s3.get_object_bytes(&state.s3.buckets.raw, &raw_key).await?,
+        }
+    } else {
+        state.s3.get_object_bytes(&state.s3.buckets.raw, &raw_key).await?
+    };
+
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "model/gltf-binary")
+        .body(axum::body::Body::from(bytes))
+        .map_err(|e| AppError::Internal(format!("build guest asset response: {e}")))
+}
+
 pub async fn list_audit_logs_handler(
     State(state): State<AppState>,
     AuthenticatedUser(claims): AuthenticatedUser,
@@ -1001,4 +1287,83 @@ pub async fn verify_audit_chain_handler(
 ) -> Result<Json<AuditChainVerificationDto>, AppError> {
     let summary = verify_audit_chain(&state.db, &claims).await?;
     Ok(Json(summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_pg_jsonb_matches_postgres_length_then_lex_order() {
+        let val = serde_json::json!({
+            "zebra": 1,
+            "b": true,
+            "a": null,
+            "alpha": [1, "x"]
+        });
+        assert_eq!(
+            format_pg_jsonb(&val),
+            r#"{"a": null, "b": true, "alpha": [1, "x"], "zebra": 1}"#
+        );
+    }
+
+    #[test]
+    fn compute_canonical_audit_event_hash_detects_single_char_tamper() {
+        let id = Uuid::from_u128(1);
+        let org_id = Uuid::from_u128(2);
+        let user_id = Uuid::from_u128(3);
+        let created_at = DateTime::parse_from_rfc3339("2026-12-23T03:00:00.123456Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let before = format_pg_jsonb(&serde_json::json!({"locked": false}));
+        let after = format_pg_jsonb(&serde_json::json!({"locked": true}));
+        let prev = "0".repeat(64);
+
+        let h1 = compute_canonical_audit_event_hash(&AuditHashInput {
+            id,
+            org_id,
+            chain_sequence: 1,
+            prev_hash: &prev,
+            actor_type: "USER",
+            actor_user_id: Some(user_id),
+            actor_guest_link_id: None,
+            actor_session_id: None,
+            action: "RELEASE_LOCKED",
+            resource_type: "scene_branch",
+            resource_id: Some(Uuid::from_u128(4)),
+            branch_id: Some(Uuid::from_u128(4)),
+            before_state_pg_text: Some(&before),
+            after_state_pg_text: Some(&after),
+            created_at,
+        });
+        let h2 = compute_canonical_audit_event_hash(&AuditHashInput {
+            id,
+            org_id,
+            chain_sequence: 1,
+            prev_hash: &prev,
+            actor_type: "USER",
+            actor_user_id: Some(user_id),
+            actor_guest_link_id: None,
+            actor_session_id: None,
+            action: "RELEASE_LOCKEd", // single-char tamper
+            resource_type: "scene_branch",
+            resource_id: Some(Uuid::from_u128(4)),
+            branch_id: Some(Uuid::from_u128(4)),
+            before_state_pg_text: Some(&before),
+            after_state_pg_text: Some(&after),
+            created_at,
+        });
+        assert_eq!(h1.len(), 64);
+        assert_ne!(h1, h2);
+    }
+
+    #[test]
+    fn compute_merkle_root_hex_detects_leaf_modification() {
+        let leaves_a = vec!["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+        let leaves_b = vec!["a".repeat(64), "d".repeat(64), "c".repeat(64)];
+        assert_ne!(
+            compute_merkle_root_hex(&leaves_a),
+            compute_merkle_root_hex(&leaves_b)
+        );
+    }
 }

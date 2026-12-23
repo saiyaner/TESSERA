@@ -15,12 +15,62 @@ use axum::Json;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use shared_protocol::rest::{
-    AnnotationSeverity, AnnotationStatus, BranchDto, BranchStatus, CreateAnnotationRequest,
-    CreateBranchRequest, CreateOrganizationRequest, CreateSceneRequest, CreateWorkspaceRequest,
-    OrgStatus, OrgTier, OrganizationDto, ReviewStatus, SceneDto, SpatialAnnotationDto,
-    TechnicalBudgetSpec, Vec3, WorkspaceDto,
+    AnnotationSeverity, AnnotationStatus, BranchDto, BranchSnapshotResponse, BranchStatus,
+    CreateAnnotationRequest, CreateBranchRequest, CreateOrganizationRequest, CreateSceneRequest,
+    CreateWorkspaceRequest, OrgStatus, OrgTier, OrganizationDto, ReviewStatus, SceneDto,
+    SetActiveAssetVersionRequest, SpatialAnnotationDto, TechnicalBudgetSpec,
+    UpdateAnnotationRequest, UpdateSceneRequest, Vec3, WorkspaceDto,
 };
+use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
+
+/// Encodes an empty granular `SemanticScene`, inserts an `INITIAL` snapshot row into
+/// `crdt_snapshots`, and sets both `base_snapshot_id` and `head_snapshot_id` on the branch.
+pub async fn create_initial_branch_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    scene_id: Uuid,
+    branch_id: Uuid,
+    user_id: Uuid,
+) -> Result<Uuid, AppError> {
+    let scene = crate::merge::engine::SemanticScene::default();
+    let (sv, payload, sha256) = crate::merge::engine::encode_scene_snapshot_yrs(&scene)?;
+    let snapshot_id = Uuid::new_v4();
+
+    sqlx::query(
+        "INSERT INTO crdt_snapshots (
+            id, org_id, scene_id, branch_id, parent_snapshot_id,
+            branch_sequence, state_vector, snapshot_payload, payload_sha256,
+            reason, created_by
+         ) VALUES ($1, $2, $3, $4, NULL, 0, $5, $6, $7, 'INITIAL', $8)",
+    )
+    .bind(snapshot_id)
+    .bind(org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .bind(&sv)
+    .bind(&payload)
+    .bind(&sha256)
+    .bind(user_id)
+    .execute(&mut **tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE scene_branches
+         SET base_snapshot_id = $1,
+             head_snapshot_id = $1,
+             updated_at = NOW()
+         WHERE org_id = $2 AND scene_id = $3 AND id = $4",
+    )
+    .bind(snapshot_id)
+    .bind(org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .execute(&mut **tx)
+    .await?;
+
+    Ok(snapshot_id)
+}
 
 // =============================================================================
 // Helpers
@@ -81,6 +131,15 @@ fn annotation_severity_sql(sev: AnnotationSeverity) -> &'static str {
         AnnotationSeverity::Info => "INFO",
         AnnotationSeverity::Minor => "MINOR",
         AnnotationSeverity::Blocker => "BLOCKER",
+    }
+}
+
+fn annotation_status_sql(status: AnnotationStatus) -> &'static str {
+    match status {
+        AnnotationStatus::Open => "OPEN",
+        AnnotationStatus::InProgress => "IN_PROGRESS",
+        AnnotationStatus::Resolved => "RESOLVED",
+        AnnotationStatus::WontFix => "WONT_FIX",
     }
 }
 
@@ -323,7 +382,9 @@ pub async fn list_scenes_handler(
         "SELECT id, org_id, workspace_id, name, slug, description,
                 max_poly_budget, max_vram_mb, max_draw_calls, max_texture_res, created_at
          FROM scenes
-         WHERE org_id = $1 AND ($2::uuid IS NULL OR workspace_id = $2)
+         WHERE org_id = $1
+           AND archived_at IS NULL
+           AND ($2::uuid IS NULL OR workspace_id = $2)
          ORDER BY created_at DESC",
     )
     .bind(claims.org_id)
@@ -404,16 +465,20 @@ pub async fn create_scene_handler(
     .fetch_one(&mut *tx)
     .await?;
 
-    // Automatically provision the scene's single `main` branch
-    sqlx::query(
+    // Automatically provision the scene's single `main` branch + INITIAL CRDT snapshot
+    let (main_branch_id,): (Uuid,) = sqlx::query_as(
         "INSERT INTO scene_branches (org_id, scene_id, name, is_main, status, review_status, created_by)
-         VALUES ($1, $2, 'main', TRUE, 'OPEN', 'WIP', $3)",
+         VALUES ($1, $2, 'main', TRUE, 'OPEN', 'WIP', $3)
+         RETURNING id",
     )
     .bind(claims.org_id)
     .bind(row.0)
     .bind(claims.sub)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
+
+    create_initial_branch_snapshot(&mut tx, claims.org_id, row.0, main_branch_id, claims.sub)
+        .await?;
 
     tx.commit().await?;
 
@@ -435,6 +500,120 @@ pub async fn create_scene_handler(
             created_at: row.10,
         }),
     ))
+}
+
+/// `PATCH /api/v1/scenes/{sid}` — updates name, description, and/or technical budget.
+pub async fn update_scene_handler(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path(scene_id): Path<Uuid>,
+    Json(req): Json<UpdateSceneRequest>,
+) -> Result<Json<SceneDto>, AppError> {
+    if let Some(ref n) = req.name {
+        if n.trim().len() < 2 {
+            return Err(AppError::BadRequest {
+                code: "ERR_INVALID_SCENE",
+                message: "scene name must be at least 2 characters".into(),
+            });
+        }
+    }
+
+    let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+    let row: Option<(
+        Uuid,
+        Uuid,
+        Uuid,
+        String,
+        String,
+        Option<String>,
+        i32,
+        i32,
+        i32,
+        i32,
+        DateTime<Utc>,
+    )> = sqlx::query_as(
+        "UPDATE scenes
+         SET name            = COALESCE($3, name),
+             description     = COALESCE($4, description),
+             max_poly_budget = COALESCE($5, max_poly_budget),
+             max_vram_mb     = COALESCE($6, max_vram_mb),
+             max_draw_calls  = COALESCE($7, max_draw_calls),
+             max_texture_res = COALESCE($8, max_texture_res),
+             updated_at      = NOW()
+         WHERE org_id = $1 AND id = $2 AND archived_at IS NULL
+         RETURNING id, org_id, workspace_id, name, slug, description,
+                   max_poly_budget, max_vram_mb, max_draw_calls, max_texture_res, created_at",
+    )
+    .bind(claims.org_id)
+    .bind(scene_id)
+    .bind(req.name.as_deref().map(str::trim))
+    .bind(req.description.as_deref())
+    .bind(req.budget.as_ref().map(|b| b.max_poly_budget as i32))
+    .bind(req.budget.as_ref().map(|b| b.max_vram_mb as i32))
+    .bind(req.budget.as_ref().map(|b| b.max_draw_calls as i32))
+    .bind(req.budget.as_ref().map(|b| b.max_texture_res as i32))
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let row = row.ok_or_else(|| AppError::NotFound(format!("scene {scene_id} not found")))?;
+    Ok(Json(SceneDto {
+        id: row.0,
+        org_id: row.1,
+        workspace_id: row.2,
+        name: row.3,
+        slug: row.4,
+        description: row.5,
+        budget: TechnicalBudgetSpec {
+            max_poly_budget: row.6 as u32,
+            max_vram_mb: row.7 as u32,
+            max_draw_calls: row.8 as u32,
+            max_texture_res: row.9 as u32,
+        },
+        created_at: row.10,
+    }))
+}
+
+/// `DELETE /api/v1/scenes/{sid}` — soft-archives a scene while preserving audit/asset FKs.
+pub async fn delete_scene_handler(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path(scene_id): Path<Uuid>,
+) -> Result<StatusCode, AppError> {
+    let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+
+    let (locked_count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM scene_branches
+         WHERE org_id = $1 AND scene_id = $2 AND is_release_locked = TRUE",
+    )
+    .bind(claims.org_id)
+    .bind(scene_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if locked_count > 0 {
+        return Err(AppError::Conflict {
+            code: "ERR_BRANCH_RELEASE_LOCKED",
+            message: "cannot archive scene with a release-locked branch".into(),
+        });
+    }
+
+    let res = sqlx::query(
+        "UPDATE scenes
+         SET archived_at = NOW(), updated_at = NOW()
+         WHERE org_id = $1 AND id = $2 AND archived_at IS NULL",
+    )
+    .bind(claims.org_id)
+    .bind(scene_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if res.rows_affected() == 0 {
+        return Err(AppError::NotFound(format!("scene {scene_id} not found")));
+    }
+
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // =============================================================================
@@ -586,7 +765,7 @@ async fn create_branch_inner(
         }
     }
 
-    let row: (
+    let mut row: (
         Uuid,
         Uuid,
         Uuid,
@@ -621,6 +800,14 @@ async fn create_branch_inner(
     .fetch_one(&mut *tx)
     .await?;
 
+    if head_snap.is_none() {
+        let initial_id =
+            create_initial_branch_snapshot(&mut tx, claims.org_id, scene_id, row.0, claims.sub)
+                .await?;
+        row.6 = Some(initial_id);
+        row.7 = Some(initial_id);
+    }
+
     tx.commit().await?;
 
     Ok((
@@ -641,6 +828,112 @@ async fn create_branch_inner(
             release_locked_at: row.12,
         }),
     ))
+}
+
+/// `GET /api/v1/branches/{bid}/snapshot` — returns rehydrated Yrs full state (Base64) + active locks.
+pub async fn get_branch_snapshot_handler(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path(branch_id): Path<Uuid>,
+) -> Result<Json<BranchSnapshotResponse>, AppError> {
+    let snapshot = state
+        .ws_hub
+        .build_snapshot_response(&state.db, claims.org_id, branch_id, claims.sub)
+        .await?;
+    Ok(Json(snapshot))
+}
+
+/// `PATCH /api/v1/branches/{bid}/active-asset` — selects the active asset version for a branch.
+pub async fn set_branch_active_asset_handler(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path(branch_id): Path<Uuid>,
+    Json(req): Json<SetActiveAssetVersionRequest>,
+) -> Result<Json<BranchDto>, AppError> {
+    let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+    let branch: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT scene_id, is_release_locked
+         FROM scene_branches
+         WHERE org_id = $1 AND id = $2
+         FOR UPDATE",
+    )
+    .bind(claims.org_id)
+    .bind(branch_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((scene_id, is_locked)) = branch else {
+        return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+    };
+    if is_locked {
+        return Err(AppError::Conflict {
+            code: "ERR_BRANCH_RELEASE_LOCKED",
+            message: "cannot change active asset on a release-locked branch".into(),
+        });
+    }
+
+    let asset_exists: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM asset_versions
+         WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3 AND id = $4",
+    )
+    .bind(claims.org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .bind(req.asset_version_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if asset_exists.is_none() {
+        return Err(AppError::NotFound(format!(
+            "asset version {} not found on branch {branch_id}",
+            req.asset_version_id
+        )));
+    }
+
+    let row: (
+        Uuid,
+        Uuid,
+        Uuid,
+        String,
+        bool,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        String,
+        String,
+        bool,
+        Option<DateTime<Utc>>,
+    ) = sqlx::query_as(
+        "UPDATE scene_branches
+         SET active_asset_version_id = $1,
+             updated_at = NOW()
+         WHERE org_id = $2 AND scene_id = $3 AND id = $4
+         RETURNING id, org_id, scene_id, name, is_main, parent_branch_id,
+                   base_snapshot_id, head_snapshot_id, active_asset_version_id,
+                   status::text, review_status::text, is_release_locked, release_locked_at",
+    )
+    .bind(req.asset_version_id)
+    .bind(claims.org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(Json(BranchDto {
+        id: row.0,
+        org_id: row.1,
+        scene_id: row.2,
+        name: row.3,
+        is_main: row.4,
+        parent_branch_id: row.5,
+        base_snapshot_id: row.6,
+        head_snapshot_id: row.7,
+        active_asset_version_id: row.8,
+        status: parse_branch_status(&row.9),
+        review_status: parse_review_status(&row.10),
+        is_release_locked: row.11,
+        release_locked_at: row.12,
+    }))
 }
 
 // =============================================================================
@@ -871,4 +1164,87 @@ async fn create_annotation_inner(
             created_at,
         }),
     ))
+}
+
+/// `PATCH /api/v1/annotations/{aid}` — updates title, body, severity, or workflow status.
+pub async fn update_annotation_handler(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path(annotation_id): Path<Uuid>,
+    Json(req): Json<UpdateAnnotationRequest>,
+) -> Result<Json<SpatialAnnotationDto>, AppError> {
+    let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+
+    let target: Option<(Uuid, bool)> = sqlx::query_as(
+        "SELECT b.id, b.is_release_locked
+         FROM spatial_annotations a
+         JOIN scene_branches b
+           ON b.org_id = a.org_id AND b.scene_id = a.scene_id AND b.id = a.branch_id
+         WHERE a.org_id = $1 AND a.id = $2
+         FOR UPDATE OF b",
+    )
+    .bind(claims.org_id)
+    .bind(annotation_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((_branch_id, is_locked)) = target else {
+        return Err(AppError::NotFound(format!(
+            "annotation {annotation_id} not found"
+        )));
+    };
+    if is_locked {
+        return Err(AppError::Conflict {
+            code: "ERR_BRANCH_RELEASE_LOCKED",
+            message: "cannot modify annotations on a release-locked branch".into(),
+        });
+    }
+
+    let is_resolving = req.status == Some(AnnotationStatus::Resolved);
+    let r: AnnotationRow = sqlx::query_as(
+        "UPDATE spatial_annotations
+         SET title       = COALESCE($3, title),
+             body        = COALESCE($4, body),
+             severity    = COALESCE($5::annotation_severity_enum, severity),
+             status      = COALESCE($6::annotation_status_enum, status),
+             resolved_by = CASE WHEN $7 THEN $8 ELSE resolved_by END,
+             resolved_at = CASE WHEN $7 THEN NOW() ELSE resolved_at END,
+             updated_at  = NOW()
+         WHERE org_id = $1 AND id = $2
+         RETURNING id, branch_id, asset_version_id, pin_number,
+                   pos_x, pos_y, pos_z, norm_x, norm_y, norm_z,
+                   cam_pos_x, cam_pos_y, cam_pos_z, cam_target_x, cam_target_y, cam_target_z,
+                   title, body, severity::text AS severity, status::text AS status,
+                   author_user_id, author_guest_link_id, guest_display_name, created_at",
+    )
+    .bind(claims.org_id)
+    .bind(annotation_id)
+    .bind(req.title.as_deref().map(str::trim))
+    .bind(req.body.as_deref().map(str::trim))
+    .bind(req.severity.map(annotation_severity_sql))
+    .bind(req.status.map(annotation_status_sql))
+    .bind(is_resolving)
+    .bind(claims.sub)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(Json(SpatialAnnotationDto {
+        id: r.id,
+        branch_id: r.branch_id,
+        asset_version_id: r.asset_version_id,
+        pin_number: r.pin_number as u32,
+        position: Vec3 { x: r.pos_x, y: r.pos_y, z: r.pos_z },
+        normal: Vec3 { x: r.norm_x, y: r.norm_y, z: r.norm_z },
+        camera_position: Vec3 { x: r.cam_pos_x, y: r.cam_pos_y, z: r.cam_pos_z },
+        camera_target: Vec3 { x: r.cam_target_x, y: r.cam_target_y, z: r.cam_target_z },
+        title: r.title,
+        body: r.body,
+        severity: parse_annotation_severity(&r.severity),
+        status: parse_annotation_status(&r.status),
+        author_user_id: r.author_user_id,
+        author_guest_link_id: r.author_guest_link_id,
+        guest_display_name: r.guest_display_name,
+        created_at: r.created_at,
+    }))
 }

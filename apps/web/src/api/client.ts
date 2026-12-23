@@ -3,20 +3,26 @@ import type {
   ApproveReleaseRequest,
   AssetVersionDto,
   AuditChainVerificationDto,
+  AuditLogDto,
   BoundedBudgetOverrideRequest,
   BranchDto,
+  BranchSnapshotResponse,
   CompleteUploadRequest,
   CreateAnnotationRequest,
   CreateBranchRequest,
+  CreateGuestShareLinkRequest,
+  CreateMergeRequest,
   CreateOrganizationRequest,
   CreateSceneRequest,
   CreateWorkspaceRequest,
+  GuestShareLinkDto,
   InitiateUploadRequest,
   InitiateUploadResponse,
   IssueWsTicketRequest,
   IssueWsTicketResponse,
   LoginRequest,
   LoginResponse,
+  MergeRequestDto,
   MfaEnrollResponse,
   MfaVerifyRequest,
   OrganizationDto,
@@ -24,8 +30,12 @@ import type {
   RegisterRequest,
   ReleaseApprovalDto,
   ReleaseGateEvaluationDto,
+  ResolveMergeRequest,
   SceneDto,
+  SetActiveAssetVersionRequest,
   SpatialAnnotationDto,
+  UpdateAnnotationRequest,
+  UpdateSceneRequest,
   WorkspaceDto,
 } from "../types/protocol";
 
@@ -267,6 +277,19 @@ class TesseraApiClient {
     });
   }
 
+  async updateScene(sceneId: string, req: UpdateSceneRequest): Promise<SceneDto> {
+    return this.request<SceneDto>(`/scenes/${encodeURIComponent(sceneId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async deleteScene(sceneId: string): Promise<void> {
+    return this.request<void>(`/scenes/${encodeURIComponent(sceneId)}`, {
+      method: "DELETE",
+    });
+  }
+
   async listBranches(sceneId?: string): Promise<BranchDto[]> {
     const path = sceneId
       ? `/scenes/${encodeURIComponent(sceneId)}/branches`
@@ -279,6 +302,26 @@ class TesseraApiClient {
       method: "POST",
       body: JSON.stringify(req),
     });
+  }
+
+  async getBranchSnapshot(branchId: string): Promise<BranchSnapshotResponse> {
+    return this.request<BranchSnapshotResponse>(
+      `/branches/${encodeURIComponent(branchId)}/snapshot`,
+      { method: "GET" }
+    );
+  }
+
+  async setBranchActiveAsset(
+    branchId: string,
+    req: SetActiveAssetVersionRequest
+  ): Promise<BranchDto> {
+    return this.request<BranchDto>(
+      `/branches/${encodeURIComponent(branchId)}/active-asset`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(req),
+      }
+    );
   }
 
   async listAnnotations(branchId: string): Promise<SpatialAnnotationDto[]> {
@@ -299,6 +342,64 @@ class TesseraApiClient {
         body: JSON.stringify(req),
       }
     );
+  }
+
+  async updateAnnotation(
+    annotationId: string,
+    req: UpdateAnnotationRequest
+  ): Promise<SpatialAnnotationDto> {
+    return this.request<SpatialAnnotationDto>(
+      `/annotations/${encodeURIComponent(annotationId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(req),
+      }
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // Domain 10 & 13: 3-Way Merge Requests & Guest Share Links
+  // ---------------------------------------------------------------------------
+
+  async listMergeRequests(sceneId?: string): Promise<MergeRequestDto[]> {
+    const qs = sceneId ? `?scene_id=${encodeURIComponent(sceneId)}` : "";
+    return this.request<MergeRequestDto[]>(`/merge-requests${qs}`, { method: "GET" });
+  }
+
+  async createMergeRequest(req: CreateMergeRequest): Promise<MergeRequestDto> {
+    return this.request<MergeRequestDto>("/merge-requests", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  async mergeBranch(mergeRequestId: string, req: ResolveMergeRequest): Promise<MergeRequestDto> {
+    return this.request<MergeRequestDto>(
+      `/merge-requests/${encodeURIComponent(mergeRequestId)}/merge`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+  }
+
+  async createGuestLink(
+    branchId: string,
+    req: CreateGuestShareLinkRequest
+  ): Promise<{ raw_token: string; link: GuestShareLinkDto }> {
+    return this.request<{ raw_token: string; link: GuestShareLinkDto }>(
+      `/branches/${encodeURIComponent(branchId)}/guest-links`,
+      {
+        method: "POST",
+        body: JSON.stringify(req),
+      }
+    );
+  }
+
+  async revokeGuestLink(linkId: string): Promise<void> {
+    return this.request<void>(`/guest-links/${encodeURIComponent(linkId)}`, {
+      method: "DELETE",
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -349,8 +450,14 @@ class TesseraApiClient {
   }
 
   // ---------------------------------------------------------------------------
-  // Domain 15: Audit Hash Chain Verification
+  // Domain 15: Audit Hash Chain Verification & Ledger
   // ---------------------------------------------------------------------------
+
+  async listAuditLogs(): Promise<AuditLogDto[]> {
+    return this.request<AuditLogDto[]>("/audit-logs", {
+      method: "GET",
+    });
+  }
 
   async verifyAuditChain(): Promise<AuditChainVerificationDto> {
     return this.request<AuditChainVerificationDto>("/audit-logs/verify", {

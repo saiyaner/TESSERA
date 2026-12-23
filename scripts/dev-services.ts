@@ -222,6 +222,107 @@ interface TokenBucketState {
 
 const kv = new Map<string, KvEntry>();
 const buckets = new Map<string, TokenBucketState>();
+const channelSubscribers = new Map<string, Set<Socket>>();
+const patternSubscribers = new Map<string, Set<Socket>>();
+
+function addSubscriber(map: Map<string, Set<Socket>>, key: string, socket: Socket): number {
+  let set = map.get(key);
+  if (!set) {
+    set = new Set();
+    map.set(key, set);
+  }
+  set.add(socket);
+  let total = 0;
+  for (const s of channelSubscribers.values()) if (s.has(socket)) total++;
+  for (const s of patternSubscribers.values()) if (s.has(socket)) total++;
+  return total;
+}
+
+function removeSubscriber(map: Map<string, Set<Socket>>, key: string, socket: Socket): number {
+  const set = map.get(key);
+  if (set) {
+    set.delete(socket);
+    if (set.size === 0) map.delete(key);
+  }
+  let total = 0;
+  for (const s of channelSubscribers.values()) if (s.has(socket)) total++;
+  for (const s of patternSubscribers.values()) if (s.has(socket)) total++;
+  return total;
+}
+
+function cleanupSocketSubscriptions(socket: Socket): void {
+  for (const [k, s] of channelSubscribers.entries()) {
+    s.delete(socket);
+    if (s.size === 0) channelSubscribers.delete(k);
+  }
+  for (const [k, s] of patternSubscribers.entries()) {
+    s.delete(socket);
+    if (s.size === 0) patternSubscribers.delete(k);
+  }
+}
+
+function matchGlobPattern(pattern: string, channel: string): boolean {
+  const escaped = pattern.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*").replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`).test(channel);
+}
+
+function writePubSubPush(socket: Socket, kind: "subscribe" | "unsubscribe" | "psubscribe" | "punsubscribe", name: string, count: number): void {
+  const kBuf = Buffer.from(kind, "utf8");
+  const nBuf = Buffer.from(name, "utf8");
+  socket.write(
+    Buffer.concat([
+      Buffer.from(`*3\r\n$${kBuf.length}\r\n`),
+      kBuf,
+      Buffer.from(`\r\n$${nBuf.length}\r\n`),
+      nBuf,
+      Buffer.from(`\r\n:${count}\r\n`),
+    ])
+  );
+}
+
+function deliverPublish(channel: string, payload: Buffer): number {
+  const chBuf = Buffer.from(channel, "utf8");
+  let delivered = 0;
+
+  const exact = channelSubscribers.get(channel);
+  if (exact) {
+    const frame = Buffer.concat([
+      Buffer.from(`*3\r\n$7\r\nmessage\r\n$${chBuf.length}\r\n`),
+      chBuf,
+      Buffer.from(`\r\n$${payload.length}\r\n`),
+      payload,
+      Buffer.from("\r\n"),
+    ]);
+    for (const sub of exact) {
+      if (!sub.destroyed) {
+        sub.write(frame);
+        delivered++;
+      }
+    }
+  }
+
+  for (const [pattern, subs] of patternSubscribers.entries()) {
+    if (!matchGlobPattern(pattern, channel)) continue;
+    const patBuf = Buffer.from(pattern, "utf8");
+    const frame = Buffer.concat([
+      Buffer.from(`*4\r\n$8\r\npmessage\r\n$${patBuf.length}\r\n`),
+      patBuf,
+      Buffer.from(`\r\n$${chBuf.length}\r\n`),
+      chBuf,
+      Buffer.from(`\r\n$${payload.length}\r\n`),
+      payload,
+      Buffer.from("\r\n"),
+    ]);
+    for (const sub of subs) {
+      if (!sub.destroyed) {
+        sub.write(frame);
+        delivered++;
+      }
+    }
+  }
+
+  return delivered;
+}
 
 function parseRespCommands(buffer: Buffer): { cmds: Buffer[][]; rest: Buffer } {
   const cmds: Buffer[][] = [];
@@ -343,8 +444,41 @@ export function startLocalRedis(port = 6379): Promise<NetServer | null> {
               if (k && kv.delete(k)) removed++;
             }
             socket.write(`:${removed}\r\n`);
+          } else if (cmd === "SUBSCRIBE") {
+            for (let i = 1; i < args.length; i++) {
+              const ch = args[i]?.toString("utf8") ?? "";
+              if (!ch) continue;
+              const count = addSubscriber(channelSubscribers, ch, socket);
+              writePubSubPush(socket, "subscribe", ch, count);
+            }
+          } else if (cmd === "UNSUBSCRIBE") {
+            const targets = args.length > 1
+              ? args.slice(1).map((a) => a.toString("utf8"))
+              : [...channelSubscribers.entries()].filter(([, s]) => s.has(socket)).map(([k]) => k);
+            for (const ch of targets) {
+              const count = removeSubscriber(channelSubscribers, ch, socket);
+              writePubSubPush(socket, "unsubscribe", ch, count);
+            }
+          } else if (cmd === "PSUBSCRIBE") {
+            for (let i = 1; i < args.length; i++) {
+              const pat = args[i]?.toString("utf8") ?? "";
+              if (!pat) continue;
+              const count = addSubscriber(patternSubscribers, pat, socket);
+              writePubSubPush(socket, "psubscribe", pat, count);
+            }
+          } else if (cmd === "PUNSUBSCRIBE") {
+            const targets = args.length > 1
+              ? args.slice(1).map((a) => a.toString("utf8"))
+              : [...patternSubscribers.entries()].filter(([, s]) => s.has(socket)).map(([k]) => k);
+            for (const pat of targets) {
+              const count = removeSubscriber(patternSubscribers, pat, socket);
+              writePubSubPush(socket, "punsubscribe", pat, count);
+            }
           } else if (cmd === "PUBLISH") {
-            socket.write(":1\r\n");
+            const ch = args[1]?.toString("utf8") ?? "";
+            const msg = args[2] ?? Buffer.alloc(0);
+            const delivered = deliverPublish(ch, msg);
+            socket.write(`:${delivered}\r\n`);
           } else if (cmd === "EVAL" || cmd === "EVALSHA") {
             const key = args[3]?.toString("utf8") ?? "default";
             const capacity = Number(args[4]?.toString("utf8") ?? "10");
@@ -372,7 +506,8 @@ export function startLocalRedis(port = 6379): Promise<NetServer | null> {
         }
       });
 
-      socket.on("error", () => {});
+      socket.on("close", () => cleanupSocketSubscriptions(socket));
+      socket.on("error", () => cleanupSocketSubscriptions(socket));
     });
 
     server.on("error", (err: NodeJS.ErrnoException) => {

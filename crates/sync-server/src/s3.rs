@@ -558,6 +558,37 @@ impl S3Client {
         )))
     }
 
+    /// Reads an object's raw bytes from MinIO S3 (used by guest review asset streaming).
+    pub async fn get_object_bytes(&self, bucket: &str, key: &str) -> Result<Vec<u8>, AppError> {
+        let uri = format!(
+            "/{}/{}",
+            Self::uri_encode(bucket, true),
+            Self::uri_encode(key, false)
+        );
+        let empty_hash = hex::encode(Sha256::digest(b""));
+        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[]);
+
+        let resp = self
+            .http
+            .get(format!("{}{}", self.endpoint, uri))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| AppError::Internal(format!("s3 get_object_bytes: {e}")))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Internal(format!(
+                "s3 get_object_bytes failed ({status}): {body}"
+            )));
+        }
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| AppError::Internal(format!("s3 get_object_bytes body: {e}")))
+    }
+
     /// Checks whether an object exists in MinIO (`HEAD /{bucket}/{key}`).
     pub async fn head_object_exists(&self, bucket: &str, key: &str) -> Result<bool, AppError> {
         let uri = format!(

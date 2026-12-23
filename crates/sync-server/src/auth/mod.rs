@@ -76,6 +76,71 @@ pub struct AuthService {
     redis: ConnectionManager,
 }
 
+/// Returns `true` when running in a production environment (`TESSERA_ENV`, `APP_ENV`, or `RUST_ENV`).
+pub fn is_production_env() -> bool {
+    for var in ["TESSERA_ENV", "APP_ENV", "RUST_ENV"] {
+        if let Ok(val) = std::env::var(var) {
+            let norm = val.trim().to_ascii_lowercase();
+            if norm == "production" || norm == "prod" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolves persistent Ed25519 JWT and AES-256-GCM TOTP keys.
+///
+/// Fails fast when missing/empty in production (`is_prod = true`), and derives
+/// deterministic dev keys when omitted in local development.
+pub fn load_auth_keys_from_values(
+    is_prod: bool,
+    jwt_key_raw: Option<&str>,
+    totp_key_raw: Option<&str>,
+) -> Result<(SigningKey, [u8; 32]), AppError> {
+    let signing_key = match jwt_key_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_ed25519_private_key(raw)?,
+        None if is_prod => {
+            return Err(AppError::Internal(
+                "JWT_ED25519_PRIVATE_KEY_PEM must be set in production".into(),
+            ));
+        }
+        None => {
+            tracing::warn!(
+                "JWT_ED25519_PRIVATE_KEY_PEM not set; using deterministic dev Ed25519 key (set env var in production)"
+            );
+            let seed: [u8; 32] =
+                Sha256::digest(b"tessera-v3.1-dev-ed25519-jwt-signing-key").into();
+            SigningKey::from_bytes(&seed)
+        }
+    };
+
+    let totp_aes_key: [u8; 32] = match totp_key_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let decoded = hex::decode(raw)
+                .map_err(|e| AppError::Internal(format!("invalid TOTP_AES_256_KEY_HEX: {e}")))?;
+            decoded.try_into().map_err(|_| {
+                AppError::Internal(
+                    "TOTP_AES_256_KEY_HEX must decode to exactly 32 bytes (64 hex chars)".into(),
+                )
+            })?
+        }
+        None if is_prod => {
+            return Err(AppError::Internal(
+                "TOTP_AES_256_KEY_HEX must be set in production".into(),
+            ));
+        }
+        None => {
+            tracing::warn!(
+                "TOTP_AES_256_KEY_HEX not set; using deterministic dev AES-256-GCM key (set env var in production)"
+            );
+            Sha256::digest(b"tessera-v3.1-dev-aes256-totp-encryption-key").into()
+        }
+    };
+
+    Ok((signing_key, totp_aes_key))
+}
+
 impl AuthService {
     /// Constructs an `AuthService` with an Ed25519 signing keypair and a 32-byte
     /// AES-256-GCM key for encrypting TOTP secrets at rest.
@@ -109,40 +174,16 @@ impl AuthService {
     /// - `JWT_ED25519_PRIVATE_KEY_PEM`: PKCS#8 PEM (supports literal `\n` escapes) or 64-char hex seed.
     /// - `TOTP_AES_256_KEY_HEX`: 64-char hex-encoded 32-byte AES-256-GCM key.
     ///
-    /// When omitted in local development, derives deterministic fallback keys so
-    /// encrypted `totp_secret_enc` blobs in PostgreSQL remain decryptable across server restarts.
+    /// Fails fast in production when either key is missing; in local development,
+    /// derives deterministic fallback keys so encrypted `totp_secret_enc` blobs stay decryptable.
     pub fn from_env(redis: ConnectionManager) -> Result<Self, AppError> {
-        let signing_key = match std::env::var("JWT_ED25519_PRIVATE_KEY_PEM") {
-            Ok(raw) if !raw.trim().is_empty() => parse_ed25519_private_key(&raw)?,
-            _ => {
-                tracing::warn!(
-                    "JWT_ED25519_PRIVATE_KEY_PEM not set; using deterministic dev Ed25519 key (set env var in production)"
-                );
-                let seed: [u8; 32] =
-                    Sha256::digest(b"tessera-v3.1-dev-ed25519-jwt-signing-key").into();
-                SigningKey::from_bytes(&seed)
-            }
-        };
-
-        let totp_aes_key: [u8; 32] = match std::env::var("TOTP_AES_256_KEY_HEX") {
-            Ok(raw) if !raw.trim().is_empty() => {
-                let decoded = hex::decode(raw.trim()).map_err(|e| {
-                    AppError::Internal(format!("invalid TOTP_AES_256_KEY_HEX: {e}"))
-                })?;
-                decoded.try_into().map_err(|_| {
-                    AppError::Internal(
-                        "TOTP_AES_256_KEY_HEX must decode to exactly 32 bytes (64 hex chars)".into(),
-                    )
-                })?
-            }
-            _ => {
-                tracing::warn!(
-                    "TOTP_AES_256_KEY_HEX not set; using deterministic dev AES-256-GCM key (set env var in production)"
-                );
-                Sha256::digest(b"tessera-v3.1-dev-aes256-totp-encryption-key").into()
-            }
-        };
-
+        let jwt_raw = std::env::var("JWT_ED25519_PRIVATE_KEY_PEM").ok();
+        let totp_raw = std::env::var("TOTP_AES_256_KEY_HEX").ok();
+        let (signing_key, totp_aes_key) = load_auth_keys_from_values(
+            is_production_env(),
+            jwt_raw.as_deref(),
+            totp_raw.as_deref(),
+        )?;
         Self::new(&signing_key, totp_aes_key, redis)
     }
 
@@ -453,13 +494,35 @@ where
     }
 }
 
-/// Builds an `HttpOnly`, `SameSite=Strict`, `Path=/api/v1/auth` refresh cookie.
-pub fn build_refresh_cookie(token: String) -> Cookie<'static> {
+/// Resolves the `Secure` attribute for refresh cookies.
+/// Explicit `true`/`1` or `false`/`0` wins; otherwise defaults to `is_prod`.
+pub fn resolve_cookie_secure(is_prod: bool, cookie_secure_env: Option<&str>) -> bool {
+    match cookie_secure_env.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("true") | Some("1") => true,
+        Some("false") | Some("0") => false,
+        _ => is_prod,
+    }
+}
+
+/// Returns the effective `Secure` cookie flag from the current process environment.
+pub fn cookie_secure_flag() -> bool {
+    let raw = std::env::var("COOKIE_SECURE").ok();
+    resolve_cookie_secure(is_production_env(), raw.as_deref())
+}
+
+/// Builds an `HttpOnly`, `SameSite=Strict`, `Path=/api/v1/auth` refresh cookie with explicit `Secure`.
+pub fn build_refresh_cookie_with_secure(token: String, secure: bool) -> Cookie<'static> {
     Cookie::build((REFRESH_COOKIE_NAME, token))
         .http_only(true)
         .same_site(SameSite::Strict)
         .path("/api/v1/auth")
+        .secure(secure)
         .build()
+}
+
+/// Builds an `HttpOnly`, `SameSite=Strict`, `Path=/api/v1/auth` refresh cookie.
+pub fn build_refresh_cookie(token: String) -> Cookie<'static> {
+    build_refresh_cookie_with_secure(token, cookie_secure_flag())
 }
 
 /// Parses an Ed25519 private key from either PKCS#8 PEM text or a 64-char hex seed.
@@ -642,15 +705,19 @@ pub async fn register_handler(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query(
+    let (main_branch_id,): (Uuid,) = sqlx::query_as(
         "INSERT INTO scene_branches (org_id, scene_id, name, is_main, status, review_status, created_by)
-         VALUES ($1, $2, 'main', TRUE, 'OPEN', 'WIP', $3)",
+         VALUES ($1, $2, 'main', TRUE, 'OPEN', 'WIP', $3)
+         RETURNING id",
     )
     .bind(org_id)
     .bind(scene_id)
     .bind(user_id)
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
+
+    crate::crud::create_initial_branch_snapshot(&mut tx, org_id, scene_id, main_branch_id, user_id)
+        .await?;
 
     tx.commit().await?;
 
@@ -932,4 +999,68 @@ pub async fn issue_ws_ticket_handler(
         ticket,
         expires_in_seconds: WS_TICKET_TTL_SECS,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn production_env_rejects_missing_jwt_or_totp_keys() {
+        let valid_hex = "01".repeat(32);
+        assert!(load_auth_keys_from_values(true, None, Some(&valid_hex)).is_err());
+        assert!(load_auth_keys_from_values(true, Some("   "), Some(&valid_hex)).is_err());
+        assert!(load_auth_keys_from_values(true, Some(&valid_hex), None).is_err());
+        assert!(load_auth_keys_from_values(true, Some(&valid_hex), Some("")).is_err());
+        assert!(load_auth_keys_from_values(true, Some(&valid_hex), Some(&valid_hex)).is_ok());
+    }
+
+    #[test]
+    fn dev_env_allows_deterministic_fallback_keys() {
+        let (sk1, aes1) = load_auth_keys_from_values(false, None, None).expect("dev fallback 1");
+        let (sk2, aes2) = load_auth_keys_from_values(false, None, None).expect("dev fallback 2");
+        assert_eq!(sk1.to_bytes(), sk2.to_bytes());
+        assert_eq!(aes1, aes2);
+    }
+
+    #[test]
+    fn parse_ed25519_key_accepts_pem_and_hex_and_rejects_invalid() {
+        let seed = [0x42u8; 32];
+        let expected = SigningKey::from_bytes(&seed);
+        let hex_seed = hex::encode(seed);
+        assert_eq!(
+            parse_ed25519_private_key(&hex_seed).unwrap().to_bytes(),
+            expected.to_bytes()
+        );
+
+        let der = expected.to_pkcs8_der().expect("encode pkcs8 der");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        let escaped_pem = format!(
+            "-----BEGIN PRIVATE KEY-----\\n{b64}\\n-----END PRIVATE KEY-----"
+        );
+        assert_eq!(
+            parse_ed25519_private_key(&escaped_pem).unwrap().to_bytes(),
+            expected.to_bytes()
+        );
+
+        assert!(parse_ed25519_private_key("not-valid").is_err());
+        assert!(parse_ed25519_private_key("abcd").is_err());
+    }
+
+    #[test]
+    fn resolve_cookie_secure_defaults_true_in_prod_and_respects_override() {
+        assert!(resolve_cookie_secure(true, None));
+        assert!(!resolve_cookie_secure(false, None));
+        assert!(!resolve_cookie_secure(true, Some("false")));
+        assert!(!resolve_cookie_secure(true, Some("0")));
+        assert!(resolve_cookie_secure(false, Some("true")));
+        assert!(resolve_cookie_secure(false, Some("1")));
+        assert!(resolve_cookie_secure(true, Some("invalid")));
+
+        let c_prod = build_refresh_cookie_with_secure("tok".into(), true);
+        assert_eq!(c_prod.secure(), Some(true));
+        assert_eq!(c_prod.http_only(), Some(true));
+        let c_dev = build_refresh_cookie_with_secure("tok".into(), false);
+        assert_eq!(c_dev.secure(), Some(false));
+    }
 }

@@ -23,6 +23,23 @@ use thiserror::Error;
 use tsify::Tsify;
 use uuid::Uuid;
 
+/// Base64 wire encoding for binary blobs inside JSON event payloads
+/// (~33% inflation instead of ~300% for JSON number arrays).
+pub mod serde_b64 {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD.encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let encoded = String::deserialize(d)?;
+        STANDARD.decode(encoded).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Fixed magic bytes at the start of every binary WebSocket frame (`"TS"` = `0x5453`).
 pub const PROTOCOL_MAGIC: u16 = 0x5453;
 
@@ -337,6 +354,8 @@ pub struct NodeLockProof {
 pub struct ReplayFromSequence {
     #[tsify(type = "string")]
     pub branch_id: Uuid,
+    #[serde(with = "serde_b64")]
+    #[tsify(type = "string")]
     pub local_state_vector: Vec<u8>,
     pub last_acked_branch_sequence: u64,
 }
@@ -417,6 +436,8 @@ pub enum WsEvent {
         #[tsify(type = "string")]
         client_op_id: Uuid,
         payload_hash: String,
+        #[serde(with = "serde_b64")]
+        #[tsify(type = "string")]
         update_bytes: Vec<u8>,
         lock_proofs: Vec<NodeLockProof>,
     },

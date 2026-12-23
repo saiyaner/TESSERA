@@ -18,7 +18,7 @@ use axum::extract::FromRef;
 use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use axum::http::{HeaderName, HeaderValue, Method};
 use axum::middleware;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use sqlx::PgPool;
 use tower_http::cors::CorsLayer;
@@ -105,8 +105,20 @@ pub fn build_router(state: AppState) -> Router {
             get(crud::list_scenes_handler).post(crud::create_scene_handler),
         )
         .route(
+            "/api/v1/scenes/{sid}",
+            patch(crud::update_scene_handler).delete(crud::delete_scene_handler),
+        )
+        .route(
             "/api/v1/branches",
             get(crud::list_branches_handler).post(crud::create_branch_handler),
+        )
+        .route(
+            "/api/v1/branches/{bid}/snapshot",
+            get(crud::get_branch_snapshot_handler),
+        )
+        .route(
+            "/api/v1/branches/{bid}/active-asset",
+            patch(crud::set_branch_active_asset_handler),
         )
         .route(
             "/api/v1/scenes/{sid}/branches",
@@ -115,6 +127,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/spatial-annotations",
             get(crud::list_annotations_handler).post(crud::create_annotation_handler),
+        )
+        .route(
+            "/api/v1/annotations/{aid}",
+            patch(crud::update_annotation_handler),
         )
         .route(
             "/api/v1/branches/{bid}/annotations",
@@ -132,6 +148,11 @@ pub fn build_router(state: AppState) -> Router {
         // Real-Time Spatial WebSocket Hub
         .route("/ws/v1/branches/{branch_id}", get(collab::ws_hub::ws_branch_handler))
         // 3-Way Semantic Branch Merge Engine
+        .route(
+            "/api/v1/merge-requests",
+            get(merge::engine::list_merge_requests_handler)
+                .post(merge::engine::create_merge_request_handler),
+        )
         .route(
             "/api/v1/merge-requests/{id}/merge",
             post(merge::engine::merge_branch_handler),
@@ -152,6 +173,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/branches/{bid}/guest-links",
             post(governance::create_guest_link_handler),
+        )
+        .route(
+            "/api/v1/guest-links/{lid}",
+            delete(governance::revoke_guest_link_handler),
+        )
+        .route(
+            "/api/v1/guest-reviews/branches/{bid}/asset",
+            get(governance::guest_branch_asset_handler),
         )
         .route(
             "/api/v1/guest-reviews/{token}",

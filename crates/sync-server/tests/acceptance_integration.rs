@@ -929,6 +929,7 @@ async fn ac07_three_way_semantic_merge_conflicts_and_head_drift() {
             material: serde_json::json!({"roughness": 0.5}),
             lighting: serde_json::json!({"intensity": 1.0}),
             deleted: false,
+            ..Default::default()
         },
     );
     base_nodes.insert(
@@ -939,6 +940,7 @@ async fn ac07_three_way_semantic_merge_conflicts_and_head_drift() {
             material: serde_json::json!({"roughness": 0.5}),
             lighting: serde_json::json!({"intensity": 1.0}),
             deleted: false,
+            ..Default::default()
         },
     );
     base_nodes.insert(
@@ -949,6 +951,7 @@ async fn ac07_three_way_semantic_merge_conflicts_and_head_drift() {
             material: serde_json::json!({"color": "#111"}),
             lighting: serde_json::json!({}),
             deleted: false,
+            ..Default::default()
         },
     );
 

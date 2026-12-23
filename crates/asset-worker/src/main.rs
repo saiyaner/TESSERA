@@ -1,14 +1,13 @@
 use asset_worker::reapers::{
-    run_audit_checkpointer_once, run_lock_reaper_once, run_outbox_relay_once,
-    AUDIT_CHECKPOINT_INTERVAL_SECONDS, LOCK_REAPER_INTERVAL_SECONDS, OUTBOX_RELAY_INTERVAL_MS,
+    load_worm_signing_key_from_env, run_audit_checkpointer_once, run_lock_reaper_once,
+    run_outbox_relay_once, AUDIT_CHECKPOINT_INTERVAL_SECONDS, LOCK_REAPER_INTERVAL_SECONDS,
+    OUTBOX_RELAY_INTERVAL_MS,
 };
 use asset_worker::s3::WorkerS3Client;
 use asset_worker::worker::{
     build_worker_pool, claim_next_job, execute_claimed_job, run_job_reaper_once,
     JOB_REAPER_INTERVAL_SECONDS, WORKER_LEASE_SECONDS,
 };
-use ed25519_dalek::SigningKey;
-use rand::rngs::OsRng;
 use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
@@ -41,7 +40,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let _ = s3.ensure_bucket(&s3.buckets.artifacts, false).await;
     let _ = s3.ensure_bucket(&s3.buckets.worm, true).await;
 
-    tracing::info!(worker_id = %worker_id, "tessera-asset-worker booted");
+    let signing_key = load_worm_signing_key_from_env()?;
+    let kms_key_id = std::env::var("WORM_CHECKPOINT_KEY_ID")
+        .unwrap_or_else(|_| "local-kms-ed25519".to_string());
+
+    tracing::info!(worker_id = %worker_id, kms_key_id = %kms_key_id, "tessera-asset-worker booted");
 
     // 1. Job Reaper (10s interval)
     let jr_pool = pool.clone();
@@ -82,14 +85,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 4. WORM Audit Checkpointer (15m interval)
     let ac_pool = pool.clone();
     let ac_s3 = s3.clone();
-    let signing_key = SigningKey::generate(&mut OsRng);
+    let ac_key = signing_key.clone();
+    let ac_key_id = kms_key_id.clone();
     tokio::spawn(async move {
         let mut ticker =
             tokio::time::interval(Duration::from_secs(AUDIT_CHECKPOINT_INTERVAL_SECONDS));
         loop {
             ticker.tick().await;
-            let _ = run_audit_checkpointer_once(&ac_pool, &ac_s3, &signing_key, "local-kms-ed25519")
-                .await;
+            let _ = run_audit_checkpointer_once(&ac_pool, &ac_s3, &ac_key, &ac_key_id).await;
         }
     });
 

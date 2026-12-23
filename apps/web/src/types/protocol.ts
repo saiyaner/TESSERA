@@ -182,6 +182,12 @@ export interface CreateSceneRequest {
     budget: TechnicalBudgetSpec;
 }
 
+export interface UpdateSceneRequest {
+    name: string | null;
+    description: string | null;
+    budget: TechnicalBudgetSpec | null;
+}
+
 export type BranchStatus = "OPEN" | "MERGED" | "ARCHIVED";
 
 export type ReviewStatus = "WIP" | "QA_GATE" | "CLIENT_REVIEW" | "APPROVED" | "REJECTED";
@@ -205,6 +211,26 @@ export interface BranchDto {
 export interface CreateBranchRequest {
     name: string;
     parent_branch_id: string;
+}
+
+export interface SetActiveAssetVersionRequest {
+    asset_version_id: string;
+}
+
+export interface ActiveNodeLockDto {
+    node_uuid_path: string;
+    holder_user_id: string;
+    holder_session_id: string;
+    fencing_token: number;
+    expires_at: string;
+}
+
+export interface BranchSnapshotResponse {
+    branch_id: string;
+    head_snapshot_id: string | null;
+    branch_sequence: number;
+    state_update_b64: string;
+    active_locks: ActiveNodeLockDto[];
 }
 
 export type UploadStatus = "INITIATED" | "UPLOADING" | "COMPLETING" | "COMPLETED" | "EXPIRED" | "ABORTED" | "FAILED";
@@ -400,6 +426,13 @@ export interface CreateAnnotationRequest {
     severity: AnnotationSeverity;
 }
 
+export interface UpdateAnnotationRequest {
+    title: string | null;
+    body: string | null;
+    severity: AnnotationSeverity | null;
+    status: AnnotationStatus | null;
+}
+
 export interface AnnotationCommentDto {
     id: string;
     annotation_id: string;
@@ -555,7 +588,7 @@ export interface NodeLockProof {
  */
 export interface ReplayFromSequence {
     branch_id: string;
-    local_state_vector: number[];
+    local_state_vector: string;
     last_acked_branch_sequence: number;
 }
 
@@ -600,5 +633,5 @@ export interface FrameAck {
 /**
  * All 12 canonical TESSERA v3.1 WebSocket events.
  */
-export type WsEvent = { event: "UserJoined"; data: { branch_id: string; user_id: string; session_id: string; display_name: string } } | { event: "UserLeft"; data: { branch_id: string; user_id: string; session_id: string } } | { event: "CursorMovement"; data: { branch_id: string; user_id: string; session_id: string; position: Vec3; target: Vec3 } } | { event: "CrdtUpdate"; data: { branch_id: string; client_op_id: string; payload_hash: string; update_bytes: number[]; lock_proofs: NodeLockProof[] } } | { event: "NodeLockAcquired"; data: { branch_id: string; node_uuid_path: string; holder_user_id: string; holder_session_id: string; acquire_request_id: string; fencing_token: number; expires_at_epoch_ms: number } } | { event: "NodeLockRenewed"; data: { branch_id: string; node_uuid_path: string; fencing_token: number; expires_at_epoch_ms: number } } | { event: "NodeLockReleased"; data: { branch_id: string; node_uuid_path: string; fencing_token: number } } | { event: "NodeLockExpired"; data: { branch_id: string; node_uuid_path: string; fencing_token: number } } | { event: "AssetProcessingCompleted"; data: { org_id: string; branch_id: string; asset_version_id: string; artifact_type: ArtifactType; storage_key: string; sha256_hash: string } } | { event: "BranchUpdated"; data: { branch_id: string; head_snapshot_id: string | null; review_status: ReviewStatus; is_release_locked: boolean } } | { event: "MergeStatusChanged"; data: { branch_id: string; merge_request_id: string; status: MergeStatus; conflict_count: number } } | { event: "ReviewNotification"; data: { branch_id: string; annotation_id: string; severity: AnnotationSeverity; summary: string } };
+export type WsEvent = { event: "UserJoined"; data: { branch_id: string; user_id: string; session_id: string; display_name: string } } | { event: "UserLeft"; data: { branch_id: string; user_id: string; session_id: string } } | { event: "CursorMovement"; data: { branch_id: string; user_id: string; session_id: string; position: Vec3; target: Vec3 } } | { event: "CrdtUpdate"; data: { branch_id: string; client_op_id: string; payload_hash: string; update_bytes: string; lock_proofs: NodeLockProof[] } } | { event: "NodeLockAcquired"; data: { branch_id: string; node_uuid_path: string; holder_user_id: string; holder_session_id: string; acquire_request_id: string; fencing_token: number; expires_at_epoch_ms: number } } | { event: "NodeLockRenewed"; data: { branch_id: string; node_uuid_path: string; fencing_token: number; expires_at_epoch_ms: number } } | { event: "NodeLockReleased"; data: { branch_id: string; node_uuid_path: string; fencing_token: number } } | { event: "NodeLockExpired"; data: { branch_id: string; node_uuid_path: string; fencing_token: number } } | { event: "AssetProcessingCompleted"; data: { org_id: string; branch_id: string; asset_version_id: string; artifact_type: ArtifactType; storage_key: string; sha256_hash: string } } | { event: "BranchUpdated"; data: { branch_id: string; head_snapshot_id: string | null; review_status: ReviewStatus; is_release_locked: boolean } } | { event: "MergeStatusChanged"; data: { branch_id: string; merge_request_id: string; status: MergeStatus; conflict_count: number } } | { event: "ReviewNotification"; data: { branch_id: string; annotation_id: string; severity: AnnotationSeverity; summary: string } };
 

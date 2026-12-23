@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::var("SYNC_SERVER_BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
 
     let db = build_app_pool(&app_db_url, 20).await?;
-    let redis_client = redis::Client::open(redis_url)?;
+    let redis_client = redis::Client::open(redis_url.as_str())?;
     let redis_conn = redis::aio::ConnectionManager::new(redis_client).await?;
     let s3 = S3Client::from_env()?;
 
@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let auth = AuthService::from_env(redis_conn.clone())?;
-    let ws_hub = WsHub::new(redis_conn);
+    let ws_hub = WsHub::new_with_pubsub(redis_conn, redis_url);
 
     let app = build_router(AppState {
         db,

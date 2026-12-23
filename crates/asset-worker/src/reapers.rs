@@ -8,6 +8,7 @@ use crate::error::WorkerError;
 use crate::s3::WorkerS3Client;
 use crate::worker::begin_worker_org_tx;
 use base64::Engine;
+use ed25519_dalek::pkcs8::DecodePrivateKey;
 use ed25519_dalek::{Signer, SigningKey};
 use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
@@ -19,6 +20,76 @@ use uuid::Uuid;
 pub const LOCK_REAPER_INTERVAL_SECONDS: u64 = 3;
 pub const OUTBOX_RELAY_INTERVAL_MS: u64 = 1000;
 pub const AUDIT_CHECKPOINT_INTERVAL_SECONDS: u64 = 15 * 60;
+
+fn is_production_env() -> bool {
+    for var in ["TESSERA_ENV", "APP_ENV", "RUST_ENV"] {
+        if let Ok(val) = std::env::var(var) {
+            let norm = val.trim().to_ascii_lowercase();
+            if norm == "production" || norm == "prod" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Parses an Ed25519 private key from PKCS#8 PEM (supports literal `\n`) or a 64-char hex seed.
+pub fn parse_ed25519_private_key(raw: &str) -> Result<SigningKey, WorkerError> {
+    let normalized = raw.trim().replace("\\n", "\n");
+    if normalized.contains("BEGIN") {
+        let b64: String = normalized
+            .lines()
+            .filter(|line| {
+                let l = line.trim();
+                !l.is_empty() && !l.starts_with("-----")
+            })
+            .map(str::trim)
+            .collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| WorkerError::Internal(format!("invalid WORM Ed25519 PEM base64: {e}")))?;
+        return SigningKey::from_pkcs8_der(&der)
+            .map_err(|e| WorkerError::Internal(format!("invalid WORM Ed25519 PKCS#8 DER: {e}")));
+    }
+
+    let seed = hex::decode(normalized).map_err(|e| {
+        WorkerError::Internal(format!("invalid WORM_CHECKPOINT_ED25519_PRIVATE_KEY_PEM: {e}"))
+    })?;
+    let arr: [u8; 32] = seed.try_into().map_err(|_| {
+        WorkerError::Internal(
+            "WORM_CHECKPOINT_ED25519_PRIVATE_KEY_PEM must be PKCS#8 PEM or 64-char hex seed".into(),
+        )
+    })?;
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+/// Resolves the persistent Ed25519 signing key for WORM Merkle checkpoint anchoring.
+/// Fails fast in production when missing; derives a deterministic dev key otherwise.
+pub fn load_worm_signing_key_from_values(
+    is_prod: bool,
+    key_raw: Option<&str>,
+) -> Result<SigningKey, WorkerError> {
+    match key_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_ed25519_private_key(raw),
+        None if is_prod => Err(WorkerError::Internal(
+            "WORM_CHECKPOINT_ED25519_PRIVATE_KEY_PEM must be set in production".into(),
+        )),
+        None => {
+            tracing::warn!(
+                "WORM_CHECKPOINT_ED25519_PRIVATE_KEY_PEM not set; using deterministic dev Ed25519 signing key (set env var in production)"
+            );
+            let seed: [u8; 32] =
+                Sha256::digest(b"tessera-v3.1-dev-worm-checkpoint-ed25519-key").into();
+            Ok(SigningKey::from_bytes(&seed))
+        }
+    }
+}
+
+/// Loads the WORM checkpoint Ed25519 signing key from environment variables.
+pub fn load_worm_signing_key_from_env() -> Result<SigningKey, WorkerError> {
+    let raw = std::env::var("WORM_CHECKPOINT_ED25519_PRIVATE_KEY_PEM").ok();
+    load_worm_signing_key_from_values(is_production_env(), raw.as_deref())
+}
 
 /// Computes a binary SHA-256 Merkle Root hex digest over ordered hex leaf hashes.
 pub fn compute_merkle_root_hex(leaves: &[String]) -> String {
@@ -261,4 +332,45 @@ pub async fn run_audit_checkpointer_once(
     }
 
     Ok(created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::pkcs8::EncodePrivateKey;
+
+    #[test]
+    fn worm_signing_key_fails_fast_in_production_when_missing() {
+        assert!(load_worm_signing_key_from_values(true, None).is_err());
+        assert!(load_worm_signing_key_from_values(true, Some("   ")).is_err());
+    }
+
+    #[test]
+    fn worm_signing_key_parses_pkcs8_pem_and_hex_and_uses_deterministic_dev_fallback() {
+        let k1 = load_worm_signing_key_from_values(false, None).expect("dev fallback 1");
+        let k2 = load_worm_signing_key_from_values(false, None).expect("dev fallback 2");
+        assert_eq!(k1.to_bytes(), k2.to_bytes());
+
+        let seed = [0x24u8; 32];
+        let expected = SigningKey::from_bytes(&seed);
+        let hex_seed = hex::encode(seed);
+        assert_eq!(
+            load_worm_signing_key_from_values(true, Some(&hex_seed))
+                .unwrap()
+                .to_bytes(),
+            expected.to_bytes()
+        );
+
+        let der = expected.to_pkcs8_der().expect("encode pkcs8 der");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        let escaped_pem = format!(
+            "-----BEGIN PRIVATE KEY-----\\n{b64}\\n-----END PRIVATE KEY-----"
+        );
+        assert_eq!(
+            load_worm_signing_key_from_values(true, Some(&escaped_pem))
+                .unwrap()
+                .to_bytes(),
+            expected.to_bytes()
+        );
+    }
 }

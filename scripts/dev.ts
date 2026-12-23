@@ -64,6 +64,7 @@ function buildSyncServerEnv(): NodeJS.ProcessEnv {
     ...pickOptionalEnv([
       "JWT_ED25519_PRIVATE_KEY_PEM",
       "TOTP_AES_256_KEY_HEX",
+      "COOKIE_SECURE",
       "MINIO_BUCKET_RAW",
       "MINIO_BUCKET_ARTIFACTS",
       "MINIO_BUCKET_WORM",
@@ -89,6 +90,8 @@ function buildAssetWorkerEnv(): NodeJS.ProcessEnv {
   const env: Record<string, string> = {
     ...pickBaseHostEnv(),
     ...pickOptionalEnv([
+      "WORM_CHECKPOINT_ED25519_PRIVATE_KEY_PEM",
+      "WORM_CHECKPOINT_KEY_ID",
       "MINIO_BUCKET_RAW",
       "MINIO_BUCKET_ARTIFACTS",
       "MINIO_BUCKET_WORM",

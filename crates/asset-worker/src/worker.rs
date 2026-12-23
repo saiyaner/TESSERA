@@ -453,14 +453,46 @@ pub async fn execute_claimed_job(
 
             sqlx::query(
                 "UPDATE asset_versions
-                 SET validation_status = 'VALIDATED',
-                     budget_status = $1::budget_status_enum,
-                     processing_status = 'PROCESSING'
-                 WHERE org_id = $2 AND id = $3",
+                 SET triangle_count        = $1,
+                     vertex_count          = $2,
+                     draw_calls            = $3,
+                     max_texture_dimension = $4,
+                     estimated_vram_mb     = $5,
+                     has_skinning          = $6,
+                     has_morph_targets     = $7,
+                     validation_status     = 'VALIDATED',
+                     budget_status         = $8::budget_status_enum,
+                     processing_status     = 'PROCESSING'
+                 WHERE org_id = $9 AND id = $10",
             )
+            .bind(metrics.triangle_count as i32)
+            .bind(metrics.vertex_count as i32)
+            .bind(metrics.draw_calls as i32)
+            .bind(metrics.max_texture_dimension as i32)
+            .bind(metrics.estimated_vram_mb)
+            .bind(metrics.has_skinning)
+            .bind(metrics.has_morph_targets)
             .bind(budget_status)
             .bind(job.org_id)
             .bind(job.asset_version_id)
+            .execute(&mut *tx)
+            .await?;
+
+            // Automatically promote the validated asset as the branch's active version
+            // when the branch is not release-locked.
+            sqlx::query(
+                "UPDATE scene_branches
+                 SET active_asset_version_id = $1,
+                     updated_at              = NOW()
+                 WHERE org_id = $2
+                   AND scene_id = $3
+                   AND id = $4
+                   AND is_release_locked = FALSE",
+            )
+            .bind(job.asset_version_id)
+            .bind(job.org_id)
+            .bind(job.scene_id)
+            .bind(job.branch_id)
             .execute(&mut *tx)
             .await?;
         }

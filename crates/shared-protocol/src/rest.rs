@@ -281,6 +281,13 @@ pub struct CreateSceneRequest {
     pub budget: TechnicalBudgetSpec,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct UpdateSceneRequest {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub budget: Option<TechnicalBudgetSpec>,
+}
+
 // =============================================================================
 // Domain 6: Branches (`/api/v1/branches`)
 // =============================================================================
@@ -333,6 +340,35 @@ pub struct CreateBranchRequest {
     pub name: String,
     #[tsify(type = "string")]
     pub parent_branch_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct SetActiveAssetVersionRequest {
+    #[tsify(type = "string")]
+    pub asset_version_id: Uuid,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct ActiveNodeLockDto {
+    pub node_uuid_path: String,
+    #[tsify(type = "string")]
+    pub holder_user_id: Uuid,
+    #[tsify(type = "string")]
+    pub holder_session_id: Uuid,
+    pub fencing_token: u64,
+    #[tsify(type = "string")]
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct BranchSnapshotResponse {
+    #[tsify(type = "string")]
+    pub branch_id: Uuid,
+    #[tsify(type = "string | null")]
+    pub head_snapshot_id: Option<Uuid>,
+    pub branch_sequence: u64,
+    pub state_update_b64: String,
+    pub active_locks: Vec<ActiveNodeLockDto>,
 }
 
 // =============================================================================
@@ -688,6 +724,14 @@ pub struct CreateAnnotationRequest {
     pub title: String,
     pub body: String,
     pub severity: AnnotationSeverity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct UpdateAnnotationRequest {
+    pub title: Option<String>,
+    pub body: Option<String>,
+    pub severity: Option<AnnotationSeverity>,
+    pub status: Option<AnnotationStatus>,
 }
 
 // =============================================================================

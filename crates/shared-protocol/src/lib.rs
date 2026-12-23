@@ -55,11 +55,15 @@ pub fn export_typescript_declarations() -> String {
         // 5. Scenes
         rest::SceneDto::DECL,
         rest::CreateSceneRequest::DECL,
+        rest::UpdateSceneRequest::DECL,
         // 6. Branches
         rest::BranchStatus::DECL,
         rest::ReviewStatus::DECL,
         rest::BranchDto::DECL,
         rest::CreateBranchRequest::DECL,
+        rest::SetActiveAssetVersionRequest::DECL,
+        rest::ActiveNodeLockDto::DECL,
+        rest::BranchSnapshotResponse::DECL,
         // 7. Asset Upload Sessions
         rest::UploadStatus::DECL,
         rest::InitiateUploadRequest::DECL,
@@ -94,6 +98,7 @@ pub fn export_typescript_declarations() -> String {
         rest::AnnotationStatus::DECL,
         rest::SpatialAnnotationDto::DECL,
         rest::CreateAnnotationRequest::DECL,
+        rest::UpdateAnnotationRequest::DECL,
         // 12. Comments
         rest::AnnotationCommentDto::DECL,
         rest::CreateCommentRequest::DECL,

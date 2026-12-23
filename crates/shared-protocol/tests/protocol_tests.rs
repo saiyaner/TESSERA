@@ -206,6 +206,14 @@ fn all_12_ws_events_and_replay_serialize_round_trip() {
     assert_eq!(events.len(), 12);
     for event in events {
         let json = serde_json::to_vec(&event).expect("serialize event");
+        if matches!(event, WsEvent::CrdtUpdate { .. }) {
+            let val: serde_json::Value = serde_json::from_slice(&json).unwrap();
+            assert_eq!(
+                val["data"]["update_bytes"].as_str(),
+                Some("AQIDBA=="),
+                "CrdtUpdate.update_bytes must serialize as Base64 string"
+            );
+        }
         let parsed: WsEvent = serde_json::from_slice(&json).expect("deserialize event");
         assert_eq!(parsed, event);
     }
@@ -216,6 +224,12 @@ fn all_12_ws_events_and_replay_serialize_round_trip() {
         last_acked_branch_sequence: 1428,
     };
     let replay_json = serde_json::to_string(&replay).unwrap();
+    let replay_val: serde_json::Value = serde_json::from_str(&replay_json).unwrap();
+    assert_eq!(
+        replay_val["local_state_vector"].as_str(),
+        Some("AAEC"),
+        "ReplayFromSequence.local_state_vector must serialize as Base64 string"
+    );
     let replay_back: ReplayFromSequence = serde_json::from_str(&replay_json).unwrap();
     assert_eq!(replay_back, replay);
 }
@@ -275,6 +289,11 @@ fn rest_contracts_and_tsify_typescript_export_are_non_empty() {
     assert!(ts_bundle.contains("export interface ReleaseGateEvaluationDto"));
     assert!(ts_bundle.contains("export interface AuditLogDto"));
     assert!(ts_bundle.contains("export interface PreFlightAuditReport"));
+    assert!(ts_bundle.contains("export interface ActiveNodeLockDto"));
+    assert!(ts_bundle.contains("export interface BranchSnapshotResponse"));
+    assert!(ts_bundle.contains("export interface UpdateSceneRequest"));
+    assert!(ts_bundle.contains("export interface SetActiveAssetVersionRequest"));
+    assert!(ts_bundle.contains("export interface UpdateAnnotationRequest"));
 
     // Drift guard: apps/web/src/types/protocol.ts must match Tsify output exactly
     let ts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
