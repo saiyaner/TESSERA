@@ -1,0 +1,20 @@
+{
+  "name": "wasm-mesh-kernel",
+  "type": "module",
+  "collaborators": [
+    "TESSERA Engineering"
+  ],
+  "description": "TESSERA Phase 2 client-side Rust WASM editable mesh kernel (Extrude, Inset, Bevel, Catmull-Clark Subdivide, Move Vertices).",
+  "version": "0.1.0",
+  "license": "PROPRIETARY",
+  "files": [
+    "wasm_mesh_kernel_bg.wasm",
+    "wasm_mesh_kernel.js",
+    "wasm_mesh_kernel.d.ts"
+  ],
+  "main": "wasm_mesh_kernel.js",
+  "types": "wasm_mesh_kernel.d.ts",
+  "sideEffects": [
+    "./snippets/*"
+  ]
+}
