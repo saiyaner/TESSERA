@@ -368,6 +368,7 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
           }
           set({
             serverAckCursor: snapshot.branch_sequence,
+            remoteCursors: [],
             nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap),
           });
         },

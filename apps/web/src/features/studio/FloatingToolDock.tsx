@@ -122,7 +122,7 @@ export function FloatingToolDock({
   };
 
   return (
-    <div className="pointer-events-none absolute bottom-4 left-1/2 z-20 flex -translate-x-1/2 flex-col items-center gap-2">
+    <div className="pointer-events-none absolute bottom-4 left-1/2 z-20 flex w-full max-w-[calc(100%-24px)] -translate-x-1/2 flex-col items-center gap-2">
       {/* Quick Add Popover (Shift+A) */}
       {quickAddOpen ? (
         <div
@@ -212,14 +212,14 @@ export function FloatingToolDock({
       ) : null}
 
       {/* Main Dock Bar */}
-      <div className="pointer-events-auto flex h-[42px] max-w-[96vw] items-center gap-1 overflow-x-auto rounded-[8px] border border-[#323238] bg-[#161619]/90 px-2 shadow-xl backdrop-blur-md">
+      <div className="pointer-events-auto flex h-[40px] max-w-full items-center gap-0.5 overflow-x-auto rounded-[8px] border border-[#323238] bg-[#161619]/92 px-1.5 shadow-xl backdrop-blur-md">
         {/* Object / Edit Mode Toggle */}
         <button
           type="button"
           title="Toggle Object / Edit Mode (Tab)"
           aria-label="Toggle Edit Mode"
           onClick={onToggleEditMode}
-          className={`inline-flex h-[30px] shrink-0 items-center gap-1 rounded-[4px] border px-2 font-telemetry text-[10px] transition-colors ${
+          className={`inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] border px-1.5 font-telemetry text-[10px] transition-colors ${
             editorMode === "edit"
               ? "border-[#F2542D] bg-[#F2542D] font-semibold text-[#111113]"
               : "border-[#242429] bg-[#111113] text-[#EDEDEC] hover:border-[#F2542D]"
@@ -229,64 +229,64 @@ export function FloatingToolDock({
           <span>{editorMode === "edit" ? "Edit" : "Object"}</span>
         </button>
 
-        <span className="mx-0.5 h-5 w-[1px] shrink-0 bg-[#242429]" />
+        <span className="mx-0.5 h-4 w-[1px] shrink-0 bg-[#242429]" />
 
         {editorMode === "edit" ? (
           <>
             {(
               [
-                { id: "vertex", label: "Vertex", key: "1" },
-                { id: "edge", label: "Edge", key: "2" },
-                { id: "face", label: "Face", key: "3" },
-              ] as Array<{ id: EditSubMode; label: string; key: string }>
+                { id: "vertex", label: "Vtx", title: "Vertex Select (1)", key: "1" },
+                { id: "edge", label: "Edge", title: "Edge Select (2)", key: "2" },
+                { id: "face", label: "Face", title: "Face Select (3)", key: "3" },
+              ] as Array<{ id: EditSubMode; label: string; title: string; key: string }>
             ).map((sub) => (
               <button
                 key={sub.id}
                 type="button"
-                title={`${sub.label} Select (${sub.key})`}
+                title={sub.title}
                 onClick={() => setEditSubMode(sub.id)}
-                className={`inline-flex h-[30px] shrink-0 items-center gap-1 rounded-[4px] px-2 font-telemetry text-[10px] transition-colors ${
+                className={`inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] px-1.5 font-telemetry text-[10px] transition-colors ${
                   editSubMode === sub.id
                     ? "bg-[#1E1E22] text-[#22D3EE] ring-1 ring-[#22D3EE]/60"
                     : "text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
                 }`}
               >
                 <span>{sub.label}</span>
-                <span className="text-[9px] opacity-60">{sub.key}</span>
+                <span className="hidden text-[9px] opacity-60 2xl:inline">{sub.key}</span>
               </button>
             ))}
 
-            <span className="mx-0.5 h-5 w-[1px] shrink-0 bg-[#242429]" />
+            <span className="mx-0.5 h-4 w-[1px] shrink-0 bg-[#242429]" />
 
             <button
               type="button"
               title="Extrude Selected Faces (E)"
               onClick={onQuickExtrude}
-              className="inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
+              className="inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
             >
-              Extrude <span className="text-[#5C5C64]">E</span>
+              Extrude
             </button>
             <button
               type="button"
               title="Inset Selected Faces (I)"
               onClick={onQuickInset}
-              className="inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
+              className="inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
             >
-              Inset <span className="text-[#5C5C64]">I</span>
+              Inset
             </button>
             <button
               type="button"
               title="Bevel Selected Edges (Ctrl/Cmd+B)"
               onClick={onQuickBevel}
-              className="inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
+              className="inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
             >
-              Bevel <span className="text-[#5C5C64]">⌘B</span>
+              Bevel
             </button>
             <button
               type="button"
               title="Catmull-Clark Subdivide"
               onClick={onSubdivide}
-              className="inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
+              className="inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
             >
               <Grid2X2 className="h-3 w-3 text-[#22D3EE]" />
               Subdiv
@@ -303,7 +303,7 @@ export function FloatingToolDock({
                 const v = Number.parseFloat(e.target.value);
                 if (Number.isFinite(v)) setEditToolParam(v);
               }}
-              className="h-[28px] w-[54px] shrink-0 rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 font-telemetry text-[10px] text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+              className="h-[28px] w-[48px] shrink-0 rounded-[4px] border border-[#242429] bg-[#111113] px-1 font-telemetry text-[10px] text-[#EDEDEC] outline-none focus:border-[#F2542D]"
             />
           </>
         ) : (
@@ -317,19 +317,19 @@ export function FloatingToolDock({
                   title={`${label} (${hotkey})`}
                   aria-label={`${label} (${hotkey})`}
                   onClick={() => setActiveTool(tool)}
-                  className={`inline-flex h-[30px] items-center gap-1 rounded-[4px] px-2 text-[11px] transition-colors ${
+                  className={`inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] px-1.5 text-[11px] transition-colors ${
                     active
                       ? "bg-[#F2542D] font-medium text-[#111113]"
                       : "text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
                   }`}
                 >
                   <Icon className="h-3.5 w-3.5" />
-                  <span className="hidden md:inline font-telemetry text-[10px]">{hotkey}</span>
+                  <span className="hidden font-telemetry text-[10px] 2xl:inline">{hotkey}</span>
                 </button>
               );
             })}
 
-            <span className="mx-0.5 h-5 w-[1px] shrink-0 bg-[#242429]" />
+            <span className="mx-0.5 h-4 w-[1px] shrink-0 bg-[#242429]" />
 
             <button
               type="button"
@@ -339,7 +339,7 @@ export function FloatingToolDock({
                 setCsgMenuOpen(false);
                 onQuickAddOpenChange(!quickAddOpen);
               }}
-              className={`inline-flex h-[30px] items-center gap-1 rounded-[4px] border px-2 text-[11px] transition-colors ${
+              className={`inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] border px-1.5 text-[11px] transition-colors ${
                 quickAddOpen
                   ? "border-[#F2542D] bg-[#1E1E22] text-[#EDEDEC]"
                   : "border-[#242429] bg-[#111113] text-[#EDEDEC] hover:border-[#F2542D]"
@@ -357,44 +357,44 @@ export function FloatingToolDock({
                 onQuickAddOpenChange(false);
                 setCsgMenuOpen((v) => !v);
               }}
-              className={`inline-flex h-[30px] items-center gap-1 rounded-[4px] px-2 text-[11px] transition-colors ${
+              className={`inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] px-1.5 text-[11px] transition-colors ${
                 csgMenuOpen
                   ? "bg-[#1E1E22] text-[#22D3EE]"
                   : "text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
               }`}
             >
               <Combine className="h-3.5 w-3.5" />
-              <span className="hidden lg:inline">CSG</span>
+              <span className="hidden xl:inline">CSG</span>
             </button>
 
-            <span className="mx-0.5 h-5 w-[1px] shrink-0 bg-[#242429]" />
+            <span className="mx-0.5 h-4 w-[1px] shrink-0 bg-[#242429]" />
 
             <button
               type="button"
               title="Toggle Grid & Angle Snap"
               onClick={() => setSnapEnabled(!snapEnabled)}
-              className={`inline-flex h-[30px] items-center gap-1 rounded-[4px] px-2 font-telemetry text-[10px] transition-colors ${
+              className={`inline-flex h-[28px] shrink-0 items-center gap-1 rounded-[4px] px-1.5 font-telemetry text-[10px] transition-colors ${
                 snapEnabled
                   ? "bg-[#1E1E22] text-[#34D399]"
                   : "text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
               }`}
             >
               <Magnet className="h-3.5 w-3.5" />
-              <span className="hidden md:inline">Snap</span>
+              <span className="hidden 2xl:inline">Snap</span>
             </button>
 
             <button
               type="button"
               title="Toggle World / Local Transform Space"
               onClick={() => setTransformSpace(transformSpace === "world" ? "local" : "world")}
-              className="inline-flex h-[30px] items-center rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-[10px] uppercase text-[#9898A0] hover:text-[#EDEDEC]"
+              className="inline-flex h-[28px] shrink-0 items-center rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 font-telemetry text-[10px] uppercase text-[#9898A0] hover:text-[#EDEDEC]"
             >
-              {transformSpace}
+              {transformSpace === "world" ? "WLD" : "LCL"}
             </button>
           </>
         )}
 
-        <span className="mx-0.5 h-5 w-[1px] shrink-0 bg-[#242429]" />
+        <span className="mx-0.5 h-4 w-[1px] shrink-0 bg-[#242429]" />
 
         {/* Undo / Redo */}
         <button
@@ -403,7 +403,7 @@ export function FloatingToolDock({
           aria-label="Undo"
           disabled={!canUndo}
           onClick={undo}
-          className="inline-flex h-[30px] w-[28px] shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC] disabled:opacity-30"
+          className="inline-flex h-[28px] w-[26px] shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC] disabled:opacity-30"
         >
           <Undo2 className="h-3.5 w-3.5" />
         </button>
@@ -413,19 +413,19 @@ export function FloatingToolDock({
           aria-label="Redo"
           disabled={!canRedo}
           onClick={redo}
-          className="inline-flex h-[30px] w-[28px] shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC] disabled:opacity-30"
+          className="inline-flex h-[28px] w-[26px] shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC] disabled:opacity-30"
         >
           <Redo2 className="h-3.5 w-3.5" />
         </button>
 
-        <span className="mx-0.5 h-5 w-[1px] shrink-0 bg-[#242429]" />
+        <span className="mx-0.5 h-4 w-[1px] shrink-0 bg-[#242429]" />
 
         {/* Shading Mode Selector */}
         <select
           aria-label="Shading Mode"
           value={shadingMode}
           onChange={(e) => setShadingMode(e.target.value as ShadingMode)}
-          className="h-[28px] shrink-0 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-[11px] text-[#EDEDEC] outline-none"
+          className="h-[28px] shrink-0 rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 font-telemetry text-[10px] text-[#EDEDEC] outline-none"
         >
           {SHADING_MODES.map((sm) => (
             <option key={sm} value={sm} className="bg-[#161619] text-[#EDEDEC]">
@@ -434,9 +434,9 @@ export function FloatingToolDock({
           ))}
         </select>
 
-        <span className="mx-0.5 h-5 w-[1px] shrink-0 bg-[#242429]" />
+        <span className="mx-0.5 h-4 w-[1px] shrink-0 bg-[#242429]" />
 
-        <PrimaryButton onClick={onDropPin} className="h-[28px] shrink-0 px-2.5 text-[11px]">
+        <PrimaryButton onClick={onDropPin} className="h-[28px] shrink-0 px-2 text-[11px]">
           <MapPin className="h-3 w-3" />
           Drop Pin
         </PrimaryButton>

@@ -88,7 +88,6 @@ export function EnvironmentRig({
 
   useEffect(() => {
     const pmrem = new THREE.PMREMGenerator(gl);
-    pmrem.compileEquirectangularShader();
     const roomEnv = new RoomEnvironment();
     const renderTarget = pmrem.fromScene(roomEnv, 0.04);
     const prevEnv = scene.environment;

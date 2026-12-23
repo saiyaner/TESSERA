@@ -413,6 +413,7 @@ function SceneInner({
   onDragEnd,
   onPointerMove3D,
   onStatsChange,
+  onFirstFrame,
 }: {
   nodes: SceneGraphNode[];
   selectedNodeId: string;
@@ -446,15 +447,29 @@ function SceneInner({
   onDragEnd?: () => void;
   onPointerMove3D?: (position: [number, number, number]) => void;
   onStatsChange?: (stats: LiveViewportStats) => void;
+  onFirstFrame?: () => void;
 }) {
   const { gl, invalidate } = useThree();
   const exportRootRef = useRef<THREE.Group | null>(null);
   const [glbLoadSeq, setGlbLoadSeq] = useState(0);
+  const [meshEvalSeq, setMeshEvalSeq] = useState(0);
+  const firstFrameRef = useRef(false);
+  const onFirstFrameRef = useRef(onFirstFrame);
+  onFirstFrameRef.current = onFirstFrame;
+
+  useFrame(() => {
+    if (!firstFrameRef.current) {
+      firstFrameRef.current = true;
+      onFirstFrameRef.current?.();
+    }
+  });
 
   useEffect(() => {
     installBvhAcceleration();
     studioSceneRegistry.setInvalidateFn(invalidate);
+    const raf = window.requestAnimationFrame(() => invalidate());
     return () => {
+      window.cancelAnimationFrame(raf);
       studioSceneRegistry.setInvalidateFn(null);
     };
   }, [invalidate]);
@@ -477,7 +492,7 @@ function SceneInner({
       onStatsChange(stats);
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [nodes, glbUrl, shadingMode, glbLoadSeq, gl, invalidate, onStatsChange]);
+  }, [nodes, glbUrl, shadingMode, glbLoadSeq, meshEvalSeq, gl, invalidate, onStatsChange]);
 
   return (
     <>
@@ -539,6 +554,7 @@ function SceneInner({
           selectedFaceIds={selectedFaceIds}
           onSelectNode={onSelectNode}
           onSelectEditElement={onSelectEditElement}
+          onGeometryReady={() => setMeshEvalSeq((s) => s + 1)}
           hideSandboxChassis={Boolean(glbUrl)}
         />
       </group>
@@ -617,6 +633,7 @@ export function StudioViewport({
   onRegisterCameraActions,
 }: StudioViewportProps) {
   const [contextLost, setContextLost] = useState(false);
+  const [viewportReady, setViewportReady] = useState(false);
   const [cameraRequest, setCameraRequest] = useState<
     | { kind: "view"; view: CameraPresetView; seq: number }
     | { kind: "focus"; seq: number }
@@ -624,6 +641,10 @@ export function StudioViewport({
   >(null);
   const seqRef = useRef(0);
   const cleanupListenersRef = useRef<(() => void) | null>(null);
+
+  const handleFirstFrame = useCallback(() => {
+    setViewportReady(true);
+  }, []);
 
   const effectiveSelectedIds = selectedNodeIds ?? (selectedNodeId ? [selectedNodeId] : []);
 
@@ -659,7 +680,10 @@ export function StudioViewport({
   }, []);
 
   return (
-    <div className="relative h-full w-full overflow-hidden bg-[#111113]">
+    <div
+      className="relative h-full w-full overflow-hidden bg-[#111113]"
+      data-viewport-ready={viewportReady ? "true" : "false"}
+    >
       <Canvas
         frameloop="demand"
         dpr={[1, 2]}
@@ -729,6 +753,7 @@ export function StudioViewport({
           onDragEnd={onDragEnd}
           onPointerMove3D={onPointerMove3D}
           onStatsChange={onStatsChange}
+          onFirstFrame={handleFirstFrame}
         />
       </Canvas>
 

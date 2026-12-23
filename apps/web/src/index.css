@@ -23,11 +23,35 @@
   #root {
     height: 100%;
     margin: 0;
+    color-scheme: dark;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     font-family: "Geist Sans", "Inter", -apple-system, BlinkMacSystemFont, sans-serif;
     font-size: 13px;
     line-height: 1.45;
+  }
+
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #323238 transparent;
+  }
+
+  *::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background-color: #323238;
+    border-radius: 3px;
+  }
+
+  *::-webkit-scrollbar-thumb:hover {
+    background-color: #5c5c64;
   }
 }
 

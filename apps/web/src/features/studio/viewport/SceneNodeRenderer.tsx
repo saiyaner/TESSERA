@@ -337,6 +337,7 @@ function EditableMeshView({
   selectedFaceIds,
   onSelectNode,
   onSelectEditElement,
+  onGeometryReady,
 }: {
   node: SceneGraphNode;
   shadingMode: ShadingMode;
@@ -347,10 +348,13 @@ function EditableMeshView({
   selectedFaceIds: number[];
   onSelectNode: (shiftKey: boolean) => void;
   onSelectEditElement?: (kind: EditSubMode, id: number, additive?: boolean) => void;
+  onGeometryReady?: () => void;
 }) {
   const { invalidate } = useThree();
   const [meshData, setMeshData] = useState<EvaluatedMeshData | null>(null);
   const [geometry, setGeometry] = useState<THREE.BufferGeometry | null>(null);
+  const onGeometryReadyRef = useRef(onGeometryReady);
+  onGeometryReadyRef.current = onGeometryReady;
 
   const baseSpec = useMemo<PrimitiveSpec>(
     () =>
@@ -382,6 +386,7 @@ function EditableMeshView({
       builtGeom = g;
       setMeshData(data);
       setGeometry(g);
+      onGeometryReadyRef.current?.();
       invalidate();
     });
 
@@ -474,6 +479,7 @@ interface NodeItemProps {
   selectedFaceIds: number[];
   onSelectNode: (id: string, additive?: boolean) => void;
   onSelectEditElement?: (kind: EditSubMode, id: number, additive?: boolean) => void;
+  onGeometryReady?: () => void;
   hideSandboxChassis: boolean;
   isCsgGhost?: boolean;
 }
@@ -491,6 +497,7 @@ function SceneNodeItem({
   selectedFaceIds,
   onSelectNode,
   onSelectEditElement,
+  onGeometryReady,
   hideSandboxChassis,
   isCsgGhost = false,
 }: NodeItemProps) {
@@ -546,6 +553,7 @@ function SceneNodeItem({
           selectedFaceIds={selectedFaceIds}
           onSelectNode={handleSelect}
           onSelectEditElement={onSelectEditElement}
+          onGeometryReady={onGeometryReady}
         />
       ) : node.kind === "primitive" && node.primitive ? (
         <PrimitiveMesh
@@ -625,6 +633,7 @@ function SceneNodeItem({
                 selectedFaceIds={selectedFaceIds}
                 onSelectNode={onSelectNode}
                 onSelectEditElement={onSelectEditElement}
+                onGeometryReady={onGeometryReady}
                 hideSandboxChassis={hideSandboxChassis}
                 isCsgGhost
               />
@@ -645,6 +654,7 @@ function SceneNodeItem({
               selectedFaceIds={selectedFaceIds}
               onSelectNode={onSelectNode}
               onSelectEditElement={onSelectEditElement}
+              onGeometryReady={onGeometryReady}
               hideSandboxChassis={hideSandboxChassis}
               isCsgGhost={isCsgGhost}
             />
@@ -665,6 +675,7 @@ export function SceneNodeRenderer({
   selectedFaceIds = [],
   onSelectNode,
   onSelectEditElement,
+  onGeometryReady,
   hideSandboxChassis = false,
 }: {
   nodes: SceneGraphNode[];
@@ -678,6 +689,7 @@ export function SceneNodeRenderer({
   selectedFaceIds?: number[];
   onSelectNode: (id: string, additive?: boolean) => void;
   onSelectEditElement?: (kind: EditSubMode, id: number, additive?: boolean) => void;
+  onGeometryReady?: () => void;
   hideSandboxChassis?: boolean;
 }) {
   const { rootNodes, childrenByParent } = useMemo(() => {
@@ -712,6 +724,7 @@ export function SceneNodeRenderer({
           selectedFaceIds={selectedFaceIds}
           onSelectNode={onSelectNode}
           onSelectEditElement={onSelectEditElement}
+          onGeometryReady={onGeometryReady}
           hideSandboxChassis={hideSandboxChassis}
         />
       ))}

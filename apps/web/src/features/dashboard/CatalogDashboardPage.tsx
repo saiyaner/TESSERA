@@ -209,13 +209,13 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
             </div>
           </div>
         ) : viewMode === "grid" ? (
-          <div className="grid grid-cols-1 gap-px bg-[#242429] md:grid-cols-2 xl:grid-cols-3">
+          <div className="grid grid-cols-1 gap-3 p-4 md:grid-cols-2 xl:grid-cols-3">
             {filteredScenes.map((scene) => {
               const status = sceneStatuses[scene.id] ?? "WIP";
               return (
                 <div
                   key={scene.id}
-                  className="group flex flex-col justify-between bg-[#161619] transition-colors hover:bg-[#1E1E22]"
+                  className="group flex flex-col justify-between overflow-hidden rounded-[6px] border border-[#242429] bg-[#161619] transition-colors hover:bg-[#1E1E22]"
                 >
                   {/* Clickable Figma-like 3D Scene Preview Thumbnail */}
                   <button
