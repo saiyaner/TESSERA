@@ -50,10 +50,14 @@ function NodeSelectionBox({
   nodeId,
   color,
   opacity,
+  transformKey,
+  sceneVersion,
 }: {
   nodeId: string;
   color: string;
   opacity: number;
+  transformKey: string;
+  sceneVersion: number;
 }) {
   const boxRef = useRef<THREE.LineSegments | null>(null);
   const { invalidate } = useThree();
@@ -61,39 +65,60 @@ function NodeSelectionBox({
   useEffect(() => {
     const helper = boxRef.current;
     if (!helper) return;
-    const targetObj = studioSceneRegistry.getObject(nodeId);
-    if (!targetObj) {
-      helper.visible = false;
-      return;
+
+    let rafId: number | null = null;
+    let retried = false;
+
+    const measureAndUpdate = (): boolean => {
+      const targetObj = studioSceneRegistry.getObject(nodeId);
+      if (!targetObj) {
+        helper.visible = false;
+        return false;
+      }
+
+      const box = new THREE.Box3().setFromObject(targetObj);
+      if (box.isEmpty()) {
+        helper.visible = false;
+        return false;
+      }
+
+      const size = new THREE.Vector3();
+      const center = new THREE.Vector3();
+      box.getSize(size);
+      box.getCenter(center);
+
+      const pad = 0.04;
+      const unitBox = new THREE.BoxGeometry(
+        Math.max(0.08, size.x + pad),
+        Math.max(0.08, size.y + pad),
+        Math.max(0.08, size.z + pad)
+      );
+      const edges = new THREE.EdgesGeometry(unitBox);
+      unitBox.dispose();
+
+      const oldGeom = helper.geometry;
+      helper.geometry = edges;
+      oldGeom.dispose();
+      helper.position.copy(center);
+      helper.visible = true;
+      invalidate();
+      return true;
+    };
+
+    if (!measureAndUpdate() && !retried) {
+      retried = true;
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        measureAndUpdate();
+      });
     }
 
-    const box = new THREE.Box3().setFromObject(targetObj);
-    if (box.isEmpty()) {
-      helper.visible = false;
-      return;
-    }
-
-    const size = new THREE.Vector3();
-    const center = new THREE.Vector3();
-    box.getSize(size);
-    box.getCenter(center);
-
-    const pad = 0.04;
-    const unitBox = new THREE.BoxGeometry(
-      Math.max(0.08, size.x + pad),
-      Math.max(0.08, size.y + pad),
-      Math.max(0.08, size.z + pad)
-    );
-    const edges = new THREE.EdgesGeometry(unitBox);
-    unitBox.dispose();
-
-    const oldGeom = helper.geometry;
-    helper.geometry = edges;
-    oldGeom.dispose();
-    helper.position.copy(center);
-    helper.visible = true;
-    invalidate();
-  });
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [nodeId, transformKey, sceneVersion, invalidate]);
 
   useEffect(() => {
     const helper = boxRef.current;
@@ -110,18 +135,26 @@ function NodeSelectionBox({
   );
 }
 
+function buildNodeTransformKey(node: SceneGraphNode | undefined): string {
+  if (!node) return "missing";
+  return `${node.transform.join(",")}|${node.visible}|${node.meshOps?.length ?? 0}|${JSON.stringify(node.primitive?.params ?? null)}`;
+}
+
 export function CollaboratorOverlay({
   remoteCursors,
   nodes,
   selectedNodeIds,
+  sceneVersion = 0,
 }: {
   remoteCursors: RemoteCursor[];
   nodes: SceneGraphNode[];
   selectedNodeIds: string[];
+  sceneVersion?: number;
 }) {
+  const nodesById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
   const lockedNodes = nodes.filter((n) => n.visible && n.lockedBy !== null);
   const selectedVisibleIds = selectedNodeIds.filter((id) => {
-    const n = nodes.find((item) => item.id === id);
+    const n = nodesById.get(id);
     return Boolean(n && n.visible);
   });
 
@@ -137,11 +170,20 @@ export function CollaboratorOverlay({
           nodeId={node.id}
           color={node.lockedBy?.color ?? "#22D3EE"}
           opacity={0.75}
+          transformKey={buildNodeTransformKey(node)}
+          sceneVersion={sceneVersion}
         />
       ))}
 
       {selectedVisibleIds.map((id) => (
-        <NodeSelectionBox key={`sel-${id}`} nodeId={id} color="#F2542D" opacity={0.9} />
+        <NodeSelectionBox
+          key={`sel-${id}`}
+          nodeId={id}
+          color="#F2542D"
+          opacity={0.9}
+          transformKey={buildNodeTransformKey(nodesById.get(id))}
+          sceneVersion={sceneVersion}
+        />
       ))}
     </group>
   );

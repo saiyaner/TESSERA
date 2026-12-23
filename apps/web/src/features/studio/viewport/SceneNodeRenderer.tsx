@@ -211,12 +211,14 @@ function PrimitiveMesh({
   shadingMode,
   isGhost = false,
   onClick,
+  onGeometryReady,
 }: {
   spec: PrimitiveSpec;
   material: MaterialSpec | null;
   shadingMode: ShadingMode;
   isGhost?: boolean;
   onClick: (shiftKey: boolean) => void;
+  onGeometryReady?: () => void;
 }) {
   const { invalidate } = useThree();
   const effectiveSpec = useMemo(
@@ -225,10 +227,13 @@ function PrimitiveMesh({
   );
   const specKey = useMemo(() => geometryCacheKey(effectiveSpec), [effectiveSpec]);
   const [geometry, setGeometry] = useState<THREE.BufferGeometry | null>(null);
+  const onGeometryReadyRef = useRef(onGeometryReady);
+  onGeometryReadyRef.current = onGeometryReady;
 
   useEffect(() => {
     const acquired = studioSceneRegistry.acquireGeometry(effectiveSpec);
     setGeometry(acquired);
+    onGeometryReadyRef.current?.();
     invalidate();
     return () => {
       studioSceneRegistry.releaseGeometry(effectiveSpec);
@@ -562,6 +567,7 @@ function SceneNodeItem({
           shadingMode={shadingMode}
           isGhost={isCsgGhost}
           onClick={handleSelect}
+          onGeometryReady={onGeometryReady}
         />
       ) : null}
 

@@ -1,5 +1,13 @@
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Component,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
 import * as THREE from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
@@ -22,7 +30,10 @@ import {
 import type { SpatialAnnotationDto } from "../../../types/protocol";
 import { CollaboratorOverlay } from "./CollaboratorOverlay";
 import { EDIT_SUB_ANCHOR_ID } from "./EditModeOverlay";
-import { EnvironmentRig } from "./EnvironmentRig";
+import {
+  EnvironmentRig,
+  invalidateRoomEnvironmentPmrem,
+} from "./EnvironmentRig";
 import { LoadedGlbModel, SceneNodeRenderer } from "./SceneNodeRenderer";
 import { installBvhAcceleration, studioSceneRegistry } from "./SceneRegistry";
 import { ViewCubeGizmo, type CameraPresetView } from "./ViewCubeGizmo";
@@ -69,6 +80,55 @@ export interface StudioViewportProps {
   tintAccent?: string;
 }
 
+export const STUDIO_VIEWPORT_DPR: [number, number] = [1, 1.5];
+
+export const STUDIO_VIEWPORT_GL_OPTIONS = {
+  antialias: true,
+  powerPreference: "default" as const,
+  toneMapping: THREE.ACESFilmicToneMapping,
+};
+
+class ViewportErrorBoundary extends Component<
+  { children: ReactNode },
+  { hasError: boolean; message: string }
+> {
+  state = { hasError: false, message: "" };
+
+  static getDerivedStateFromError(error: Error): { hasError: boolean; message: string } {
+    return {
+      hasError: true,
+      message: error.message || "Gagal menginisialisasi konteks WebGL.",
+    };
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    // Error is rendered inside fallback card for user recovery.
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="flex h-full w-full flex-col items-center justify-center bg-[#111113] p-6 text-center">
+          <div className="text-[14px] font-semibold text-[#EDEDEC]">
+            WebGL Viewport Unavailable
+          </div>
+          <p className="mt-1 max-w-xs text-[12px] text-[#9898A0]">
+            {this.state.message}
+          </p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="mt-4 rounded-[4px] bg-[#F2542D] px-3 py-1.5 text-[12px] font-medium text-[#111113] hover:bg-[#D9431F]"
+          >
+            Reload Viewport
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 interface CameraGoal {
   position: THREE.Vector3;
   target: THREE.Vector3;
@@ -99,6 +159,8 @@ function StableControlsRig({
   snapEnabled,
   gridSnapSize,
   angleSnapDeg,
+  editSelectionCount,
+  sceneVersion,
   remoteCursors,
   followUserId,
   cameraRequest,
@@ -116,6 +178,8 @@ function StableControlsRig({
   snapEnabled: boolean;
   gridSnapSize: number;
   angleSnapDeg: number;
+  editSelectionCount: number;
+  sceneVersion: number;
   remoteCursors: RemoteCursor[];
   followUserId: string | null;
   cameraRequest: { kind: "view"; view: CameraPresetView; seq: number } | { kind: "focus"; seq: number } | null;
@@ -262,51 +326,81 @@ function StableControlsRig({
     const tc = transformRef.current;
     if (!tc) return;
 
-    if (editorMode === "edit") {
-      const subAnchor = studioSceneRegistry.getObject(EDIT_SUB_ANCHOR_ID);
-      if (activeTool === "translate" && subAnchor && onCommitSubObjectMove) {
-        tc.setMode("translate");
-        tc.setSpace(transformSpace);
-        tc.showX = activeGizmoAxis === null || activeGizmoAxis === "X";
-        tc.showY = activeGizmoAxis === null || activeGizmoAxis === "Y";
-        tc.showZ = activeGizmoAxis === null || activeGizmoAxis === "Z";
-        tc.setTranslationSnap(snapEnabled ? gridSnapSize : null);
-        if (tc.object !== subAnchor) {
-          tc.attach(subAnchor);
+    let rafId: number | null = null;
+
+    const syncAttachment = (allowRetry: boolean) => {
+      if (editorMode === "edit") {
+        const subAnchor = studioSceneRegistry.getObject(EDIT_SUB_ANCHOR_ID);
+        if (activeTool === "translate" && subAnchor && onCommitSubObjectMove) {
+          tc.setMode("translate");
+          tc.setSpace(transformSpace);
+          tc.showX = activeGizmoAxis === null || activeGizmoAxis === "X";
+          tc.showY = activeGizmoAxis === null || activeGizmoAxis === "Y";
+          tc.showZ = activeGizmoAxis === null || activeGizmoAxis === "Z";
+          tc.setTranslationSnap(snapEnabled ? gridSnapSize : null);
+          if (tc.object !== subAnchor) {
+            tc.attach(subAnchor);
+          }
+        } else {
+          tc.detach();
         }
-      } else {
+        invalidate();
+        return;
+      }
+
+      if (activeTool === "select" || !selectedNodeId || !hasTransformCallback) {
         tc.detach();
+        invalidate();
+        return;
+      }
+
+      const targetObj = studioSceneRegistry.getObject(selectedNodeId);
+      if (!targetObj) {
+        tc.detach();
+        if (allowRetry) {
+          rafId = window.requestAnimationFrame(() => {
+            rafId = null;
+            syncAttachment(false);
+          });
+        }
+        return;
+      }
+
+      tc.setMode(activeTool);
+      tc.setSpace(transformSpace);
+      tc.showX = activeGizmoAxis === null || activeGizmoAxis === "X";
+      tc.showY = activeGizmoAxis === null || activeGizmoAxis === "Y";
+      tc.showZ = activeGizmoAxis === null || activeGizmoAxis === "Z";
+      tc.setTranslationSnap(snapEnabled ? gridSnapSize : null);
+      tc.setRotationSnap(snapEnabled ? THREE.MathUtils.degToRad(angleSnapDeg) : null);
+      tc.setScaleSnap(snapEnabled ? 0.1 : null);
+      if (tc.object !== targetObj) {
+        tc.attach(targetObj);
       }
       invalidate();
-      return;
-    }
+    };
 
-    if (activeTool === "select" || !selectedNodeId || !hasTransformCallback) {
-      tc.detach();
-      invalidate();
-      return;
-    }
-
-    const targetObj = studioSceneRegistry.getObject(selectedNodeId);
-    if (!targetObj) {
-      tc.detach();
-      invalidate();
-      return;
-    }
-
-    tc.setMode(activeTool);
-    tc.setSpace(transformSpace);
-    tc.showX = activeGizmoAxis === null || activeGizmoAxis === "X";
-    tc.showY = activeGizmoAxis === null || activeGizmoAxis === "Y";
-    tc.showZ = activeGizmoAxis === null || activeGizmoAxis === "Z";
-    tc.setTranslationSnap(snapEnabled ? gridSnapSize : null);
-    tc.setRotationSnap(snapEnabled ? THREE.MathUtils.degToRad(angleSnapDeg) : null);
-    tc.setScaleSnap(snapEnabled ? 0.1 : null);
-    if (tc.object !== targetObj) {
-      tc.attach(targetObj);
-    }
-    invalidate();
-  });
+    syncAttachment(true);
+    return () => {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+    };
+  }, [
+    selectedNodeId,
+    activeTool,
+    transformSpace,
+    editorMode,
+    activeGizmoAxis,
+    snapEnabled,
+    gridSnapSize,
+    angleSnapDeg,
+    hasTransformCallback,
+    onCommitSubObjectMove,
+    editSelectionCount,
+    sceneVersion,
+    invalidate,
+  ]);
 
   // Handle ViewCube presets and Focus (F) requests
   useEffect(() => {
@@ -507,6 +601,10 @@ function SceneInner({
         snapEnabled={snapEnabled}
         gridSnapSize={gridSnapSize}
         angleSnapDeg={angleSnapDeg}
+        editSelectionCount={
+          selectedVertexIds.length + selectedEdgeIds.length + selectedFaceIds.length
+        }
+        sceneVersion={glbLoadSeq + meshEvalSeq}
         remoteCursors={remoteCursors}
         followUserId={followUserId}
         cameraRequest={cameraRequest}
@@ -564,6 +662,7 @@ function SceneInner({
         remoteCursors={remoteCursors}
         nodes={nodes}
         selectedNodeIds={selectedNodeIds}
+        sceneVersion={glbLoadSeq + meshEvalSeq}
       />
 
       {/* Spatial Annotation Pins */}
@@ -684,78 +783,77 @@ export function StudioViewport({
       className="relative h-full w-full overflow-hidden bg-[#111113]"
       data-viewport-ready={viewportReady ? "true" : "false"}
     >
-      <Canvas
-        frameloop="demand"
-        dpr={[1, 2]}
-        shadows
-        camera={{ position: [4.0, 2.6, 4.4], fov: 42, near: 0.1, far: 120 }}
-        gl={{
-          antialias: true,
-          powerPreference: "high-performance",
-          toneMapping: THREE.ACESFilmicToneMapping,
-        }}
-        onPointerMissed={() => {
-          if (editorMode === "edit") {
-            onClearEditSelection?.();
-          } else {
-            onSelectNode?.("", false);
-          }
-        }}
-        onCreated={({ gl }) => {
-          cleanupListenersRef.current?.();
-          const canvas = gl.domElement;
-          const onLost = (e: Event) => {
-            e.preventDefault();
-            setContextLost(true);
-          };
-          const onRestored = () => {
-            setContextLost(false);
-            studioSceneRegistry.requestRender();
-          };
-          canvas.addEventListener("webglcontextlost", onLost);
-          canvas.addEventListener("webglcontextrestored", onRestored);
-          cleanupListenersRef.current = () => {
-            canvas.removeEventListener("webglcontextlost", onLost);
-            canvas.removeEventListener("webglcontextrestored", onRestored);
-          };
-        }}
-      >
-        <SceneInner
-          nodes={nodes}
-          selectedNodeId={selectedNodeId}
-          selectedNodeIds={effectiveSelectedIds}
-          shadingMode={shadingMode}
-          activeGizmoAxis={activeGizmoAxis}
-          activeTool={activeTool}
-          transformSpace={transformSpace}
-          editorMode={editorMode}
-          editSubMode={editSubMode}
-          selectedVertexIds={selectedVertexIds}
-          selectedEdgeIds={selectedEdgeIds}
-          selectedFaceIds={selectedFaceIds}
-          snapEnabled={snapEnabled}
-          gridSnapSize={gridSnapSize}
-          angleSnapDeg={angleSnapDeg}
-          environment={environment}
-          glbUrl={glbUrl}
-          remoteCursors={remoteCursors}
-          followUserId={followUserId}
-          annotations={annotations}
-          activePinId={activePinId}
-          cameraRequest={cameraRequest}
-          onSelectNode={handleSelectNode}
-          onSelectEditElement={onSelectEditElement}
-          onCommitSubObjectMove={onCommitSubObjectMove}
-          onSelectPin={onSelectPin}
-          onTransformNode={onTransformNode}
-          onTransformNodeFull={onTransformNodeFull}
-          onDragStart={onDragStart}
-          onDragEnd={onDragEnd}
-          onPointerMove3D={onPointerMove3D}
-          onStatsChange={onStatsChange}
-          onFirstFrame={handleFirstFrame}
-        />
-      </Canvas>
+      <ViewportErrorBoundary>
+        <Canvas
+          frameloop="demand"
+          dpr={STUDIO_VIEWPORT_DPR}
+          shadows
+          camera={{ position: [4.0, 2.6, 4.4], fov: 42, near: 0.1, far: 120 }}
+          gl={STUDIO_VIEWPORT_GL_OPTIONS}
+          onPointerMissed={() => {
+            if (editorMode === "edit") {
+              onClearEditSelection?.();
+            } else {
+              onSelectNode?.("", false);
+            }
+          }}
+          onCreated={({ gl }) => {
+            cleanupListenersRef.current?.();
+            const canvas = gl.domElement;
+            const onLost = (e: Event) => {
+              e.preventDefault();
+              invalidateRoomEnvironmentPmrem(gl);
+              setContextLost(true);
+            };
+            const onRestored = () => {
+              setContextLost(false);
+              studioSceneRegistry.requestRender();
+            };
+            canvas.addEventListener("webglcontextlost", onLost);
+            canvas.addEventListener("webglcontextrestored", onRestored);
+            cleanupListenersRef.current = () => {
+              canvas.removeEventListener("webglcontextlost", onLost);
+              canvas.removeEventListener("webglcontextrestored", onRestored);
+            };
+          }}
+        >
+          <SceneInner
+            nodes={nodes}
+            selectedNodeId={selectedNodeId}
+            selectedNodeIds={effectiveSelectedIds}
+            shadingMode={shadingMode}
+            activeGizmoAxis={activeGizmoAxis}
+            activeTool={activeTool}
+            transformSpace={transformSpace}
+            editorMode={editorMode}
+            editSubMode={editSubMode}
+            selectedVertexIds={selectedVertexIds}
+            selectedEdgeIds={selectedEdgeIds}
+            selectedFaceIds={selectedFaceIds}
+            snapEnabled={snapEnabled}
+            gridSnapSize={gridSnapSize}
+            angleSnapDeg={angleSnapDeg}
+            environment={environment}
+            glbUrl={glbUrl}
+            remoteCursors={remoteCursors}
+            followUserId={followUserId}
+            annotations={annotations}
+            activePinId={activePinId}
+            cameraRequest={cameraRequest}
+            onSelectNode={handleSelectNode}
+            onSelectEditElement={onSelectEditElement}
+            onCommitSubObjectMove={onCommitSubObjectMove}
+            onSelectPin={onSelectPin}
+            onTransformNode={onTransformNode}
+            onTransformNodeFull={onTransformNodeFull}
+            onDragStart={onDragStart}
+            onDragEnd={onDragEnd}
+            onPointerMove3D={onPointerMove3D}
+            onStatsChange={onStatsChange}
+            onFirstFrame={handleFirstFrame}
+          />
+        </Canvas>
+      </ViewportErrorBoundary>
 
       {showViewCube ? (
         <div className="pointer-events-none absolute top-3 right-3 z-20">

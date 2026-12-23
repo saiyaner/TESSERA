@@ -78,6 +78,69 @@ const ENV_PRESETS: Record<SceneEnvironmentData["preset"], EnvPresetConfig> = {
   },
 };
 
+const PMREM_DISPOSE_DELAY_MS = 200;
+
+interface CachedPmremEntry {
+  target: THREE.WebGLRenderTarget;
+  refs: number;
+  disposeTimer: ReturnType<typeof setTimeout> | null;
+}
+
+const pmremCache = new WeakMap<THREE.WebGLRenderer, CachedPmremEntry>();
+
+export function acquireRoomEnvironmentPmrem(
+  gl: THREE.WebGLRenderer
+): THREE.WebGLRenderTarget {
+  const existing = pmremCache.get(gl);
+  if (existing) {
+    if (existing.disposeTimer !== null) {
+      clearTimeout(existing.disposeTimer);
+      existing.disposeTimer = null;
+    }
+    existing.refs += 1;
+    return existing.target;
+  }
+
+  const pmrem = new THREE.PMREMGenerator(gl);
+  const roomEnv = new RoomEnvironment();
+  const target = pmrem.fromScene(roomEnv, 0.04);
+  roomEnv.dispose();
+  pmrem.dispose();
+
+  pmremCache.set(gl, {
+    target,
+    refs: 1,
+    disposeTimer: null,
+  });
+  return target;
+}
+
+export function releaseRoomEnvironmentPmrem(gl: THREE.WebGLRenderer): void {
+  const existing = pmremCache.get(gl);
+  if (!existing) return;
+  existing.refs = Math.max(0, existing.refs - 1);
+  if (existing.refs === 0 && existing.disposeTimer === null) {
+    existing.disposeTimer = setTimeout(() => {
+      const current = pmremCache.get(gl);
+      if (current === existing && current.refs === 0) {
+        pmremCache.delete(gl);
+        current.target.dispose();
+      }
+    }, PMREM_DISPOSE_DELAY_MS);
+  }
+}
+
+export function invalidateRoomEnvironmentPmrem(gl: THREE.WebGLRenderer): void {
+  const existing = pmremCache.get(gl);
+  if (!existing) return;
+  if (existing.disposeTimer !== null) {
+    clearTimeout(existing.disposeTimer);
+    existing.disposeTimer = null;
+  }
+  pmremCache.delete(gl);
+  existing.target.dispose();
+}
+
 export function EnvironmentRig({
   environment,
 }: {
@@ -87,18 +150,16 @@ export function EnvironmentRig({
   const cfg = ENV_PRESETS[environment.preset] ?? ENV_PRESETS.studio_softbox;
 
   useEffect(() => {
-    const pmrem = new THREE.PMREMGenerator(gl);
-    const roomEnv = new RoomEnvironment();
-    const renderTarget = pmrem.fromScene(roomEnv, 0.04);
+    const renderTarget = acquireRoomEnvironmentPmrem(gl);
     const prevEnv = scene.environment;
     scene.environment = renderTarget.texture;
     invalidate();
 
     return () => {
-      scene.environment = prevEnv;
-      renderTarget.dispose();
-      roomEnv.dispose();
-      pmrem.dispose();
+      if (scene.environment === renderTarget.texture) {
+        scene.environment = prevEnv;
+      }
+      releaseRoomEnvironmentPmrem(gl);
     };
   }, [gl, scene, invalidate]);
 
@@ -119,7 +180,7 @@ export function EnvironmentRig({
         intensity={cfg.keyIntensity}
         color={cfg.keyColor}
         castShadow
-        shadow-mapSize={[2048, 2048]}
+        shadow-mapSize={[1024, 1024]}
         shadow-camera-near={0.5}
         shadow-camera-far={30}
         shadow-camera-left={-8}

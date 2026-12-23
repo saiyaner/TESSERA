@@ -5,12 +5,20 @@ import {
   type PrimitiveType,
 } from "../../../sync/yjsSceneBinding";
 import {
+  invalidateRoomEnvironmentPmrem,
+  releaseRoomEnvironmentPmrem,
+} from "./EnvironmentRig";
+import {
   buildPrimitiveGeometry,
   evaluateCsgGeometry,
   installBvhAcceleration,
   isBvhInstalled,
   StudioSceneRegistry,
 } from "./SceneRegistry";
+import {
+  STUDIO_VIEWPORT_DPR,
+  STUDIO_VIEWPORT_GL_OPTIONS,
+} from "./StudioViewport";
 
 describe("SceneRegistry", () => {
   it("builds all 7 primitives with BVH boundsTree attached", () => {
@@ -156,5 +164,15 @@ describe("SceneRegistry", () => {
     registry.disposeObjectSubtree(root);
     registry.unregisterObject("node/test", nodeObj);
     expect(registry.getObject("node/test")).toBeNull();
+  });
+
+  it("uses hybrid-GPU-safe WebGL defaults and guards PMREM release/invalidation", () => {
+    expect(STUDIO_VIEWPORT_GL_OPTIONS.powerPreference).toBe("default");
+    expect(STUDIO_VIEWPORT_DPR[0]).toBe(1);
+    expect(STUDIO_VIEWPORT_DPR[1]).toBeLessThanOrEqual(1.5);
+
+    const mockRenderer = {} as THREE.WebGLRenderer;
+    expect(() => releaseRoomEnvironmentPmrem(mockRenderer)).not.toThrow();
+    expect(() => invalidateRoomEnvironmentPmrem(mockRenderer)).not.toThrow();
   });
 });
