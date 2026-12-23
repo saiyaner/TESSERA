@@ -2101,6 +2101,7 @@ dependencies = [
 name = "shared-protocol"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "chrono",
  "serde",
  "serde_json",
@@ -3049,6 +3050,17 @@ dependencies = [
  "serde_json",
  "sha2",
  "shared-protocol",
+ "thiserror 2.0.21",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "wasm-mesh-kernel"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde-wasm-bindgen",
+ "serde_json",
  "thiserror 2.0.21",
  "wasm-bindgen",
 ]

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/shared-protocol",
     "crates/wasm-inspector",
+    "crates/wasm-mesh-kernel",
     "crates/sync-server",
     "crates/asset-worker",
 ]

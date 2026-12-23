@@ -8,6 +8,7 @@
     "dev:web": "npm --prefix apps/web run dev",
     "build": "npm --prefix apps/web run build",
     "build:web": "npm --prefix apps/web run build",
+    "build:wasm:mesh": "wasm-pack build crates/wasm-mesh-kernel --target web --out-dir ../../apps/web/src/wasm/mesh-kernel",
     "typecheck": "tsc -p scripts/tsconfig.json --noEmit && npm --prefix apps/web run typecheck",
     "test:web": "npm --prefix apps/web run test",
     "test:e2e": "npm --prefix apps/web run test:e2e"

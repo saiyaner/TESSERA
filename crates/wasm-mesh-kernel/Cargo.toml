@@ -1,0 +1,17 @@
+[package]
+name = "wasm-mesh-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "TESSERA Phase 2 client-side Rust WASM editable mesh kernel (Extrude, Inset, Bevel, Catmull-Clark Subdivide, Move Vertices)."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+wasm-bindgen.workspace = true
+serde-wasm-bindgen.workspace = true
