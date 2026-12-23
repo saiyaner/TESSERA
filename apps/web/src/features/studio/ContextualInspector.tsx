@@ -35,6 +35,7 @@ const PRIMITIVE_PARAM_DEFS: Record<
     { key: "width", label: "Width", min: 0.1, max: 6, step: 0.05 },
     { key: "height", label: "Height", min: 0.1, max: 6, step: 0.05 },
     { key: "depth", label: "Depth", min: 0.1, max: 6, step: 0.05 },
+    { key: "bevel", label: "Bevel", min: 0, max: 0.25, step: 0.01 },
   ],
   sphere: [
     { key: "radius", label: "Radius", min: 0.1, max: 4, step: 0.05 },

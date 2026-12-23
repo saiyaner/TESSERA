@@ -5,6 +5,27 @@ import type { RemoteCursor } from "../../../sandbox/fixtures";
 import type { SceneGraphNode } from "../../../store/useSceneDocStore";
 import { studioSceneRegistry } from "./SceneRegistry";
 
+const OUTLINE_VERT = /* glsl */ `
+  uniform float uThickness;
+  void main() {
+    vec4 wp = modelMatrix * vec4(position, 1.0);
+    float dist = length(cameraPosition - wp.xyz);
+    float scaled = uThickness * clamp(dist * 0.16, 0.55, 1.85);
+    float nLen = length(normal);
+    vec3 dir = nLen > 0.0001 ? normal / nLen : vec3(0.0);
+    vec3 displaced = position + dir * scaled;
+    gl_Position = projectionMatrix * modelViewMatrix * vec4(displaced, 1.0);
+  }
+`;
+
+const OUTLINE_FRAG = /* glsl */ `
+  uniform vec3 uColor;
+  uniform float uOpacity;
+  void main() {
+    gl_FragColor = vec4(uColor, uOpacity);
+  }
+`;
+
 function LerpedCursorMarker({ cursor }: { cursor: RemoteCursor }) {
   const groupRef = useRef<THREE.Group | null>(null);
   const targetVec = useMemo(
@@ -35,104 +56,187 @@ function LerpedCursorMarker({ cursor }: { cursor: RemoteCursor }) {
       userData={{ isStudioHelper: true }}
     >
       <mesh userData={{ isStudioHelper: true }}>
-        <octahedronGeometry args={[0.085, 0]} />
+        <octahedronGeometry args={[0.068, 0]} />
         <meshBasicMaterial color={cursor.color} />
       </mesh>
-      <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.09, 0]} userData={{ isStudioHelper: true }}>
-        <ringGeometry args={[0.11, 0.145, 24]} />
-        <meshBasicMaterial color={cursor.color} transparent opacity={0.65} side={THREE.DoubleSide} />
+      <mesh
+        rotation={[-Math.PI / 2, 0, 0]}
+        position={[0, -0.075, 0]}
+        userData={{ isStudioHelper: true }}
+      >
+        <ringGeometry args={[0.095, 0.125, 24]} />
+        <meshBasicMaterial
+          color={cursor.color}
+          transparent
+          opacity={0.7}
+          side={THREE.DoubleSide}
+        />
       </mesh>
     </group>
   );
 }
 
-function NodeSelectionBox({
+function collectOwnedMeshes(targetObj: THREE.Object3D): THREE.Mesh[] {
+  const directMeshes: THREE.Mesh[] = [];
+  for (const child of targetObj.children) {
+    if (child instanceof THREE.Mesh && child.userData.isStudioHelper !== true && child.geometry) {
+      directMeshes.push(child);
+    }
+  }
+  if (directMeshes.length > 0) return directMeshes;
+
+  const fallback: THREE.Mesh[] = [];
+  targetObj.traverse((child) => {
+    if (child instanceof THREE.Mesh && child.userData.isStudioHelper !== true && child.geometry) {
+      fallback.push(child);
+    }
+  });
+  return fallback;
+}
+
+/**
+ * Blender-style silhouette selection / lock outline using a BackSide normal-extrusion
+ * ShaderMaterial that shares the target mesh's geometry (never disposing shared caches).
+ */
+function NodeSilhouetteOutline({
   nodeId,
   color,
   opacity,
+  thickness,
   transformKey,
   sceneVersion,
 }: {
   nodeId: string;
   color: string;
   opacity: number;
+  thickness: number;
   transformKey: string;
   sceneVersion: number;
 }) {
-  const boxRef = useRef<THREE.LineSegments | null>(null);
+  const containerRef = useRef<THREE.Group | null>(null);
   const { invalidate } = useThree();
 
+  const outlineMaterial = useMemo(
+    () =>
+      new THREE.ShaderMaterial({
+        vertexShader: OUTLINE_VERT,
+        fragmentShader: OUTLINE_FRAG,
+        uniforms: {
+          uColor: { value: new THREE.Color(color) },
+          uOpacity: { value: opacity },
+          uThickness: { value: thickness },
+        },
+        side: THREE.BackSide,
+        depthWrite: false,
+        transparent: true,
+      }),
+    []
+  );
+
   useEffect(() => {
-    const helper = boxRef.current;
-    if (!helper) return;
+    const uColor = outlineMaterial.uniforms.uColor;
+    const uOpacity = outlineMaterial.uniforms.uOpacity;
+    const uThickness = outlineMaterial.uniforms.uThickness;
+    if (uColor) uColor.value.set(color);
+    if (uOpacity) uOpacity.value = opacity;
+    if (uThickness) uThickness.value = thickness;
+    invalidate();
+  }, [outlineMaterial, color, opacity, thickness, invalidate]);
+
+  useEffect(() => {
+    return () => {
+      outlineMaterial.dispose();
+    };
+  }, [outlineMaterial]);
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
 
     let rafId: number | null = null;
-    let retried = false;
+    let lightIndicatorGeom: THREE.BufferGeometry | null = null;
+    let lightIndicatorMat: THREE.LineBasicMaterial | null = null;
 
-    const measureAndUpdate = (): boolean => {
-      const targetObj = studioSceneRegistry.getObject(nodeId);
-      if (!targetObj) {
-        helper.visible = false;
-        return false;
+    const clearContainer = () => {
+      while (container.children.length > 0) {
+        const child = container.children[0];
+        if (child) container.remove(child);
       }
-
-      const box = new THREE.Box3().setFromObject(targetObj);
-      if (box.isEmpty()) {
-        helper.visible = false;
-        return false;
+      if (lightIndicatorGeom) {
+        lightIndicatorGeom.dispose();
+        lightIndicatorGeom = null;
       }
-
-      const size = new THREE.Vector3();
-      const center = new THREE.Vector3();
-      box.getSize(size);
-      box.getCenter(center);
-
-      const pad = 0.04;
-      const unitBox = new THREE.BoxGeometry(
-        Math.max(0.08, size.x + pad),
-        Math.max(0.08, size.y + pad),
-        Math.max(0.08, size.z + pad)
-      );
-      const edges = new THREE.EdgesGeometry(unitBox);
-      unitBox.dispose();
-
-      const oldGeom = helper.geometry;
-      helper.geometry = edges;
-      oldGeom.dispose();
-      helper.position.copy(center);
-      helper.visible = true;
-      invalidate();
-      return true;
+      if (lightIndicatorMat) {
+        lightIndicatorMat.dispose();
+        lightIndicatorMat = null;
+      }
     };
 
-    if (!measureAndUpdate() && !retried) {
-      retried = true;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = null;
-        measureAndUpdate();
-      });
-    }
+    const pos = new THREE.Vector3();
+    const quat = new THREE.Quaternion();
+    const scl = new THREE.Vector3();
+
+    const rebuild = (allowRetry: boolean) => {
+      clearContainer();
+      const targetObj = studioSceneRegistry.getObject(nodeId);
+      if (!targetObj) {
+        if (allowRetry) {
+          rafId = window.requestAnimationFrame(() => {
+            rafId = null;
+            rebuild(false);
+          });
+        }
+        return;
+      }
+
+      targetObj.updateWorldMatrix(true, true);
+      const meshes = collectOwnedMeshes(targetObj);
+
+      if (meshes.length === 0) {
+        // Non-mesh nodes (e.g. light rigs / empty groups): clean diamond indicator
+        const oct = new THREE.OctahedronGeometry(0.18, 0);
+        lightIndicatorGeom = new THREE.EdgesGeometry(oct);
+        oct.dispose();
+        lightIndicatorMat = new THREE.LineBasicMaterial({
+          color,
+          transparent: true,
+          opacity,
+          depthTest: false,
+        });
+        const wire = new THREE.LineSegments(lightIndicatorGeom, lightIndicatorMat);
+        targetObj.getWorldPosition(pos);
+        wire.position.copy(pos);
+        wire.userData.isStudioHelper = true;
+        container.add(wire);
+        invalidate();
+        return;
+      }
+
+      for (const src of meshes) {
+        // Share geometry ref without cloning buffers or disposing on cleanup
+        const outlineMesh = new THREE.Mesh(src.geometry, outlineMaterial);
+        src.matrixWorld.decompose(pos, quat, scl);
+        outlineMesh.position.copy(pos);
+        outlineMesh.quaternion.copy(quat);
+        outlineMesh.scale.copy(scl);
+        outlineMesh.renderOrder = 2;
+        outlineMesh.userData.isStudioHelper = true;
+        container.add(outlineMesh);
+      }
+      invalidate();
+    };
+
+    rebuild(true);
 
     return () => {
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
       }
+      clearContainer();
     };
-  }, [nodeId, transformKey, sceneVersion, invalidate]);
+  }, [nodeId, transformKey, sceneVersion, color, opacity, outlineMaterial, invalidate]);
 
-  useEffect(() => {
-    const helper = boxRef.current;
-    return () => {
-      helper?.geometry.dispose();
-    };
-  }, []);
-
-  return (
-    <lineSegments ref={boxRef} userData={{ isStudioHelper: true }}>
-      <bufferGeometry />
-      <lineBasicMaterial color={color} transparent opacity={opacity} depthTest={false} />
-    </lineSegments>
-  );
+  return <group ref={containerRef} userData={{ isStudioHelper: true }} />;
 }
 
 function buildNodeTransformKey(node: SceneGraphNode | undefined): string {
@@ -165,22 +269,24 @@ export function CollaboratorOverlay({
       ))}
 
       {lockedNodes.map((node) => (
-        <NodeSelectionBox
+        <NodeSilhouetteOutline
           key={`lock-${node.id}`}
           nodeId={node.id}
           color={node.lockedBy?.color ?? "#22D3EE"}
-          opacity={0.75}
+          opacity={0.78}
+          thickness={0.016}
           transformKey={buildNodeTransformKey(node)}
           sceneVersion={sceneVersion}
         />
       ))}
 
       {selectedVisibleIds.map((id) => (
-        <NodeSelectionBox
+        <NodeSilhouetteOutline
           key={`sel-${id}`}
           nodeId={id}
           color="#F2542D"
-          opacity={0.9}
+          opacity={0.95}
+          thickness={0.022}
           transformKey={buildNodeTransformKey(nodesById.get(id))}
           sceneVersion={sceneVersion}
         />

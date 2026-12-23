@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import {
   ADDITION,
   Brush,
@@ -197,16 +198,33 @@ export function buildPrimitiveGeometry(spec: PrimitiveSpec): THREE.BufferGeometr
   let geometry: THREE.BufferGeometry;
 
   switch (spec.type) {
-    case "box":
-      geometry = new THREE.BoxGeometry(
-        posNum(p, "width", 1),
-        posNum(p, "height", 1),
-        posNum(p, "depth", 1),
-        segNum(p, "widthSegments", 1, 1),
-        segNum(p, "heightSegments", 1, 1),
-        segNum(p, "depthSegments", 1, 1)
-      );
+    case "box": {
+      const w = posNum(p, "width", 1);
+      const h = posNum(p, "height", 1);
+      const d = posNum(p, "depth", 1);
+      const bevelRaw = p.bevel ?? 0;
+      if (typeof bevelRaw === "number" && Number.isFinite(bevelRaw) && bevelRaw > 0.001) {
+        const maxBevel = Math.min(w, h, d) * 0.45;
+        const radius = Math.min(bevelRaw, maxBevel);
+        geometry = new RoundedBoxGeometry(
+          w,
+          h,
+          d,
+          segNum(p, "bevelSegments", 3, 1),
+          radius
+        );
+      } else {
+        geometry = new THREE.BoxGeometry(
+          w,
+          h,
+          d,
+          segNum(p, "widthSegments", 1, 1),
+          segNum(p, "heightSegments", 1, 1),
+          segNum(p, "depthSegments", 1, 1)
+        );
+      }
       break;
+    }
     case "sphere":
       geometry = new THREE.SphereGeometry(
         posNum(p, "radius", 0.6),

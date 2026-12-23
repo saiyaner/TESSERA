@@ -13,6 +13,10 @@ import {
 } from "../../../sync/yjsSceneBinding";
 import { EditModeOverlay } from "./EditModeOverlay";
 import {
+  getMaterialTextures,
+  getStudioMatcapTexture,
+} from "./ProceduralTextures";
+import {
   evaluateCsgGeometry,
   geometryCacheKey,
   installBvhAcceleration,
@@ -24,12 +28,25 @@ function applyShadingToObject(root: THREE.Object3D, shadingMode: ShadingMode): v
   const isWire = shadingMode === "Wireframe";
   const isNormals = shadingMode === "Normals";
   const isClay = shadingMode === "Clay";
+  const isMatCap = shadingMode === "MatCap";
 
   root.traverse((obj) => {
     if (!(obj instanceof THREE.Mesh)) return;
+    if (obj.userData.origMaterial && (isNormals || isClay || isMatCap)) {
+      const prevTemp = obj.material;
+      if (prevTemp instanceof THREE.Material && prevTemp !== obj.userData.origMaterial) {
+        prevTemp.dispose();
+      }
+    }
     if (isNormals) {
       obj.userData.origMaterial ??= obj.material;
       obj.material = new THREE.MeshNormalMaterial({ wireframe: false });
+    } else if (isMatCap) {
+      obj.userData.origMaterial ??= obj.material;
+      const matcapTex = getStudioMatcapTexture();
+      obj.material = matcapTex
+        ? new THREE.MeshMatcapMaterial({ matcap: matcapTex, color: "#ECEAE6" })
+        : new THREE.MeshStandardMaterial({ color: "#C8C4BE", metalness: 0.04, roughness: 0.85 });
     } else if (isClay) {
       obj.userData.origMaterial ??= obj.material;
       obj.material = new THREE.MeshStandardMaterial({
@@ -41,7 +58,7 @@ function applyShadingToObject(root: THREE.Object3D, shadingMode: ShadingMode): v
       if (obj.userData.origMaterial) {
         const currentMat = obj.material;
         obj.material = obj.userData.origMaterial as THREE.Material | THREE.Material[];
-        if (currentMat instanceof THREE.Material) {
+        if (currentMat instanceof THREE.Material && currentMat !== obj.userData.origMaterial) {
           currentMat.dispose();
         }
       }
@@ -181,6 +198,15 @@ function NodeMaterial({
     return <meshNormalMaterial />;
   }
 
+  if (shadingMode === "MatCap") {
+    const matcapTex = getStudioMatcapTexture();
+    return matcapTex ? (
+      <meshMatcapMaterial matcap={matcapTex} color="#ECEAE6" />
+    ) : (
+      <meshStandardMaterial color="#C8C4BE" metalness={0.04} roughness={0.85} />
+    );
+  }
+
   if (shadingMode === "Clay") {
     return <meshStandardMaterial color="#C8C4BE" metalness={0.04} roughness={0.9} />;
   }
@@ -188,14 +214,19 @@ function NodeMaterial({
   const isWire = shadingMode === "Wireframe";
   const opacity = material?.opacity ?? 1;
   const transparent = opacity < 0.99;
+  const texMaps = getMaterialTextures(material?.preset);
 
   return (
     <meshPhysicalMaterial
       color={material?.color ?? "#B4B4BC"}
       metalness={material?.metalness ?? 0.15}
       roughness={material?.roughness ?? 0.55}
+      roughnessMap={texMaps?.roughnessMap ?? null}
+      bumpMap={texMaps?.bumpMap ?? null}
+      bumpScale={texMaps?.bumpScale ?? 0}
+      envMapIntensity={1.2}
       clearcoat={material?.clearcoat ?? 0}
-      clearcoatRoughness={0.12}
+      clearcoatRoughness={0.08}
       opacity={opacity}
       transparent={transparent}
       emissive={material?.emissive ?? "#000000"}

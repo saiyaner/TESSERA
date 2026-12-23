@@ -33,6 +33,7 @@ import type { CsgSpec, LightSpec, PrimitiveType } from "../../sync/yjsSceneBindi
 
 const SHADING_MODES: ShadingMode[] = [
   "Lit PBR",
+  "MatCap",
   "Clay",
   "Wireframe",
   "Normals",

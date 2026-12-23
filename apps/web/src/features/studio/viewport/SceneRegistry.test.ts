@@ -9,6 +9,11 @@ import {
   releaseRoomEnvironmentPmrem,
 } from "./EnvironmentRig";
 import {
+  disposeAllProceduralTextures,
+  getMaterialTextures,
+  getStudioMatcapTexture,
+} from "./ProceduralTextures";
+import {
   buildPrimitiveGeometry,
   evaluateCsgGeometry,
   installBvhAcceleration,
@@ -166,13 +171,46 @@ describe("SceneRegistry", () => {
     expect(registry.getObject("node/test")).toBeNull();
   });
 
-  it("uses hybrid-GPU-safe WebGL defaults and guards PMREM release/invalidation", () => {
+  it("uses hybrid-GPU-safe WebGL defaults with AgX tone mapping and guards PMREM release/invalidation", () => {
     expect(STUDIO_VIEWPORT_GL_OPTIONS.powerPreference).toBe("default");
+    expect(STUDIO_VIEWPORT_GL_OPTIONS.toneMapping).toBe(THREE.AgXToneMapping);
     expect(STUDIO_VIEWPORT_DPR[0]).toBe(1);
     expect(STUDIO_VIEWPORT_DPR[1]).toBeLessThanOrEqual(1.5);
 
     const mockRenderer = {} as THREE.WebGLRenderer;
     expect(() => releaseRoomEnvironmentPmrem(mockRenderer)).not.toThrow();
     expect(() => invalidateRoomEnvironmentPmrem(mockRenderer)).not.toThrow();
+  });
+
+  it("builds RoundedBoxGeometry when bevel > 0 while preserving 12-triangle default box", () => {
+    const sharp = buildPrimitiveGeometry({
+      type: "box",
+      params: { width: 1, height: 1, depth: 1 },
+    });
+    const sharpTris = sharp.index
+      ? sharp.index.count / 3
+      : sharp.getAttribute("position").count / 3;
+    expect(sharpTris).toBe(12);
+    expect(sharp.boundsTree).toBeDefined();
+    sharp.disposeBoundsTree?.();
+    sharp.dispose();
+
+    const beveled = buildPrimitiveGeometry({
+      type: "box",
+      params: { width: 1.6, height: 0.5, depth: 3.0, bevel: 0.1, bevelSegments: 3 },
+    });
+    const beveledTris = beveled.index
+      ? beveled.index.count / 3
+      : beveled.getAttribute("position").count / 3;
+    expect(beveledTris).toBeGreaterThan(12);
+    expect(beveled.boundsTree).toBeDefined();
+    beveled.disposeBoundsTree?.();
+    beveled.dispose();
+  });
+
+  it("guards procedural PBR and MatCap texture helpers cleanly in Node environments", () => {
+    expect(getMaterialTextures("carbon_weave")).toBeNull();
+    expect(getStudioMatcapTexture()).toBeNull();
+    expect(() => disposeAllProceduralTextures()).not.toThrow();
   });
 });

@@ -259,7 +259,7 @@ export function LandingPage() {
                 <span>LIVE INTERACTIVE VIEWPORT • EV-09 CHASSIS</span>
               </div>
               <div className="flex items-center gap-1">
-                {(["Lit PBR", "Wireframe", "Normals"] as ShadingMode[]).map((mode) => (
+                {(["Lit PBR", "MatCap", "Wireframe", "Normals"] as ShadingMode[]).map((mode) => (
                   <button
                     key={mode}
                     type="button"

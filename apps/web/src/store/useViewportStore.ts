@@ -21,7 +21,7 @@ export type ScreenRoute =
   | "15_audit_ledger"
   | "16_security_offline";
 
-export type ShadingMode = "Lit PBR" | "Clay" | "Wireframe" | "Normals" | "LOD0" | "LOD1" | "LOD2";
+export type ShadingMode = "Lit PBR" | "MatCap" | "Clay" | "Wireframe" | "Normals" | "LOD0" | "LOD1" | "LOD2";
 export type CameraMode = "Orbit" | "Fly";
 export type GizmoAxis = "X" | "Y" | "Z" | null;
 export type StudioTool = "select" | "translate" | "rotate" | "scale";

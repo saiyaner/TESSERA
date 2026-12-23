@@ -85,7 +85,7 @@ export const STUDIO_VIEWPORT_DPR: [number, number] = [1, 1.5];
 export const STUDIO_VIEWPORT_GL_OPTIONS = {
   antialias: true,
   powerPreference: "default" as const,
-  toneMapping: THREE.ACESFilmicToneMapping,
+  toneMapping: THREE.AgXToneMapping,
 };
 
 class ViewportErrorBoundary extends Component<
@@ -140,7 +140,7 @@ const PRESET_OFFSETS: Record<CameraPresetView, [number, number, number]> = {
   right: [5.2, 0.35, 0],
   left: [-5.2, 0.35, 0],
   top: [0, 6.2, 0.01],
-  iso: [4.0, 2.6, 4.4],
+  iso: [3.9, 1.95, 4.35],
 };
 
 function computeSelectionBox(selectedNodeId: string): THREE.Box3 | null {
@@ -220,7 +220,7 @@ function StableControlsRig({
     orbit.dampingFactor = 0.09;
     orbit.minDistance = 1.1;
     orbit.maxDistance = 32;
-    orbit.target.set(0, 0.1, 0);
+    orbit.target.set(0, -0.05, 0);
     orbit.update();
     orbitRef.current = orbit;
 
@@ -788,7 +788,7 @@ export function StudioViewport({
           frameloop="demand"
           dpr={STUDIO_VIEWPORT_DPR}
           shadows
-          camera={{ position: [4.0, 2.6, 4.4], fov: 42, near: 0.1, far: 120 }}
+          camera={{ position: [3.9, 1.95, 4.35], fov: 40, near: 0.1, far: 120 }}
           gl={STUDIO_VIEWPORT_GL_OPTIONS}
           onPointerMissed={() => {
             if (editorMode === "edit") {
