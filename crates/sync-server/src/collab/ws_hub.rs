@@ -257,7 +257,7 @@ pub async fn materialize_branch_doc_in_tx(
 fn doc_from_update_bytes(bytes: &[u8]) -> Result<Doc, AppError> {
     let doc = Doc::new();
     if !bytes.is_empty() {
-        let upd = Update::decode_v1(bytes)
+        let upd = decode_yrs_update_v1_strict(bytes)
             .map_err(|e| AppError::Internal(format!("decode authoritative branch state: {e}")))?;
         let mut txn = doc.transact_mut();
         txn.apply_update(upd)
