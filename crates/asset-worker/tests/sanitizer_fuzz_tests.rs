@@ -1156,3 +1156,96 @@ fn seeded_fuzz_600_adversarial_payloads_never_panic_and_are_bounded() {
         began.elapsed()
     );
 }
+
+#[test]
+fn gltf_validation_hook_panic_payloads_are_rejected_without_panicking() {
+    let cases: [(&str, &str); 8] = [
+        (
+            "POSITION accessor index out of bounds (gltf-json primitive_validate_hook panic)",
+            r#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":99}}]}]}"#,
+        ),
+        (
+            "primitive indices accessor index out of bounds",
+            r#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":99}]}]}"#,
+        ),
+        (
+            "image missing both bufferView and uri",
+            r#"{"asset":{"version":"2.0"},"images":[{}]}"#,
+        ),
+        (
+            "image bufferView index out of bounds",
+            r#"{"asset":{"version":"2.0"},"images":[{"bufferView":99,"mimeType":"image/png"}]}"#,
+        ),
+        (
+            "accessor bufferView index out of bounds",
+            r#"{"asset":{"version":"2.0"},"accessors":[{"bufferView":99,"componentType":5126,"count":1,"type":"VEC3"}]}"#,
+        ),
+        (
+            "bufferView buffer index out of bounds",
+            r#"{"asset":{"version":"2.0"},"bufferViews":[{"buffer":99,"byteLength":4}]}"#,
+        ),
+        (
+            "texture source image index out of bounds",
+            r#"{"asset":{"version":"2.0"},"textures":[{"source":99}]}"#,
+        ),
+        (
+            "material texture index out of bounds",
+            r#"{"asset":{"version":"2.0"},"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":99}}}]}"#,
+        ),
+    ];
+    for (name, json) in cases {
+        let glb = wrap_glb(json.as_bytes(), None);
+        let code = assert_rejected_any(&glb, name);
+        assert!(
+            code.starts_with("ERR_GLTF"),
+            "{name}: expected ERR_GLTF* rejection, got {code}"
+        );
+    }
+}
+
+#[test]
+fn png_16_bit_bpp_and_webp_vp8l_are_validated_in_sanitizer() {
+    // 16-bit RGBA PNG: bpp = 4 channels * 2 bytes/sample = 8 bytes/pixel.
+    let mut png16 = Vec::new();
+    png16.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    png16.extend_from_slice(&13u32.to_be_bytes());
+    png16.extend_from_slice(b"IHDR");
+    png16.extend_from_slice(&256u32.to_be_bytes());
+    png16.extend_from_slice(&256u32.to_be_bytes());
+    png16.extend_from_slice(&[16, 6, 0, 0, 0, 0, 0, 0, 0]);
+    png16.extend(std::iter::repeat_n(0u8, 16_384));
+    let b64_png16 = base64::engine::general_purpose::STANDARD.encode(&png16);
+    let gltf_png16 = wrap_glb(
+        &image_uri_doc(&format!("data:image/png;base64,{b64_png16}")),
+        None,
+    );
+    let metrics_png16 =
+        sanitize_glb_bytes(&gltf_png16, 2048).expect("valid 16-bit PNG data URI passes");
+    assert_eq!(metrics_png16.max_texture_dimension, 256);
+    // 256*256*8 = 524,288 bytes -> *1.33 = 697,303 bytes -> 0.66 MiB (8-bit would be 0.33).
+    assert!(
+        metrics_png16.estimated_vram_mb > 0.6,
+        "16-bit RGBA PNG must count 8 bytes/pixel, got {}",
+        metrics_png16.estimated_vram_mb
+    );
+
+    // Minimal WebP VP8L header (25 bytes) with dimensions 320x200.
+    let mut vp8l = Vec::new();
+    vp8l.extend_from_slice(b"RIFF");
+    vp8l.extend_from_slice(&21u32.to_le_bytes());
+    vp8l.extend_from_slice(b"WEBP");
+    vp8l.extend_from_slice(b"VP8L");
+    vp8l.extend_from_slice(&5u32.to_le_bytes());
+    vp8l.push(0x2F);
+    let bits = (320u32 - 1) | ((200u32 - 1) << 14);
+    vp8l.extend_from_slice(&bits.to_le_bytes());
+    let b64_vp8l = base64::engine::general_purpose::STANDARD.encode(&vp8l);
+    let gltf_vp8l = wrap_glb(
+        &image_uri_doc(&format!("data:image/webp;base64,{b64_vp8l}")),
+        None,
+    );
+    // Tiny 25-byte compressed payload for 320x200x4 = 256,000 bytes -> ratio > 50:1,
+    // so the dimension parser must read 320x200 and reject as decompression bomb.
+    let code = sanitize_code(&gltf_vp8l, 2048, "WebP VP8L minimal header");
+    assert_eq!(code, "ERR_DECOMPRESSION_BOMB");
+}

@@ -25,8 +25,9 @@ use sha1::Sha1;
 use sha2::{Digest, Sha256};
 use shared_protocol::rest::{OrgRole, SessionDto};
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 // =============================================================================
@@ -56,6 +57,15 @@ pub(super) const MIN_PASSWORD_LENGTH_RESET: usize = 8;
 
 /// How long a consumed refresh token is retained for reuse detection.
 const CONSUMED_REFRESH_RETENTION_SECS: u64 = 300;
+
+/// Process-wide bound on concurrent Argon2id hashes/verifications (8 × 64 MiB
+/// worst-case memory) so unauthenticated bursts cannot OOM or block Tokio workers.
+const MAX_CONCURRENT_PASSWORD_KDF: usize = 8;
+
+fn password_kdf_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::const_new(MAX_CONCURRENT_PASSWORD_KDF)))
+}
 
 /// Pre-computed valid Argon2id PHC hash used to equalize login timing when an
 /// email does not exist (prevents account-enumeration via Argon2id timing delta).
@@ -406,6 +416,42 @@ impl AuthService {
         Ok(Argon2::default()
             .verify_password(password.as_bytes(), &parsed)
             .is_ok())
+    }
+
+    /// Offloads Argon2id password hashing to the blocking thread pool behind a
+    /// process-wide bounded semaphore so unauthenticated bursts cannot starve
+    /// Tokio async workers or exhaust memory.
+    pub async fn hash_password_async(password: &str) -> Result<String, AppError> {
+        let password = password.to_owned();
+        let permit = password_kdf_semaphore()
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AppError::Internal("password hasher semaphore closed".into()))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Self::hash_password(&password)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("argon2 hash task join: {e}")))?
+    }
+
+    /// Offloads Argon2id password verification to the blocking thread pool
+    /// behind the same bounded semaphore as [`Self::hash_password_async`].
+    pub async fn verify_password_async(password: &str, phc_hash: &str) -> Result<bool, AppError> {
+        let password = password.to_owned();
+        let phc_hash = phc_hash.to_owned();
+        let permit = password_kdf_semaphore()
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| AppError::Internal("password verifier semaphore closed".into()))?;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            Self::verify_password(&password, &phc_hash)
+        })
+        .await
+        .map_err(|e| AppError::Internal(format!("argon2 verify task join: {e}")))?
     }
 
     /// Signs a 15-minute EdDSA (Ed25519) access JWT.

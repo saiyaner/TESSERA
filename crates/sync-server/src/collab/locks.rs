@@ -79,6 +79,19 @@ pub async fn acquire_node_lock(
 ) -> Result<AcquiredNodeLock, AppError> {
     let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
 
+    // Serialize against in-flight CRDT updates (which lock the same branch row
+    // FOR UPDATE in `process_crdt_update`) so a lock acquire can never race past
+    // CRDT lock-proof validation (`AC-01`).
+    let locked_branch: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM scene_branches WHERE id = $1 FOR UPDATE",
+    )
+    .bind(branch_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked_branch.is_none() {
+        return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+    }
+
     // Check release-lock status before acquiring
     let branch_locked: Option<(bool,)> = sqlx::query_as(
         "SELECT is_release_locked FROM scene_branches WHERE org_id = $1 AND scene_id = $2 AND id = $3",
@@ -211,6 +224,17 @@ pub async fn renew_node_lock(
 ) -> Result<DateTime<Utc>, AppError> {
     let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
 
+    // Serialize against in-flight CRDT updates on the same branch row (`AC-01`).
+    let locked_branch: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM scene_branches WHERE id = $1 FOR UPDATE",
+    )
+    .bind(branch_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked_branch.is_none() {
+        return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+    }
+
     let renewed: Option<(DateTime<Utc>,)> = sqlx::query_as(
         "UPDATE scene_node_locks
          SET renewed_at = clock_timestamp(),
@@ -261,6 +285,17 @@ pub async fn release_node_lock(
     fencing_token: u64,
 ) -> Result<(), AppError> {
     let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+
+    // Serialize against in-flight CRDT updates on the same branch row (`AC-01`).
+    let locked_branch: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM scene_branches WHERE id = $1 FOR UPDATE",
+    )
+    .bind(branch_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if locked_branch.is_none() {
+        return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+    }
 
     let result = sqlx::query(
         "UPDATE scene_node_locks

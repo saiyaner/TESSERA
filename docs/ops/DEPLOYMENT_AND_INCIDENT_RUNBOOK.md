@@ -1041,9 +1041,10 @@ ORDER BY o.id;
   `WORM_CHECKPOINT_KEY_ID` is a unique production label (default `local-kms-ed25519` should be
   replaced per environment/key rotation). No `WORM_SIGNING_KEY_PEM` is used.
 - [ ] `CORS_ALLOWED_ORIGINS` is an explicit comma-separated HTTPS allowlist of frontend origins
-  (wildcard `*`, localhost/127.0.0.1/[::1], paths/queries, or invalid origins cause startup panic
-  in production). `COOKIE_SECURE` is unset (defaults `true` in production) or explicitly `true`;
-  do not set `false` on production HTTPS.
+  (wildcard `*`, localhost/127.0.0.1/[::1], paths/queries, or invalid origins cause fail-fast
+  startup exit via an `Err` returned from `main` in production — no panic). `COOKIE_SECURE` is
+  unset (defaults `true` in production) or explicitly `true`; do not set `false` on production
+  HTTPS.
 - [ ] `SYNC_SERVER_BIND_ADDR` set appropriately (`127.0.0.1:8080` behind reverse proxy or
   hardened bind; code default `0.0.0.0:8080`). TLS terminates at your proxy; only HTTPS is
   exposed. `RUST_LOG` set (e.g. `info,sync_server=info,asset_worker=info`). Note:

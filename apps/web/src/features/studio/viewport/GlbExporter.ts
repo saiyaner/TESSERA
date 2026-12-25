@@ -364,7 +364,8 @@ export function buildCanonicalExportScene(
 
   try {
     const loadedRoot = registry?.getLoadedGlbRoot() ?? null;
-    if (loadedRoot && loadedRoot.userData?.isStudioHelper !== true) {
+    const hasLoadedGlb = Boolean(loadedRoot && loadedRoot.userData?.isStudioHelper !== true);
+    if (hasLoadedGlb && loadedRoot) {
       root.add(cloneAndSanitizeExportObject(loadedRoot));
     }
 
@@ -381,7 +382,14 @@ export function buildCanonicalExportScene(
 
     const buildNode = (node: SceneGraphNode): THREE.Object3D | null => {
       if (!node.visible || visited.has(node.id)) return null;
+      // Mirror the viewport's `hideSandboxChassis={Boolean(glbUrl)}` behavior:
+      // when a loaded GLB preview is the primary visual, fixture chassis nodes
+      // are hidden in the editor and must not be duplicated in exports.
+      const hiddenFixtureChassis =
+        hasLoadedGlb &&
+        (node.id === "root/chassis" || node.id.startsWith("root/chassis/"));
       visited.add(node.id);
+      if (hiddenFixtureChassis) return null;
 
       const metadata = buildNodeMetadata(node);
       const children = childrenByParent.get(node.id) ?? [];

@@ -1510,7 +1510,7 @@ pub fn compute_three_way_diff(
 
 type MergeRequestStateRow = (Uuid, Uuid, Uuid, Uuid, Uuid, Uuid, String);
 type MergeBranchSnapshotRow = (Uuid, Option<Uuid>, i64);
-type MergeBranchLockRow = (Uuid, Option<Uuid>, bool, i64, Option<Uuid>);
+type MergeBranchLockRow = (Uuid, Option<Uuid>, bool, i64, Option<Uuid>, String);
 type MergeRequestRow = (
     Uuid,
     Uuid,
@@ -1530,6 +1530,17 @@ struct MergeCommitOutcome {
     merged_snapshot_id: Uuid,
     new_sequence: u64,
     merged_payload: Vec<u8>,
+    target_review_status: ReviewStatus,
+}
+
+fn parse_review_status_db(raw: &str) -> ReviewStatus {
+    match raw {
+        "QA_GATE" => ReviewStatus::QaGate,
+        "CLIENT_REVIEW" => ReviewStatus::ClientReview,
+        "APPROVED" => ReviewStatus::Approved,
+        "REJECTED" => ReviewStatus::Rejected,
+        _ => ReviewStatus::Wip,
+    }
 }
 
 /// Executes a 3-way semantic branch merge request (`AC-07`):
@@ -1570,7 +1581,7 @@ pub async fn execute_merge_and_broadcast(
             Some(outcome.merged_snapshot_id),
             outcome.new_sequence,
             &outcome.merged_payload,
-            ReviewStatus::QaGate,
+            outcome.target_review_status,
             false,
         )
         .await
@@ -1805,7 +1816,7 @@ async fn execute_merge_inner(
 
     let locked_rows: Vec<MergeBranchLockRow> = sqlx::query_as(
         "SELECT id, head_snapshot_id, is_release_locked, last_crdt_sequence,
-                active_asset_version_id
+                active_asset_version_id, review_status::text
          FROM scene_branches
          WHERE org_id = $1 AND scene_id = $2 AND id IN ($3, $4)
          ORDER BY id ASC
@@ -2037,6 +2048,7 @@ async fn execute_merge_inner(
         merged_snapshot_id,
         new_sequence: new_seq as u64,
         merged_payload,
+        target_review_status: parse_review_status_db(&tgt_row.5),
     })
 }
 

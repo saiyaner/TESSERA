@@ -47,6 +47,76 @@ export function isProductionRuntime(env: NodeJS.ProcessEnv = process.env): boole
   );
 }
 
+export function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, "");
+  if (!normalized) return true;
+  if (
+    normalized === "localhost" ||
+    normalized === "::1" ||
+    normalized === "0.0.0.0" ||
+    normalized.endsWith(".localhost")
+  ) {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(normalized);
+  return Boolean(ipv4 && ipv4[1] === "127");
+}
+
+export function parseMinioEndpoint(endpoint: string | undefined): { host: string; port: number } {
+  const raw = endpoint?.trim();
+  if (!raw) return { host: "127.0.0.1", port: 9000 };
+  const withScheme = /^[a-z][a-z0-9+.-]*:\/\//i.test(raw) ? raw : `http://${raw}`;
+  try {
+    const parsed = new URL(withScheme);
+    const host = (parsed.hostname || "127.0.0.1").replace(/^\[|\]$/g, "");
+    const parsedPort = parsed.port ? Number(parsed.port) : NaN;
+    const port = Number.isFinite(parsedPort) && parsedPort > 0
+      ? parsedPort
+      : parsed.protocol === "https:"
+        ? 443
+        : 80;
+    return { host, port };
+  } catch {
+    return { host: "127.0.0.1", port: 9000 };
+  }
+}
+
+export function parseRedisEndpoint(
+  redisUrl: string | undefined,
+  passwordFallback?: string
+): { host: string; port: number; password: string | null } {
+  const raw = redisUrl?.trim() || "redis://127.0.0.1:6379/0";
+  let host = "127.0.0.1";
+  let port = 6379;
+  let urlPassword: string | null = null;
+  try {
+    const parsed = new URL(raw);
+    host = (parsed.hostname || "127.0.0.1").replace(/^\[|\]$/g, "");
+    const parsedPort = parsed.port ? Number(parsed.port) : NaN;
+    if (Number.isFinite(parsedPort) && parsedPort > 0) port = parsedPort;
+    if (parsed.password) {
+      try {
+        urlPassword = decodeURIComponent(parsed.password);
+      } catch {
+        urlPassword = parsed.password;
+      }
+    }
+  } catch {
+    // Fall back to local Redis defaults on malformed URLs.
+  }
+  const trimmedFallback = passwordFallback?.trim();
+  const password =
+    urlPassword && urlPassword.length > 0
+      ? urlPassword
+      : trimmedFallback && trimmedFallback.length > 0
+        ? trimmedFallback
+        : null;
+  return { host, port, password };
+}
+
 class HttpError extends Error {
   readonly status: number;
   readonly code: string;
@@ -227,6 +297,40 @@ function probeS3ServiceIdentity(port: number, timeoutMs = 750): Promise<boolean>
         res.resume();
         res.on("end", () => finish(isTesseraS3));
         res.on("error", () => finish(false));
+      }
+    );
+    req.on("error", () => finish(false));
+    req.end();
+  });
+}
+
+function probeMinioHealth(port: number, timeoutMs = 750): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    let req: ClientRequest | undefined;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      req?.destroy();
+      resolve(ok);
+    };
+    timer = setTimeout(() => finish(false), timeoutMs);
+    req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/minio/health/live",
+        method: "GET",
+        headers: { connection: "close" },
+        agent: false,
+      },
+      (res) => {
+        const ok = res.statusCode === 200;
+        res.on("end", () => finish(ok));
+        res.on("error", () => finish(false));
+        res.resume();
       }
     );
     req.on("error", () => finish(false));
@@ -518,16 +622,21 @@ export function startLocalS3(port = 9000): Promise<HttpServer | null> {
         return;
       }
       void probeS3ServiceIdentity(port)
-        .then((isTesseraS3) => {
+        .then(async (isTesseraS3) => {
           if (isTesseraS3) {
             resolve(null);
-          } else {
-            reject(
-              new Error(
-                `[tessera-dev] Port ${port} is in use by an unrelated service; refusing to reuse it as the local S3 mock`
-              )
-            );
+            return;
           }
+          // Docker Compose MinIO exposes /minio/health/live with HTTP 200.
+          if (await probeMinioHealth(port)) {
+            resolve(null);
+            return;
+          }
+          reject(
+            new Error(
+              `[tessera-dev] Port ${port} is in use by an unrelated service; refusing to reuse it as the local S3 mock`
+            )
+          );
         })
         .catch(() => reject(err));
     });
@@ -1442,11 +1551,25 @@ function executeRedisCommand(args: Buffer[], socket: Socket): Buffer | null {
   return respError(`ERR unknown command '${safeCmd}'`);
 }
 
-function probeRedisService(port: number, timeoutMs = 750): Promise<boolean> {
+function encodeRespCommand(parts: string[]): string {
+  let out = `*${parts.length}\r\n`;
+  for (const part of parts) {
+    out += `$${Buffer.byteLength(part, "utf8")}\r\n${part}\r\n`;
+  }
+  return out;
+}
+
+function probeRedisService(
+  port: number,
+  password: string | null = null,
+  timeoutMs = 750
+): Promise<boolean> {
   return new Promise((resolve) => {
     const socket = new net.Socket();
     let settled = false;
     let data = "";
+    let receivedLines = 0;
+    const expectedLines = password ? 2 : 1;
     const finish = (ok: boolean): void => {
       if (settled) return;
       settled = true;
@@ -1455,13 +1578,27 @@ function probeRedisService(port: number, timeoutMs = 750): Promise<boolean> {
     };
     socket.setTimeout(timeoutMs);
     socket.once("connect", () => {
-      socket.write("*1\r\n$4\r\nPING\r\n");
+      let payload = "";
+      if (password) payload += encodeRespCommand(["AUTH", password]);
+      payload += encodeRespCommand(["PING"]);
+      socket.write(payload);
     });
     socket.on("data", (chunk: Buffer | string) => {
       data += chunk.toString("utf8");
-      const newline = data.indexOf("\r\n");
-      if (newline !== -1) {
-        finish(data.slice(0, newline) === "+PONG");
+      let newline = data.indexOf("\r\n");
+      while (newline !== -1) {
+        const line = data.slice(0, newline);
+        data = data.slice(newline + 2);
+        receivedLines += 1;
+        if (line === "+PONG") {
+          finish(true);
+          return;
+        }
+        if (receivedLines >= expectedLines) {
+          finish(false);
+          return;
+        }
+        newline = data.indexOf("\r\n");
       }
     });
     socket.once("timeout", () => finish(false));
@@ -1504,7 +1641,11 @@ export function startLocalRedis(port = 6379): Promise<NetServer | null> {
         reject(err);
         return;
       }
-      void probeRedisService(port)
+      const redisPassword = parseRedisEndpoint(
+        process.env.REDIS_URL,
+        process.env.REDIS_PASSWORD
+      ).password;
+      void probeRedisService(port, redisPassword)
         .then((isRedis) => {
           if (isRedis) {
             resolve(null);

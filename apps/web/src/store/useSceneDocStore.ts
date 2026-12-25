@@ -35,7 +35,7 @@ import {
 import type { NodeLockProof } from "../types/protocol";
 import { useAuthStore } from "./useAuthStore";
 import { useGovernanceStore } from "./useGovernanceStore";
-import { registerSceneBridge } from "./storeBridge";
+import { getViewportBridge, registerSceneBridge } from "./storeBridge";
 
 export type SceneNodeLock = NodeLockBadge & {
   pending?: boolean;
@@ -1023,8 +1023,10 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
       rollbackBanner: null,
     });
 
-    // Clear org-scoped annotations, active branch/scene IDs, and selection.
+    // Clear org-scoped annotations, active branch/scene IDs, selection, and
+    // tenant-scoped viewport state (audit report, live stats, edit selections).
     useGovernanceStore.getState().resetForLogout();
+    getViewportBridge().resetForLogout();
   },
 
   resetForLogout: () => {

@@ -9,7 +9,14 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
-import { isProductionRuntime, startLocalRedis, startLocalS3 } from "./dev-services.ts";
+import {
+  isLoopbackHost,
+  isProductionRuntime,
+  parseMinioEndpoint,
+  parseRedisEndpoint,
+  startLocalRedis,
+  startLocalS3,
+} from "./dev-services.ts";
 
 const NPM_BIN = process.platform === "win32" ? "npm.cmd" : "npm";
 
@@ -373,8 +380,17 @@ async function main(): Promise<void> {
     process.exit(1);
   }
 
-  const s3Server = await startLocalS3(9000);
-  const redisServer = await startLocalRedis(6379);
+  const minioEndpointRaw = process.env.MINIO_ENDPOINT || "http://127.0.0.1:9000";
+  const redisUrlRaw = process.env.REDIS_URL || "redis://127.0.0.1:6379/0";
+  const minioTarget = parseMinioEndpoint(minioEndpointRaw);
+  const redisTarget = parseRedisEndpoint(redisUrlRaw, process.env.REDIS_PASSWORD);
+  const minioIsLocal = isLoopbackHost(minioTarget.host);
+  const redisIsLocal = isLoopbackHost(redisTarget.host);
+
+  // External non-loopback services are managed outside `npm run dev`; loopback
+  // ports are probed by startLocalS3/startLocalRedis for Docker Compose MinIO/Redis.
+  const s3Server = minioIsLocal ? await startLocalS3(minioTarget.port) : null;
+  const redisServer = redisIsLocal ? await startLocalRedis(redisTarget.port) : null;
 
   const shutdown = (exitCode = 0): void => {
     if (shuttingDown) return;
@@ -401,19 +417,22 @@ async function main(): Promise<void> {
   process.on("SIGINT", () => shutdown(0));
   process.on("SIGTERM", () => shutdown(0));
 
+  const maskedRedisUrl = redisUrlRaw.replace(/\/\/[^@/]*@/, "//***@");
+  const s3Status = !minioIsLocal
+    ? `external ${minioEndpointRaw}`
+    : s3Server
+      ? `http://127.0.0.1:${minioTarget.port} (local disk: .tessera-data/s3)`
+      : `reusing existing service on ${minioTarget.host}:${minioTarget.port}`;
+  const redisStatus = !redisIsLocal
+    ? `external ${maskedRedisUrl}`
+    : redisServer
+      ? `redis://127.0.0.1:${redisTarget.port} (local in-memory)`
+      : `reusing existing service on ${redisTarget.host}:${redisTarget.port}`;
   console.log(
-    `\x1b[32m[tessera-dev]\x1b[0m S3          : ${
-      s3Server
-        ? "http://127.0.0.1:9000 (local disk: .tessera-data/s3)"
-        : "reusing existing service on 127.0.0.1:9000"
-    }`
+    `\x1b[32m[tessera-dev]\x1b[0m S3          : ${s3Status}`
   );
   console.log(
-    `\x1b[32m[tessera-dev]\x1b[0m Redis       : ${
-      redisServer
-        ? "redis://127.0.0.1:6379 (local in-memory)"
-        : "reusing existing service on 127.0.0.1:6379"
-    }`
+    `\x1b[32m[tessera-dev]\x1b[0m Redis       : ${redisStatus}`
   );
 
   const { host: pgHost, port: pgPort } = parseDatabaseHostPort(syncServerEnv.APP_DATABASE_URL);

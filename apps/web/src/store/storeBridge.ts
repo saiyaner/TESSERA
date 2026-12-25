@@ -21,8 +21,13 @@ export interface SceneBridge {
   hydrateSandboxScene: () => void;
 }
 
+export interface ViewportBridge {
+  resetForLogout: () => void;
+}
+
 let governanceBridge: GovernanceBridge | null = null;
 let sceneBridge: SceneBridge | null = null;
+let viewportBridge: ViewportBridge | null = null;
 
 export function registerGovernanceBridge(bridge: GovernanceBridge): void {
   governanceBridge = bridge;
@@ -30,6 +35,10 @@ export function registerGovernanceBridge(bridge: GovernanceBridge): void {
 
 export function registerSceneBridge(bridge: SceneBridge): void {
   sceneBridge = bridge;
+}
+
+export function registerViewportBridge(bridge: ViewportBridge): void {
+  viewportBridge = bridge;
 }
 
 const NOOP_GOVERNANCE_BRIDGE: GovernanceBridge = {
@@ -45,10 +54,18 @@ const NOOP_SCENE_BRIDGE: SceneBridge = {
   hydrateSandboxScene: () => undefined,
 };
 
+const NOOP_VIEWPORT_BRIDGE: ViewportBridge = {
+  resetForLogout: () => undefined,
+};
+
 export function getGovernanceBridge(): GovernanceBridge {
   return governanceBridge ?? NOOP_GOVERNANCE_BRIDGE;
 }
 
 export function getSceneBridge(): SceneBridge {
   return sceneBridge ?? NOOP_SCENE_BRIDGE;
+}
+
+export function getViewportBridge(): ViewportBridge {
+  return viewportBridge ?? NOOP_VIEWPORT_BRIDGE;
 }

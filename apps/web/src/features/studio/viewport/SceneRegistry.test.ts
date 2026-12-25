@@ -610,6 +610,73 @@ describe("SceneRegistry", () => {
     });
   });
 
+  it("omits hidden sandbox fixture chassis nodes when a loaded GLB preview root is active", () => {
+    const registry = new StudioSceneRegistry();
+    const loadedRoot = new THREE.Group();
+    loadedRoot.name = "loaded_preview_root";
+    const loadedMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(1, 1, 1),
+      new THREE.MeshStandardMaterial({ color: "#ffffff" })
+    );
+    loadedMesh.name = "loaded_glb_mesh";
+    loadedRoot.add(loadedMesh);
+    registry.setLoadedGlbRoot(loadedRoot);
+
+    const nodes: SceneGraphNode[] = [
+      makeNode({
+        id: "root/chassis",
+        kind: "primitive",
+        name: "fixture_chassis_root",
+        primitive: { type: "box", params: { width: 1.48, height: 0.46, depth: 3.35 } },
+      }),
+      makeNode({
+        id: "root/chassis/canopy",
+        parentId: "root/chassis",
+        kind: "primitive",
+        name: "fixture_chassis_canopy",
+        primitive: { type: "box", params: { width: 1.18, height: 0.4, depth: 1.66 } },
+      }),
+      makeNode({
+        id: "root/extra_part",
+        kind: "primitive",
+        name: "non_chassis_primitive",
+        primitive: { type: "box", params: { width: 1, height: 1, depth: 1 } },
+      }),
+    ];
+
+    const withGlb = buildCanonicalExportScene(nodes, {
+      sceneName: "glb-preview-export",
+      registry,
+    });
+    const withGlbNames: string[] = [];
+    let withGlbMeshCount = 0;
+    withGlb.root.traverse((obj) => {
+      if (obj.name) withGlbNames.push(obj.name);
+      if (obj instanceof THREE.Mesh) withGlbMeshCount += 1;
+    });
+    expect(withGlbNames).toContain("loaded_glb_mesh");
+    expect(withGlbNames).toContain("non_chassis_primitive");
+    expect(withGlbNames).not.toContain("fixture_chassis_root");
+    expect(withGlbNames).not.toContain("fixture_chassis_canopy");
+    expect(withGlbMeshCount).toBe(2);
+    withGlb.dispose();
+
+    // Without a loaded GLB preview, fixture chassis nodes export normally.
+    registry.clearLoadedGlbRoot(loadedRoot);
+    const withoutGlb = buildCanonicalExportScene(nodes, { registry });
+    const withoutGlbNames: string[] = [];
+    withoutGlb.root.traverse((obj) => {
+      if (obj.name) withoutGlbNames.push(obj.name);
+    });
+    expect(withoutGlbNames).toContain("fixture_chassis_root");
+    expect(withoutGlbNames).toContain("fixture_chassis_canopy");
+    expect(withoutGlbNames).not.toContain("loaded_glb_mesh");
+    withoutGlb.dispose();
+
+    loadedMesh.geometry.dispose();
+    (loadedMesh.material as THREE.Material).dispose();
+  });
+
   it("sanitizes live export clones by pruning helpers, preview materials and internal userData", () => {
     const liveTexture = new THREE.Texture();
     const liveTextureDispose = vi.spyOn(liveTexture, "dispose");

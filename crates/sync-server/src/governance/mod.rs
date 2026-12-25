@@ -12,11 +12,12 @@ use crate::db::begin_tenant_tx;
 use crate::error::AppError;
 use crate::AppState;
 use axum::extract::{Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
+use futures_util::StreamExt;
 use rand::rngs::OsRng;
 use rand::RngCore;
 use redis::AsyncCommands;
@@ -30,6 +31,9 @@ use shared_protocol::rest::{
     WorkspaceRole,
 };
 use sqlx::{PgPool, Postgres, Transaction};
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
 /// Hard ceiling for Bounded Admin Budget Override (+25% over scene limits).
@@ -48,12 +52,38 @@ pub const MIN_GUEST_TTL_HOURS: u32 = 1;
 pub const MAX_GUEST_TTL_HOURS: u32 = 8_760;
 /// Maximum object size served to anonymous guest downloads (128 MiB).
 pub const MAX_GUEST_ASSET_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum concurrent anonymous guest asset downloads (bounds S3 streams/memory).
+pub const MAX_CONCURRENT_GUEST_ASSET_DOWNLOADS: usize = 8;
 /// Maximum guest annotation title length (Unicode scalar values).
 pub const MAX_GUEST_ANNOTATION_TITLE_CHARS: usize = 200;
 /// Maximum guest annotation body length (Unicode scalar values).
 pub const MAX_GUEST_ANNOTATION_BODY_CHARS: usize = 4_000;
 /// Maximum guest display name length (Unicode scalar values).
 pub const MAX_GUEST_DISPLAY_NAME_CHARS: usize = 120;
+
+type GuestAssetBodyStream =
+    Pin<Box<dyn futures_util::Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static>>;
+
+fn guest_download_semaphore() -> &'static Arc<Semaphore> {
+    static SEMAPHORE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEMAPHORE.get_or_init(|| Arc::new(Semaphore::const_new(MAX_CONCURRENT_GUEST_ASSET_DOWNLOADS)))
+}
+
+/// Keeps the global download permit alive for the full lifetime of the streamed
+/// response body, releasing it only when the body finishes or is dropped.
+fn hold_guest_download_permit(
+    permit: OwnedSemaphorePermit,
+    stream: crate::s3::BoundedS3ObjectStream,
+) -> GuestAssetBodyStream {
+    let guarded = futures_util::stream::unfold(
+        (stream, permit),
+        |(mut stream, permit)| async move {
+            let next_chunk = stream.next().await;
+            next_chunk.map(|item| (item, (stream, permit)))
+        },
+    );
+    Box::pin(guarded)
+}
 
 /// Response when creating a new Guest Share Link (returns raw 256-bit token once).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -587,6 +617,55 @@ pub async fn approve_release_atomic_with_sequence(
     )
 }
 
+/// Verifies and consumes the approver's live TOTP time-step in its own short,
+/// separately committed tenant transaction. Running this BEFORE the release
+/// lock / gate transaction guarantees that a failed gate or rolled-back release
+/// can never make the same valid TOTP code replayable within the ±30s window.
+async fn consume_release_totp_step(
+    pool: &PgPool,
+    auth: &AuthService,
+    claims: &JwtClaims,
+    totp_code: &str,
+) -> Result<bool, AppError> {
+    let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
+    let (totp_enabled, totp_secret_enc): (bool, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT totp_enabled, totp_secret_enc FROM users WHERE id = $1",
+    )
+    .bind(claims.sub)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let mfa_live_ok = if totp_enabled {
+        if let Some(enc) = totp_secret_enc.as_deref() {
+            match auth
+                .verify_and_consume_totp_in_tx(&mut tx, claims.sub, enc, totp_code)
+                .await?
+            {
+                TotpCheckResult::Valid { .. } => true,
+                TotpCheckResult::Replayed => {
+                    return Err(AppError::Forbidden {
+                        code: "ERR_TOTP_REPLAYED",
+                        message: "TOTP code has already been used".into(),
+                    });
+                }
+                TotpCheckResult::InvalidCode => {
+                    return Err(AppError::Forbidden {
+                        code: "ERR_TOTP_INVALID",
+                        message: "invalid TOTP verification code".into(),
+                    });
+                }
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    tx.commit().await?;
+    Ok(mfa_live_ok)
+}
+
 async fn approve_release_atomic_inner(
     pool: &PgPool,
     auth: &AuthService,
@@ -605,6 +684,11 @@ async fn approve_release_atomic_inner(
             message: "atomic release lock requires decision=APPROVED".into(),
         });
     }
+
+    // Pre-flight TOTP consumption in a dedicated committed transaction BEFORE
+    // evaluating Gates 1-6 or taking the release lock, so a failed gate or DB
+    // rollback can never allow replay of the same TOTP step.
+    let mfa_live_ok = consume_release_totp_step(pool, auth, claims, &req.totp_code).await?;
 
     // Step 1: Begin tenant transaction
     let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
@@ -653,42 +737,8 @@ async fn approve_release_atomic_inner(
         }
     }
 
-    // Step 4: Live TOTP MFA verification against stored AES-256-GCM encrypted secret
-    let (totp_enabled, totp_secret_enc): (bool, Option<Vec<u8>>) = sqlx::query_as(
-        "SELECT totp_enabled, totp_secret_enc FROM users WHERE id = $1",
-    )
-    .bind(claims.sub)
-    .fetch_one(&mut *tx)
-    .await?;
-
-    let mfa_live_ok = if totp_enabled {
-        if let Some(enc) = totp_secret_enc.as_deref() {
-            // Atomically verify and consume the TOTP time-step inside this tx
-            // so codes cannot be replayed (`AUDIT-P1-14`).
-            match auth
-                .verify_and_consume_totp_in_tx(&mut tx, claims.sub, enc, &req.totp_code)
-                .await?
-            {
-                TotpCheckResult::Valid { .. } => true,
-                TotpCheckResult::Replayed => {
-                    return Err(AppError::Forbidden {
-                        code: "ERR_TOTP_REPLAYED",
-                        message: "TOTP code has already been used".into(),
-                    });
-                }
-                TotpCheckResult::InvalidCode => {
-                    return Err(AppError::Forbidden {
-                        code: "ERR_TOTP_INVALID",
-                        message: "invalid TOTP verification code".into(),
-                    });
-                }
-            }
-        } else {
-            false
-        }
-    } else {
-        false
-    };
+    // Step 4: Live TOTP MFA was already verified and consumed in its dedicated
+    // pre-flight transaction above (`mfa_live_ok`).
 
     // Step 5: Re-evaluate all 6 Pre-Release Gates atomically under branch row lock
     let (_sc, _av, _hd, evaluation) = evaluate_release_gates_in_tx(
@@ -1431,10 +1481,25 @@ pub async fn verify_audit_chain(
 ) -> Result<AuditChainVerificationDto, AppError> {
     const BATCH_SIZE: i64 = 1000;
 
-    // Pre-fetch checkpoint boundaries — if no checkpoints exist, skip Merkle computation.
-    let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
-    let checkpoints: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT start_chain_sequence, end_chain_sequence
+    // Begin a consistent READ ONLY REPEATABLE READ snapshot so checkpoints
+    // cannot appear/change mid-scan and cause a false worm_anchor_verified=false.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT set_config('app.current_org_id', $1, true)")
+        .bind(claims.org_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT set_config('app.current_user_id', $1, true)")
+        .bind(claims.sub.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+    // Pre-fetch checkpoint boundaries and Merkle roots ONCE inside the snapshot;
+    // if no checkpoints exist, skip Merkle computation.
+    let checkpoints: Vec<(i64, i64, String)> = sqlx::query_as(
+        "SELECT start_chain_sequence, end_chain_sequence, merkle_root
          FROM audit_hash_checkpoints
          WHERE org_id = $1
          ORDER BY start_chain_sequence ASC",
@@ -1445,8 +1510,8 @@ pub async fn verify_audit_chain(
 
     // If there are checkpoint ranges, determine the min/max sequence we need to retain.
     let (min_needed_seq, max_needed_seq) = if !checkpoints.is_empty() {
-        let min_s = checkpoints.iter().map(|(s, _)| *s).min().unwrap_or(i64::MAX);
-        let max_e = checkpoints.iter().map(|(_, e)| *e).max().unwrap_or(i64::MIN);
+        let min_s = checkpoints.iter().map(|(s, _, _)| *s).min().unwrap_or(i64::MAX);
+        let max_e = checkpoints.iter().map(|(_, e, _)| *e).max().unwrap_or(i64::MIN);
         (min_s.min(0), max_e.max(0))
     } else {
         (i64::MAX, i64::MIN) // No checkpoints → never retain hashes
@@ -1563,19 +1628,10 @@ pub async fn verify_audit_chain(
         }
     }
 
-    // Verify stored Merkle Root checkpoints against the verified event_hash sequence.
+    // Verify stored Merkle Root checkpoints against the verified event_hash
+    // sequence using the same snapshot checkpoint list fetched above.
     let mut worm_anchor_verified = true;
-    let checkpoints_full: Vec<(i64, i64, String)> = sqlx::query_as(
-        "SELECT start_chain_sequence, end_chain_sequence, merkle_root
-         FROM audit_hash_checkpoints
-         WHERE org_id = $1
-         ORDER BY start_chain_sequence ASC",
-    )
-    .bind(claims.org_id)
-    .fetch_all(&mut *tx)
-    .await?;
-
-    for (start_seq, end_seq, stored_root) in checkpoints_full {
+    for (start_seq, end_seq, stored_root) in checkpoints {
         let leaf_hashes: Vec<String> = in_range_hashes
             .range(start_seq as u64..=end_seq as u64)
             .map(|(_, h)| h.clone())
@@ -1930,6 +1986,11 @@ pub async fn guest_branch_asset_handler(
         .filter(|t| !t.is_empty());
 
     let (link_id, redeemed_branch_id) = if let Some(raw_ticket) = ticket.as_deref() {
+        let ticket_hash = hex::encode(Sha256::digest(raw_ticket.as_bytes()));
+        state
+            .auth
+            .check_rate_limit(&format!("guest_asset_ticket:{ticket_hash}"), 20, 0.5)
+            .await?;
         let payload = consume_guest_asset_ticket(&state.auth.redis, raw_ticket).await?;
         (payload.link_id, payload.branch_id)
     } else if let Some(raw_token) = query
@@ -1939,6 +2000,10 @@ pub async fn guest_branch_asset_handler(
         .filter(|t| !t.is_empty())
     {
         let token_hash = hex::encode(Sha256::digest(raw_token.as_bytes()));
+        state
+            .auth
+            .check_rate_limit(&format!("guest_asset_token:{token_hash}"), 20, 0.5)
+            .await?;
         let redeemed: Option<(Uuid, Uuid)> = sqlx::query_as(
             "SELECT id, branch_id FROM fn_redeem_guest_share_link($1)",
         )
@@ -1967,6 +2032,12 @@ pub async fn guest_branch_asset_handler(
         });
     }
 
+    // Per-link bucket shared across both one-time tickets and legacy tokens.
+    state
+        .auth
+        .check_rate_limit(&format!("guest_asset_link:{link_id}"), 30, 0.5)
+        .await?;
+
     let row: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT raw_storage_key, derived_storage_key
          FROM fn_lookup_guest_branch_asset_by_link_id($1, $2)",
@@ -1984,21 +2055,31 @@ pub async fn guest_branch_asset_handler(
         });
     };
 
-    let bytes = if let Some(ref dkey) = derived_key {
+    // Bound concurrent anonymous downloads so streams cannot exhaust connections/RAM.
+    let permit = guest_download_semaphore()
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            AppError::TooManyRequests(
+                "guest asset download capacity temporarily saturated; retry shortly".into(),
+            )
+        })?;
+
+    let (content_length, stream) = if let Some(ref dkey) = derived_key {
         match state
             .s3
-            .get_object_bytes_bounded(
+            .get_object_stream_bounded(
                 &state.s3.buckets.artifacts,
                 dkey,
                 MAX_GUEST_ASSET_DOWNLOAD_BYTES,
             )
             .await
         {
-            Ok(b) => b,
+            Ok(found) => found,
             Err(_) => {
                 state
                     .s3
-                    .get_object_bytes_bounded(
+                    .get_object_stream_bounded(
                         &state.s3.buckets.raw,
                         &raw_key,
                         MAX_GUEST_ASSET_DOWNLOAD_BYTES,
@@ -2009,7 +2090,7 @@ pub async fn guest_branch_asset_handler(
     } else {
         state
             .s3
-            .get_object_bytes_bounded(
+            .get_object_stream_bounded(
                 &state.s3.buckets.raw,
                 &raw_key,
                 MAX_GUEST_ASSET_DOWNLOAD_BYTES,
@@ -2017,12 +2098,17 @@ pub async fn guest_branch_asset_handler(
             .await?
     };
 
-    Response::builder()
+    let body_stream = hold_guest_download_permit(permit, stream);
+    let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "model/gltf-binary")
         .header("Cache-Control", "no-store")
-        .header("Referrer-Policy", "no-referrer")
-        .body(axum::body::Body::from(bytes))
+        .header("Referrer-Policy", "no-referrer");
+    if let Some(len) = content_length {
+        builder = builder.header(CONTENT_LENGTH, len.to_string());
+    }
+    builder
+        .body(axum::body::Body::from_stream(body_stream))
         .map_err(|e| AppError::Internal(format!("build guest asset response: {e}")))
 }
 
@@ -2059,6 +2145,19 @@ pub async fn create_guest_annotation_handler(
         .auth
         .check_rate_limit(&format!("guest_annotation_ip:{client_ip}"), 30, 0.2)
         .await?;
+
+    // Anonymous guest links may only author INFO/MINOR annotations so they can
+    // never intentionally fail Release Gate 4 with a BLOCKER annotation.
+    let severity = match req.severity.unwrap_or(AnnotationSeverity::Minor) {
+        AnnotationSeverity::Info => AnnotationSeverity::Info,
+        AnnotationSeverity::Minor => AnnotationSeverity::Minor,
+        AnnotationSeverity::Blocker => {
+            return Err(AppError::BadRequest {
+                code: "ERR_INVALID_INPUT",
+                message: "guest annotations may only use INFO or MINOR severity".into(),
+            });
+        }
+    };
 
     // Validate the guest link without consuming a view: call the SECURITY
     // DEFINER redemption function inside a transaction and roll it back.
@@ -2151,7 +2250,6 @@ pub async fn create_guest_annotation_handler(
             ),
         });
     }
-    let severity = req.severity.unwrap_or(AnnotationSeverity::Minor);
 
     let mut tx = begin_tenant_tx(&state.db, org_id, Uuid::nil()).await?;
 

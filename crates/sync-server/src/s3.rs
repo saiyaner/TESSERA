@@ -7,15 +7,20 @@
 use crate::error::AppError;
 use base64::Engine as _;
 use chrono::{SecondsFormat, Utc};
-use futures_util::StreamExt;
+use futures_util::{stream, Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use reqwest::header::{
     HeaderMap, HeaderName, HeaderValue, CONTENT_LENGTH, CONTENT_TYPE, HOST,
 };
 use sha2::{Digest, Sha256};
+use std::pin::Pin;
 use std::time::Duration;
 
 type HmacSha256 = Hmac<Sha256>;
+
+/// Byte stream returned by [`S3Client::get_object_stream_bounded`].
+pub type BoundedS3ObjectStream =
+    Pin<Box<dyn Stream<Item = Result<Vec<u8>, std::io::Error>> + Send + 'static>>;
 
 /// Local-development fallbacks for MinIO (never accepted in production).
 pub const DEV_DEFAULT_MINIO_ENDPOINT: &str = "http://127.0.0.1:9000";
@@ -936,6 +941,91 @@ impl S3Client {
             .await
             .map(|b| b.to_vec())
             .map_err(|e| AppError::Internal(format!("s3 get_object_bytes body: {e}")))
+    }
+
+    /// Opens a bounded streaming `GET` for anonymous/guest asset downloads.
+    ///
+    /// Rejects a declared `Content-Length` larger than `max_bytes` up front and
+    /// returns a byte-counting stream that yields an error as soon as accumulated
+    /// bytes exceed `max_bytes`, avoiding buffering the full object in memory.
+    pub async fn get_object_stream_bounded(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<(Option<u64>, BoundedS3ObjectStream), AppError> {
+        let max_allowed = max_bytes as u64;
+        let uri = format!(
+            "/{}/{}",
+            Self::uri_encode(bucket, true),
+            Self::uri_encode(key, false)
+        );
+        let empty_hash = hex::encode(Sha256::digest(b""));
+        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[])?;
+
+        let resp = self
+            .http
+            .get(format!("{}{}", self.endpoint, uri))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| AppError::Internal(format!("s3 get_object_stream_bounded: {e}")))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Internal(format!(
+                "s3 get_object_stream_bounded failed ({status}): {body}"
+            )));
+        }
+
+        let declared_len = resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if let Some(len) = declared_len {
+            if len > max_allowed {
+                return Err(AppError::PayloadTooLarge {
+                    code: "ERR_UPLOAD_SIZE_EXCEEDED",
+                    message: format!(
+                        "S3 object exceeds maximum allowed download size: declared {len} bytes, max allowed {max_allowed} bytes"
+                    ),
+                });
+            }
+        }
+
+        let raw = Box::pin(resp.bytes_stream());
+        let counted = stream::unfold(
+            (raw, 0u64, false),
+            move |(mut raw, total, exhausted)| async move {
+                if exhausted {
+                    return None;
+                }
+                let next_chunk = raw.next().await;
+                match next_chunk {
+                    None => None,
+                    Some(Ok(chunk)) => {
+                        let next_total = total.saturating_add(chunk.len() as u64);
+                        if next_total > max_allowed {
+                            return Some((
+                                Err(std::io::Error::other(format!(
+                                    "S3 object exceeded maximum allowed download size of {max_allowed} bytes"
+                                ))),
+                                (raw, next_total, true),
+                            ));
+                        }
+                        Some((Ok(chunk.to_vec()), (raw, next_total, false)))
+                    }
+                    Some(Err(e)) => Some((
+                        Err(std::io::Error::other(format!("s3 stream chunk error: {e}"))),
+                        (raw, total, true),
+                    )),
+                }
+            },
+        );
+        let stream: BoundedS3ObjectStream = Box::pin(counted);
+        Ok((declared_len, stream))
     }
 
     /// Bounded object GET for anonymous/guest asset downloads.

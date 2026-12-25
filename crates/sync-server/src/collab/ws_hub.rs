@@ -415,6 +415,9 @@ enum RemoteFrameOutcome {
     Forward,
     Ignored,
     GapDetected { expected: u64, received: u64 },
+    /// Non-reload `BranchUpdated` catch-up signal with `branch_sequence > applied_sequence`.
+    /// The room must catch up from PostgreSQL without forcing clients into a full reload.
+    CatchUpNeeded { target_sequence: u64 },
 }
 
 #[derive(Debug)]
@@ -422,6 +425,7 @@ enum PubSubRoute {
     Forward(Vec<u8>),
     Ignored,
     GapDetected { expected: u64, received: u64 },
+    CatchUpNeeded { target_sequence: u64 },
 }
 
 #[derive(Debug, Clone)]
@@ -1630,8 +1634,8 @@ impl WsHub {
     ) {
         let result: Result<(), AppError> = async {
             let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
-            let branch_row: Option<(bool, Option<Uuid>)> = sqlx::query_as(
-                "SELECT is_release_locked, head_snapshot_id
+            let branch_row: Option<(bool, Option<Uuid>, i64)> = sqlx::query_as(
+                "SELECT is_release_locked, head_snapshot_id, last_crdt_sequence
                  FROM scene_branches
                  WHERE org_id = $1 AND scene_id = $2 AND id = $3
                  FOR UPDATE",
@@ -1641,7 +1645,7 @@ impl WsHub {
             .bind(branch_id)
             .fetch_optional(&mut *tx)
             .await?;
-            let Some((is_locked, parent_snapshot_id)) = branch_row else {
+            let Some((is_locked, parent_snapshot_id, last_crdt_sequence)) = branch_row else {
                 return Err(AppError::NotFound(format!("branch {branch_id} not found")));
             };
             if is_locked {
@@ -1649,6 +1653,18 @@ impl WsHub {
                     code: "ERR_BRANCH_RELEASE_LOCKED",
                     message: format!("branch {branch_id} became release-locked before compaction"),
                 });
+            }
+            if last_crdt_sequence.max(0) as u64 != branch_sequence {
+                // A newer update already advanced the branch past this late periodic
+                // snapshot; skip cleanly so `head_snapshot_id` can never regress.
+                tracing::debug!(
+                    branch_id = %branch_id,
+                    branch_sequence,
+                    last_crdt_sequence,
+                    "skipping stale periodic CRDT snapshot"
+                );
+                tx.rollback().await?;
+                return Ok(());
             }
 
             let (new_snapshot_id,): (Uuid,) = sqlx::query_as(
@@ -1671,17 +1687,27 @@ impl WsHub {
             .fetch_one(&mut *tx)
             .await?;
 
-            sqlx::query(
+            let branch_updated = sqlx::query(
                 "UPDATE scene_branches
-                 SET head_snapshot_id = $1
-                 WHERE org_id = $2 AND scene_id = $3 AND id = $4",
+                 SET head_snapshot_id = $1, updated_at = NOW()
+                 WHERE id = $2 AND last_crdt_sequence = $3",
             )
             .bind(new_snapshot_id)
-            .bind(org_id)
-            .bind(scene_id)
             .bind(branch_id)
+            .bind(branch_sequence as i64)
             .execute(&mut *tx)
             .await?;
+            if branch_updated.rows_affected() == 0 {
+                // Guarded update lost to a newer branch sequence; roll back the
+                // snapshot insert instead of regressing `head_snapshot_id`.
+                tracing::debug!(
+                    branch_id = %branch_id,
+                    branch_sequence,
+                    "periodic CRDT snapshot guarded update skipped"
+                );
+                tx.rollback().await?;
+                return Ok(());
+            }
 
             tx.commit().await?;
             Ok(())
@@ -2146,6 +2172,151 @@ async fn resync_room_after_gap(
     }
 }
 
+/// Handles a non-reload `BranchUpdated` catch-up signal when the room lags DB:
+/// syncs the room's `Yrs::Doc` from PostgreSQL, then streams the missing durable
+/// `CrdtUpdate` deltas to local subscribers (or full authoritative state as a
+/// `CrdtUpdate` when deltas cannot bridge the gap) so clients converge without a
+/// `BranchUpdated { requires_full_reload: true }` reset.
+async fn resync_room_after_catchup_signal(
+    ctx: &PubSubCatchUpContext,
+    branch_id: Uuid,
+    room: &Arc<BranchRoom>,
+    room_tx: &broadcast::Sender<Vec<u8>>,
+    target_sequence: u64,
+) {
+    let before = room.applied_sequence();
+    match sync_room_to_db_head(ctx, branch_id, room).await {
+        Ok(meta) => {
+            let after = room.applied_sequence();
+            if after > before {
+                let delivered =
+                    broadcast_missing_crdt_deltas(ctx, branch_id, room, room_tx, before, after)
+                        .await;
+                if !delivered {
+                    let (full_state, sequence) = room.encode_full_state_and_sequence();
+                    let full_state_wire = if full_state.is_empty() {
+                        None
+                    } else {
+                        let sha = hex::encode(Sha256::digest(&full_state));
+                        let event = WsEvent::CrdtUpdate {
+                            branch_id,
+                            client_op_id: Uuid::nil(),
+                            payload_hash: sha,
+                            update_bytes: full_state,
+                            lock_proofs: vec![],
+                        };
+                        build_direct_event_wire(
+                            WsMessageType::CrdtUpdate,
+                            sequence,
+                            sequence,
+                            &event,
+                        )
+                        .ok()
+                    };
+                    let wire = full_state_wire.or_else(|| {
+                        build_branch_updated_reload_wire(
+                            0,
+                            branch_id,
+                            &meta,
+                            after.max(meta.branch_sequence),
+                        )
+                        .ok()
+                    });
+                    if let Some(wire) = wire {
+                        room.backpressure.record_attempt();
+                        let _ = room_tx.send(wire);
+                    }
+                }
+                tracing::info!(
+                    %branch_id,
+                    before,
+                    after,
+                    target_sequence,
+                    "synced branch room after non-reload BranchUpdated catch-up signal"
+                );
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                %branch_id,
+                target_sequence,
+                error = %error,
+                "branch room DB catch-up after BranchUpdated signal failed; marking for rehydration"
+            );
+            room.mark_needs_rehydrate();
+        }
+    }
+}
+
+async fn broadcast_missing_crdt_deltas(
+    ctx: &PubSubCatchUpContext,
+    branch_id: Uuid,
+    room: &Arc<BranchRoom>,
+    room_tx: &broadcast::Sender<Vec<u8>>,
+    from_sequence: u64,
+    to_sequence: u64,
+) -> bool {
+    if to_sequence <= from_sequence {
+        return true;
+    }
+    let mut tx = match begin_tenant_tx(&ctx.pool, ctx.org_id, ctx.actor_id).await {
+        Ok(tx) => tx,
+        Err(_) => return false,
+    };
+    let rows: Vec<(i64, Uuid, String, Vec<u8>)> = match sqlx::query_as(
+        "SELECT branch_sequence, client_op_id, payload_hash, update_payload
+         FROM crdt_update_log
+         WHERE org_id = $1
+           AND scene_id = $2
+           AND branch_id = $3
+           AND branch_sequence > $4
+           AND branch_sequence <= $5
+         ORDER BY branch_sequence ASC",
+    )
+    .bind(ctx.org_id)
+    .bind(ctx.scene_id)
+    .bind(branch_id)
+    .bind(from_sequence as i64)
+    .bind(to_sequence as i64)
+    .fetch_all(&mut *tx)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(_) => return false,
+    };
+    if tx.commit().await.is_err() {
+        return false;
+    }
+    let mut expected = from_sequence.saturating_add(1);
+    for (seq, _, _, _) in &rows {
+        let seq = (*seq).max(0) as u64;
+        if seq != expected {
+            return false;
+        }
+        expected = seq.saturating_add(1);
+    }
+    if expected != to_sequence.saturating_add(1) {
+        return false;
+    }
+    for (seq, client_op_id, payload_hash, update_bytes) in rows {
+        let seq = seq.max(0) as u64;
+        let event = WsEvent::CrdtUpdate {
+            branch_id,
+            client_op_id,
+            payload_hash: payload_hash.trim().to_string(),
+            update_bytes,
+            lock_proofs: vec![],
+        };
+        let Ok(wire) = build_direct_event_wire(WsMessageType::CrdtUpdate, seq, seq, &event)
+        else {
+            return false;
+        };
+        room.backpressure.record_attempt();
+        let _ = room_tx.send(wire);
+    }
+    true
+}
+
 /// Validates that a replay cursor fits in PostgreSQL BIGINT (`SA3-05`).
 pub fn replay_cursor_to_i64(last_acked_branch_sequence: u64) -> Result<i64, AppError> {
     i64::try_from(last_acked_branch_sequence).map_err(|_| AppError::BadRequest {
@@ -2303,6 +2474,25 @@ async fn run_pubsub_supervisor(
                                         room.mark_needs_rehydrate();
                                     }
                                 }
+                                Ok(PubSubRoute::CatchUpNeeded { target_sequence }) => {
+                                    tracing::info!(
+                                        %branch_id,
+                                        target_sequence,
+                                        "non-reload BranchUpdated catch-up signal; syncing branch room from DB"
+                                    );
+                                    if let Some(ctx) = catch_up.as_ref() {
+                                        resync_room_after_catchup_signal(
+                                            ctx,
+                                            branch_id,
+                                            &room,
+                                            &room_tx,
+                                            target_sequence,
+                                        )
+                                        .await;
+                                    } else {
+                                        room.mark_needs_rehydrate();
+                                    }
+                                }
                                 Err(error) => {
                                     tracing::warn!(
                                         %branch_id,
@@ -2384,6 +2574,9 @@ fn route_pubsub_payload(
         RemoteFrameOutcome::GapDetected { expected, received } => {
             Ok(PubSubRoute::GapDetected { expected, received })
         }
+        RemoteFrameOutcome::CatchUpNeeded { target_sequence } => {
+            Ok(PubSubRoute::CatchUpNeeded { target_sequence })
+        }
     }
 }
 
@@ -2394,6 +2587,10 @@ fn route_pubsub_payload(
 ///   mark the room for DB catch-up/rehydration WITHOUT advancing `applied_sequence`
 ///   (`AUDIT-P0-05`).
 /// - `BranchUpdated` with `requires_full_reload = true` -> mark room for DB rehydration (`AUDIT-P0-06`).
+/// - `BranchUpdated` with `requires_full_reload = false` -> catch-up signal:
+///   `branch_sequence > 0 && branch_sequence <= applied_sequence` is ignored as
+///   already up-to-date; `branch_sequence > applied_sequence` triggers a clean DB
+///   catch-up without forcing clients into a full reload.
 fn handle_remote_pubsub_frame(
     room: &BranchRoom,
     expected_branch_id: Uuid,
@@ -2479,6 +2676,7 @@ fn handle_remote_pubsub_frame(
             })?;
             let WsEvent::BranchUpdated {
                 branch_id,
+                branch_sequence,
                 requires_full_reload,
                 ..
             } = event
@@ -2497,6 +2695,21 @@ fn handle_remote_pubsub_frame(
             }
             if requires_full_reload {
                 room.mark_needs_rehydrate();
+                return Ok(RemoteFrameOutcome::Forward);
+            }
+            if branch_sequence > 0 {
+                let applied = room.applied_sequence();
+                if branch_sequence <= applied {
+                    // Non-reload catch-up signal for an update we already applied
+                    // (e.g. outbox relay of our own CrdtUpdateCommitted): ignore it
+                    // entirely so connected clients never get a forced full reload.
+                    return Ok(RemoteFrameOutcome::Ignored);
+                }
+                // Room is behind DB: trigger a clean DB catch-up instead of forcing
+                // clients into a full reload.
+                return Ok(RemoteFrameOutcome::CatchUpNeeded {
+                    target_sequence: branch_sequence,
+                });
             }
             Ok(RemoteFrameOutcome::Forward)
         }
@@ -4049,5 +4262,85 @@ mod tests {
         }
         assert!(!limiter.allow(now));
         assert!(limiter.allow(now + Duration::from_secs(1)));
+    }
+
+    fn branch_updated_frame(
+        branch_id: Uuid,
+        sequence: u64,
+        requires_full_reload: bool,
+    ) -> WsFrame {
+        let event = WsEvent::BranchUpdated {
+            branch_id,
+            head_snapshot_id: None,
+            branch_sequence: sequence,
+            requires_full_reload,
+            review_status: ReviewStatus::Wip,
+            is_release_locked: false,
+        };
+        WsFrame::new_reliable(
+            WsMessageType::BranchUpdated,
+            11,
+            0,
+            sequence,
+            serde_json::to_vec(&event).unwrap(),
+            false,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn remote_non_reload_branch_updated_signal_ignores_stale_and_requests_catchup_when_behind() {
+        let room = BranchRoom::new();
+        room.replace_doc_from_update(&[], 5).unwrap();
+        assert_eq!(room.applied_sequence(), 5);
+        assert!(room.is_rehydrated());
+        let epoch_before = room.epoch();
+        let branch_id = Uuid::new_v4();
+        let self_id = Uuid::new_v4();
+        let peer_id = Uuid::new_v4();
+
+        // Stale non-reload catch-up signal: ignored entirely (no de-hydration,
+        // no client reload, not forwarded).
+        let stale = branch_updated_frame(branch_id, 5, false);
+        assert_eq!(
+            handle_remote_pubsub_frame(&room, branch_id, &stale).unwrap(),
+            RemoteFrameOutcome::Ignored
+        );
+        assert_eq!(room.applied_sequence(), 5);
+        assert_eq!(room.epoch(), epoch_before);
+        assert!(room.is_rehydrated());
+        let stale_wire = encode_frame(&stale).unwrap();
+        let stale_env = wrap_pubsub_envelope(peer_id, &stale_wire);
+        assert!(matches!(
+            route_pubsub_payload(&room, branch_id, self_id, &stale_env, false).unwrap(),
+            PubSubRoute::Ignored
+        ));
+
+        // Ahead non-reload catch-up signal: requests clean DB catch-up without
+        // marking the room for full rehydration.
+        let behind = branch_updated_frame(branch_id, 7, false);
+        assert_eq!(
+            handle_remote_pubsub_frame(&room, branch_id, &behind).unwrap(),
+            RemoteFrameOutcome::CatchUpNeeded { target_sequence: 7 }
+        );
+        assert!(room.is_rehydrated());
+        assert_eq!(room.epoch(), epoch_before);
+        let behind_wire = encode_frame(&behind).unwrap();
+        let behind_env = wrap_pubsub_envelope(peer_id, &behind_wire);
+        assert!(matches!(
+            route_pubsub_payload(&room, branch_id, self_id, &behind_env, false).unwrap(),
+            PubSubRoute::CatchUpNeeded {
+                target_sequence: 7
+            }
+        ));
+
+        // Epoch-reset BranchUpdated (merge/release) still marks for rehydration
+        // and is forwarded.
+        let reload = branch_updated_frame(branch_id, 9, true);
+        assert_eq!(
+            handle_remote_pubsub_frame(&room, branch_id, &reload).unwrap(),
+            RemoteFrameOutcome::Forward
+        );
+        assert!(!room.is_rehydrated());
     }
 }

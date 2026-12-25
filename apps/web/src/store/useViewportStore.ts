@@ -2,6 +2,7 @@ import { create } from "zustand";
 import { navigateTo } from "../router/useAppRouter";
 import type { PreFlightAuditReport } from "../types/protocol";
 import { useGovernanceStore } from "./useGovernanceStore";
+import { registerViewportBridge } from "./storeBridge";
 
 export type ScreenRoute =
   | "01_design_system"
@@ -124,6 +125,7 @@ export interface ViewportState {
   triggerHotSwap: () => void;
   setLastAuditReport: (r: PreFlightAuditReport | null) => void;
   setLiveStats: (stats: LiveViewportStats) => void;
+  resetForLogout: () => void;
 }
 
 export const useViewportStore = create<ViewportState>((set, get) => ({
@@ -220,4 +222,26 @@ export const useViewportStore = create<ViewportState>((set, get) => ({
   triggerHotSwap: () => set({ assetStreamStage: "MESHOPT_KTX2_HOTSWAPPED" }),
   setLastAuditReport: (lastAuditReport) => set({ lastAuditReport }),
   setLiveStats: (liveStats) => set({ liveStats }),
+  resetForLogout: () =>
+    set({
+      selectedVertexIds: [],
+      selectedEdgeIds: [],
+      selectedFaceIds: [],
+      activeGizmoAxis: null,
+      editorMode: "object",
+      followUserId: null,
+      assetStreamStage: "RAW_GLB_FALLBACK",
+      lastAuditReport: null,
+      liveStats: {
+        triangles: 0,
+        vertices: 0,
+        drawCalls: 0,
+        meshes: 0,
+        estimatedVramMb: 0,
+      },
+    }),
 }));
+
+registerViewportBridge({
+  resetForLogout: () => useViewportStore.getState().resetForLogout(),
+});

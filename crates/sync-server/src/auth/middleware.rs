@@ -63,14 +63,33 @@ fn parse_ip_candidate(raw: &str) -> Option<IpAddr> {
     trimmed.parse::<SocketAddr>().ok().map(|sa| sa.ip())
 }
 
-/// Reads the first valid client IP from trusted proxy headers if present.
-fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+/// Default trusted reverse-proxy hop count when `TRUSTED_PROXY_HOPS` is unset
+/// or invalid. `0` ignores all forwarding headers (fail closed).
+const DEFAULT_TRUSTED_PROXY_HOPS: usize = 0;
+
+fn parse_trusted_proxy_hops(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_TRUSTED_PROXY_HOPS)
+}
+
+fn trusted_proxy_hops() -> usize {
+    let raw = std::env::var("TRUSTED_PROXY_HOPS").ok();
+    parse_trusted_proxy_hops(raw.as_deref())
+}
+
+/// Resolves the client IP from trusted proxy headers using a right-to-left
+/// hop-count model. Returns `None` when `trusted_hops == 0`, when the chain is
+/// shorter than `trusted_hops`, or when the selected hop is malformed, so
+/// attacker-controlled leftmost `X-Forwarded-For` entries are never trusted.
+fn forwarded_client_ip(headers: &HeaderMap, trusted_hops: usize) -> Option<IpAddr> {
+    if trusted_hops == 0 {
+        return None;
+    }
     if let Some(value) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        for candidate in value.split(',') {
-            if let Some(ip) = parse_ip_candidate(candidate) {
-                return Some(ip);
-            }
-        }
+        return value
+            .rsplit(',')
+            .nth(trusted_hops - 1)
+            .and_then(parse_ip_candidate);
     }
     headers
         .get("x-real-ip")
@@ -94,25 +113,31 @@ fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// Resolves a bounded, validated client IP string for rate-limit bucket keys.
-///
-/// Uses the TCP peer address from `ConnectInfo<SocketAddr>` when available;
-/// trusted local proxy peers may supply the first valid `X-Forwarded-For` /
-/// `X-Real-IP` address. Falls back to the forwarding header only when peer
-/// metadata is absent, and finally to `"unknown"`.
-pub fn resolve_client_ip(peer: Option<IpAddr>, headers: &HeaderMap) -> String {
+fn resolve_client_ip_with_hops(
+    peer: Option<IpAddr>,
+    headers: &HeaderMap,
+    trusted_hops: usize,
+) -> String {
     if let Some(peer_ip) = peer {
-        if is_trusted_proxy_ip(peer_ip) {
-            if let Some(forwarded) = forwarded_client_ip(headers) {
+        if trusted_hops > 0 && is_trusted_proxy_ip(peer_ip) {
+            if let Some(forwarded) = forwarded_client_ip(headers, trusted_hops) {
                 return forwarded.to_string();
             }
         }
         return peer_ip.to_string();
     }
-    if let Some(forwarded) = forwarded_client_ip(headers) {
-        return forwarded.to_string();
-    }
     "unknown".to_string()
+}
+
+/// Resolves a bounded, validated client IP string for rate-limit bucket keys.
+///
+/// Uses the TCP peer address from `ConnectInfo<SocketAddr>` as the default
+/// identity. Forwarding headers (`X-Forwarded-For` / `X-Real-IP`) are honored
+/// ONLY when `TRUSTED_PROXY_HOPS >= 1`, the TCP peer is a loopback/private
+/// trusted proxy, and the selected right-to-left hop parses as a valid IP.
+/// Falls back to the peer address, and finally to `"unknown"`.
+pub fn resolve_client_ip(peer: Option<IpAddr>, headers: &HeaderMap) -> String {
+    resolve_client_ip_with_hops(peer, headers, trusted_proxy_hops())
 }
 
 /// Axum extractor yielding a validated, bounded client IP key.
@@ -215,5 +240,95 @@ pub(super) fn parse_org_role(s: &str) -> OrgRole {
         "ORG_OWNER" => OrgRole::OrgOwner,
         "ORG_ADMIN" => OrgRole::OrgAdmin,
         _ => OrgRole::Member,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn headers_with(name: &'static str, value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(name, HeaderValue::from_str(value).expect("valid header value"));
+        headers
+    }
+
+    fn ip(raw: &str) -> IpAddr {
+        raw.parse::<IpAddr>().expect("valid test IP")
+    }
+
+    #[test]
+    fn trusted_proxy_hops_defaults_to_zero_and_rejects_invalid_values() {
+        assert_eq!(parse_trusted_proxy_hops(None), 0);
+        assert_eq!(parse_trusted_proxy_hops(Some("")), 0);
+        assert_eq!(parse_trusted_proxy_hops(Some("0")), 0);
+        assert_eq!(parse_trusted_proxy_hops(Some("-1")), 0);
+        assert_eq!(parse_trusted_proxy_hops(Some("garbage")), 0);
+        assert_eq!(parse_trusted_proxy_hops(Some(" 2 ")), 2);
+        assert_eq!(parse_trusted_proxy_hops(Some("999")), 999);
+    }
+
+    #[test]
+    fn zero_trusted_hops_ignores_forwarded_headers() {
+        let headers = headers_with("x-forwarded-for", "203.0.113.7");
+        let peer = Some(ip("127.0.0.1"));
+        assert_eq!(resolve_client_ip_with_hops(peer, &headers, 0), "127.0.0.1");
+        assert_eq!(forwarded_client_ip(&headers, 0), None);
+    }
+
+    #[test]
+    fn one_trusted_hop_selects_rightmost_xff_entry_not_leftmost_spoof() {
+        let headers = headers_with("x-forwarded-for", "1.2.3.4, 203.0.113.50");
+        let loopback = Some(ip("127.0.0.1"));
+        assert_eq!(
+            resolve_client_ip_with_hops(loopback, &headers, 1),
+            "203.0.113.50"
+        );
+    }
+
+    #[test]
+    fn two_trusted_hops_select_second_entry_from_right() {
+        let headers = headers_with("x-forwarded-for", "198.51.100.9, 203.0.113.50, 10.0.0.7");
+        let private_peer = Some(ip("10.1.0.5"));
+        assert_eq!(
+            resolve_client_ip_with_hops(private_peer, &headers, 2),
+            "203.0.113.50"
+        );
+    }
+
+    #[test]
+    fn untrusted_peer_or_missing_peer_never_uses_forwarded_headers() {
+        let headers = headers_with("x-forwarded-for", "203.0.113.50");
+        let public_peer = Some(ip("8.8.8.8"));
+        assert_eq!(
+            resolve_client_ip_with_hops(public_peer, &headers, 2),
+            "8.8.8.8"
+        );
+        assert_eq!(resolve_client_ip_with_hops(None, &headers, 2), "unknown");
+    }
+
+    #[test]
+    fn short_or_malformed_xff_chain_falls_back_to_peer() {
+        let short = headers_with("x-forwarded-for", "203.0.113.50");
+        let loopback = Some(ip("127.0.0.1"));
+        assert_eq!(resolve_client_ip_with_hops(loopback, &short, 2), "127.0.0.1");
+
+        let malformed = headers_with("x-forwarded-for", "attacker-junk, not-an-ip");
+        assert_eq!(
+            resolve_client_ip_with_hops(loopback, &malformed, 1),
+            "127.0.0.1"
+        );
+    }
+
+    #[test]
+    fn x_real_ip_is_used_only_behind_trusted_proxy() {
+        let headers = headers_with("x-real-ip", "203.0.113.77");
+        let loopback = Some(ip("127.0.0.1"));
+        assert_eq!(
+            resolve_client_ip_with_hops(loopback, &headers, 1),
+            "203.0.113.77"
+        );
+        assert_eq!(resolve_client_ip_with_hops(loopback, &headers, 0), "127.0.0.1");
     }
 }

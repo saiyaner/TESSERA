@@ -247,20 +247,29 @@ fn reject_external_uri(uri: &str) -> Result<(), InspectorError> {
 /// Lightweight image header dimension & GPU bytes-per-pixel reader supporting
 /// PNG, JPEG, WebP, and KTX2 without requiring heavy full-image decoding in WASM.
 fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
-    // 1. PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24)
+    // 1. PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24,
+    //    bit depth @ byte 24, color type @ byte 25).
     if data.len() >= 26
         && data.starts_with(b"\x89PNG\r\n\x1a\n")
         && data.get(12..16).is_some_and(|chunk| chunk == b"IHDR")
     {
         let w = read_u32_be(data, 16)?;
         let h = read_u32_be(data, 20)?;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let bit_depth = data.get(24).copied()?;
         let color_type = data.get(25).copied()?;
-        // GPU uploads RGB/RGBA as 4 bytes/pixel; single-channel grayscale as 1 bpp.
-        let bpp = match color_type {
+        let channels = match color_type {
             0 => 1,
+            2 => 3,
+            3 => 1,
             4 => 2,
+            6 => 4,
             _ => 4,
         };
+        let bytes_per_sample = if bit_depth == 16 { 2 } else { 1 };
+        let bpp = channels * bytes_per_sample;
         return Some((w, h, bpp));
     }
 
@@ -268,6 +277,9 @@ fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
     if data.len() >= 28 && data.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
         let w = read_u32_le(data, 20)?;
         let h = read_u32_le(data, 24)?;
+        if w == 0 || h == 0 {
+            return None;
+        }
         // GPU block-compressed KTX2 (UASTC/ETC1S) averages ~1 byte/pixel in VRAM
         return Some((w, h, 1));
     }
@@ -300,6 +312,9 @@ fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
             if matches!(marker, 0xC0..=0xC2) && i + 7 <= data.len() {
                 let h = u32::from(read_u16_be(data, i + 3)?);
                 let w = u32::from(read_u16_be(data, i + 5)?);
+                if w == 0 || h == 0 {
+                    return None;
+                }
                 return Some((w, h, 4));
             }
             if seg_len < 2 {
@@ -310,26 +325,433 @@ fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
     }
 
     // 4. WebP: RIFF....WEBP (VP8X / VP8L / VP8 )
-    if data.len() >= 30
+    if data.len() >= 20
         && data.starts_with(b"RIFF")
         && data.get(8..12).is_some_and(|chunk| chunk == b"WEBP")
     {
         let chunk = data.get(12..16);
-        if chunk.is_some_and(|c| c == b"VP8X") {
+        if chunk.is_some_and(|c| c == b"VP8X") && data.len() >= 30 {
             let w = 1 + read_u24_le(data, 24)?;
             let h = 1 + read_u24_le(data, 27)?;
-            return Some((w, h, 4));
+            return (w > 0 && h > 0).then_some((w, h, 4));
+        }
+        if chunk.is_some_and(|c| c == b"VP8L") && data.len() >= 25 && data.get(20) == Some(&0x2F) {
+            let bits = read_u32_le(data, 21)?;
+            let w = (bits & 0x3FFF) + 1;
+            let h = ((bits >> 14) & 0x3FFF) + 1;
+            return (w > 0 && h > 0).then_some((w, h, 4));
         }
         if chunk.is_some_and(|c| c == b"VP8 ")
+            && data.len() >= 30
             && data.get(23..26).is_some_and(|sig| sig == b"\x9d\x01\x2a")
         {
             let w = (read_u16_le(data, 26)? & 0x3FFF) as u32;
             let h = (read_u16_le(data, 28)? & 0x3FFF) as u32;
-            return Some((w, h, 4));
+            return (w > 0 && h > 0).then_some((w, h, 4));
         }
     }
 
     None
+}
+
+/// Explicitly validates all glTF JSON references/bounds BEFORE any `gltf` crate
+/// iterator/accessor is invoked.
+///
+/// `gltf::Gltf::from_slice` runs gltf-json's validation hooks, including
+/// `primitive_validate_hook` which indexes `root.accessors[idx]` without bounds
+/// checking and panics on malicious `POSITION` indices. Parsing therefore uses
+/// `from_slice_without_validation` and this validator enforces every safety-critical
+/// bounds/reference/semantic invariant explicitly.
+fn validate_gltf_structure_strict(root: &gltf::json::Root) -> Result<(), String> {
+    use gltf::json::validation::Checked;
+
+    for ext in &root.extensions_required {
+        if !gltf::json::extensions::ENABLED_EXTENSIONS.contains(&ext.as_str()) {
+            return Err(format!("unsupported required extension '{ext}'"));
+        }
+    }
+
+    for (i, buffer) in root.buffers.iter().enumerate() {
+        if usize::try_from(buffer.byte_length.0).is_err() {
+            return Err(format!("buffer[{i}] byteLength is oversized"));
+        }
+    }
+
+    for (i, view) in root.buffer_views.iter().enumerate() {
+        let buffer_index = view.buffer.value();
+        if buffer_index >= root.buffers.len() {
+            return Err(format!(
+                "bufferView[{i}] references missing buffer {buffer_index}"
+            ));
+        }
+        if usize::try_from(view.byte_length.0).is_err() {
+            return Err(format!("bufferView[{i}] byteLength is oversized"));
+        }
+        if let Some(offset) = view.byte_offset.as_ref() {
+            if usize::try_from(offset.0).is_err() {
+                return Err(format!("bufferView[{i}] byteOffset is oversized"));
+            }
+        }
+        if let Some(stride) = view.byte_stride.as_ref() {
+            if !(4..=252).contains(&stride.0) {
+                return Err(format!(
+                    "bufferView[{i}] invalid byteStride {}",
+                    stride.0
+                ));
+            }
+        }
+        if let Some(target) = view.target.as_ref() {
+            if !matches!(target, Checked::Valid(_)) {
+                return Err(format!("bufferView[{i}] invalid target"));
+            }
+        }
+    }
+
+    for (i, accessor) in root.accessors.iter().enumerate() {
+        if !matches!(accessor.component_type, Checked::Valid(_)) {
+            return Err(format!("accessor[{i}] invalid componentType"));
+        }
+        if !matches!(accessor.type_, Checked::Valid(_)) {
+            return Err(format!("accessor[{i}] invalid type"));
+        }
+        if usize::try_from(accessor.count.0).is_err() {
+            return Err(format!("accessor[{i}] count is oversized"));
+        }
+        if let Some(offset) = accessor.byte_offset.as_ref() {
+            if usize::try_from(offset.0).is_err() {
+                return Err(format!("accessor[{i}] byteOffset is oversized"));
+            }
+        }
+        if let Some(view_index) = accessor.buffer_view.as_ref() {
+            if view_index.value() >= root.buffer_views.len() {
+                return Err(format!(
+                    "accessor[{i}] references missing bufferView {}",
+                    view_index.value()
+                ));
+            }
+        } else if accessor.sparse.is_none() {
+            return Err(format!(
+                "accessor[{i}] is missing bufferView and sparse storage"
+            ));
+        }
+        if let Some(sparse) = accessor.sparse.as_ref() {
+            if sparse.indices.buffer_view.value() >= root.buffer_views.len() {
+                return Err(format!(
+                    "accessor[{i}] sparse indices reference missing bufferView {}",
+                    sparse.indices.buffer_view.value()
+                ));
+            }
+            if sparse.values.buffer_view.value() >= root.buffer_views.len() {
+                return Err(format!(
+                    "accessor[{i}] sparse values reference missing bufferView {}",
+                    sparse.values.buffer_view.value()
+                ));
+            }
+            if !matches!(sparse.indices.component_type, Checked::Valid(_)) {
+                return Err(format!(
+                    "accessor[{i}] sparse indices have invalid componentType"
+                ));
+            }
+            if usize::try_from(sparse.count.0).is_err() {
+                return Err(format!("accessor[{i}] sparse count is oversized"));
+            }
+        }
+    }
+
+    for (i, sampler) in root.samplers.iter().enumerate() {
+        if let Some(filter) = sampler.mag_filter.as_ref() {
+            if !matches!(filter, Checked::Valid(_)) {
+                return Err(format!("sampler[{i}] invalid magFilter"));
+            }
+        }
+        if let Some(filter) = sampler.min_filter.as_ref() {
+            if !matches!(filter, Checked::Valid(_)) {
+                return Err(format!("sampler[{i}] invalid minFilter"));
+            }
+        }
+        if !matches!(sampler.wrap_s, Checked::Valid(_))
+            || !matches!(sampler.wrap_t, Checked::Valid(_))
+        {
+            return Err(format!("sampler[{i}] invalid wrap mode"));
+        }
+    }
+
+    for (i, image) in root.images.iter().enumerate() {
+        let has_view = image.buffer_view.is_some();
+        let has_uri = image.uri.is_some();
+        if has_view && has_uri {
+            return Err(format!("image[{i}] defines both bufferView and uri"));
+        }
+        if has_view && image.mime_type.is_none() {
+            return Err(format!("image[{i}] with bufferView is missing mimeType"));
+        }
+        if !has_view && !has_uri {
+            return Err(format!("image[{i}] defines neither bufferView nor uri"));
+        }
+        if let Some(view_index) = image.buffer_view.as_ref() {
+            if view_index.value() >= root.buffer_views.len() {
+                return Err(format!(
+                    "image[{i}] references missing bufferView {}",
+                    view_index.value()
+                ));
+            }
+        }
+    }
+
+    for (i, texture) in root.textures.iter().enumerate() {
+        let source = texture.source.value();
+        if source >= root.images.len() {
+            return Err(format!("texture[{i}] references missing image {source}"));
+        }
+        if let Some(sampler_index) = texture.sampler.as_ref() {
+            if sampler_index.value() >= root.samplers.len() {
+                return Err(format!(
+                    "texture[{i}] references missing sampler {}",
+                    sampler_index.value()
+                ));
+            }
+        }
+    }
+
+    for (i, material) in root.materials.iter().enumerate() {
+        if !matches!(material.alpha_mode, Checked::Valid(_)) {
+            return Err(format!("material[{i}] invalid alphaMode"));
+        }
+        let texture_refs = [
+            material
+                .pbr_metallic_roughness
+                .base_color_texture
+                .as_ref()
+                .map(|info| info.index.value()),
+            material
+                .pbr_metallic_roughness
+                .metallic_roughness_texture
+                .as_ref()
+                .map(|info| info.index.value()),
+            material
+                .normal_texture
+                .as_ref()
+                .map(|info| info.index.value()),
+            material
+                .occlusion_texture
+                .as_ref()
+                .map(|info| info.index.value()),
+            material
+                .emissive_texture
+                .as_ref()
+                .map(|info| info.index.value()),
+        ];
+        for (slot, maybe_index) in texture_refs.into_iter().enumerate() {
+            if let Some(index) = maybe_index {
+                if index >= root.textures.len() {
+                    return Err(format!(
+                        "material[{i}] texture reference slot {slot} points to missing texture {index}"
+                    ));
+                }
+            }
+        }
+    }
+
+    for (i, node) in root.nodes.iter().enumerate() {
+        if let Some(mesh_index) = node.mesh.as_ref() {
+            if mesh_index.value() >= root.meshes.len() {
+                return Err(format!(
+                    "node[{i}] references missing mesh {}",
+                    mesh_index.value()
+                ));
+            }
+        }
+        if let Some(skin_index) = node.skin.as_ref() {
+            if skin_index.value() >= root.skins.len() {
+                return Err(format!(
+                    "node[{i}] references missing skin {}",
+                    skin_index.value()
+                ));
+            }
+        }
+        if let Some(camera_index) = node.camera.as_ref() {
+            if camera_index.value() >= root.cameras.len() {
+                return Err(format!(
+                    "node[{i}] references missing camera {}",
+                    camera_index.value()
+                ));
+            }
+        }
+        if let Some(children) = node.children.as_ref() {
+            for child in children {
+                if child.value() >= root.nodes.len() {
+                    return Err(format!(
+                        "node[{i}] references missing child node {}",
+                        child.value()
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(scene_index) = root.scene.as_ref() {
+        if scene_index.value() >= root.scenes.len() {
+            return Err(format!(
+                "default scene references missing scene {}",
+                scene_index.value()
+            ));
+        }
+    }
+    for (i, scene) in root.scenes.iter().enumerate() {
+        for node_index in &scene.nodes {
+            if node_index.value() >= root.nodes.len() {
+                return Err(format!(
+                    "scene[{i}] references missing node {}",
+                    node_index.value()
+                ));
+            }
+        }
+    }
+
+    for (i, skin) in root.skins.iter().enumerate() {
+        if let Some(ibm_index) = skin.inverse_bind_matrices.as_ref() {
+            if ibm_index.value() >= root.accessors.len() {
+                return Err(format!(
+                    "skin[{i}] inverseBindMatrices references missing accessor {}",
+                    ibm_index.value()
+                ));
+            }
+        }
+        for joint in &skin.joints {
+            if joint.value() >= root.nodes.len() {
+                return Err(format!(
+                    "skin[{i}] references missing joint node {}",
+                    joint.value()
+                ));
+            }
+        }
+        if let Some(skeleton_index) = skin.skeleton.as_ref() {
+            if skeleton_index.value() >= root.nodes.len() {
+                return Err(format!(
+                    "skin[{i}] skeleton references missing node {}",
+                    skeleton_index.value()
+                ));
+            }
+        }
+    }
+
+    for (i, animation) in root.animations.iter().enumerate() {
+        for (si, sampler) in animation.samplers.iter().enumerate() {
+            if sampler.input.value() >= root.accessors.len()
+                || sampler.output.value() >= root.accessors.len()
+            {
+                return Err(format!(
+                    "animation[{i}].samplers[{si}] references missing accessor"
+                ));
+            }
+            if !matches!(sampler.interpolation, Checked::Valid(_)) {
+                return Err(format!(
+                    "animation[{i}].samplers[{si}] has invalid interpolation"
+                ));
+            }
+        }
+        for (ci, channel) in animation.channels.iter().enumerate() {
+            if channel.sampler.value() >= animation.samplers.len() {
+                return Err(format!(
+                    "animation[{i}].channels[{ci}] references missing sampler {}",
+                    channel.sampler.value()
+                ));
+            }
+            if channel.target.node.value() >= root.nodes.len() {
+                return Err(format!(
+                    "animation[{i}].channels[{ci}] references missing node {}",
+                    channel.target.node.value()
+                ));
+            }
+            if !matches!(channel.target.path, Checked::Valid(_)) {
+                return Err(format!(
+                    "animation[{i}].channels[{ci}] has invalid target path"
+                ));
+            }
+        }
+    }
+
+    for (mesh_index, mesh) in root.meshes.iter().enumerate() {
+        for (prim_index, primitive) in mesh.primitives.iter().enumerate() {
+            if !matches!(primitive.mode, Checked::Valid(_)) {
+                return Err(format!(
+                    "mesh[{mesh_index}].primitives[{prim_index}] has invalid mode"
+                ));
+            }
+            let mut has_position = false;
+            for (semantic_key, accessor_index) in &primitive.attributes {
+                let semantic = match semantic_key.as_ref() {
+                    Checked::Valid(semantic) => semantic,
+                    Checked::Invalid => {
+                        return Err(format!(
+                            "mesh[{mesh_index}].primitives[{prim_index}] has invalid attribute semantic"
+                        ));
+                    }
+                };
+                let accessor_index = accessor_index.value();
+                if accessor_index >= root.accessors.len() {
+                    return Err(format!(
+                        "mesh[{mesh_index}].primitives[{prim_index}] attribute references missing accessor {accessor_index}"
+                    ));
+                }
+                if matches!(semantic, Semantic::Positions) {
+                    has_position = true;
+                    let position_accessor = &root.accessors[accessor_index];
+                    let min_ok = position_accessor.min.as_ref().is_some_and(|min| {
+                        serde_json::from_value::<[f32; 3]>(min.clone()).is_ok()
+                    });
+                    let max_ok = position_accessor.max.as_ref().is_some_and(|max| {
+                        serde_json::from_value::<[f32; 3]>(max.clone()).is_ok()
+                    });
+                    if !min_ok || !max_ok {
+                        return Err(format!(
+                            "mesh[{mesh_index}].primitives[{prim_index}] POSITION accessor is missing valid min/max bounds"
+                        ));
+                    }
+                }
+            }
+            if !has_position {
+                return Err(format!(
+                    "mesh[{mesh_index}].primitives[{prim_index}] is missing POSITION attribute"
+                ));
+            }
+            if let Some(indices) = primitive.indices.as_ref() {
+                if indices.value() >= root.accessors.len() {
+                    return Err(format!(
+                        "mesh[{mesh_index}].primitives[{prim_index}] indices reference missing accessor {}",
+                        indices.value()
+                    ));
+                }
+            }
+            if let Some(material_index) = primitive.material.as_ref() {
+                if material_index.value() >= root.materials.len() {
+                    return Err(format!(
+                        "mesh[{mesh_index}].primitives[{prim_index}] references missing material {}",
+                        material_index.value()
+                    ));
+                }
+            }
+            if let Some(targets) = primitive.targets.as_ref() {
+                for (ti, target) in targets.iter().enumerate() {
+                    let morph_refs = [
+                        target.positions.as_ref(),
+                        target.normals.as_ref(),
+                        target.tangents.as_ref(),
+                    ];
+                    for maybe_index in morph_refs.into_iter().flatten() {
+                        if maybe_index.value() >= root.accessors.len() {
+                            return Err(format!(
+                                "mesh[{mesh_index}].primitives[{prim_index}].targets[{ti}] references missing accessor {}",
+                                maybe_index.value()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Decodes a base64 `data:` URI payload (at most [`MAX_ASSET_BYTES`]).
@@ -501,7 +923,7 @@ pub fn inspect_asset(
 ) -> Result<PreFlightAuditReport, InspectorError> {
     let (json_bytes, bin_chunk) = extract_gltf_payloads(bytes)?;
 
-    let gltf_doc = gltf::Gltf::from_slice(json_bytes)
+    let gltf_doc = gltf::Gltf::from_slice_without_validation(json_bytes)
         .map_err(|e| InspectorError::GltfParseError(e.to_string()))?;
 
     // Verify glTF 2.0 version
@@ -514,6 +936,11 @@ pub fn inspect_asset(
             .unwrap_or(0);
         return Err(InspectorError::UnsupportedGltfVersion(major));
     }
+
+    // Validate all JSON references/bounds/semantics before invoking any gltf
+    // iterator/accessor that assumes pre-validated indices.
+    validate_gltf_structure_strict(gltf_doc.as_json())
+        .map_err(|detail| InspectorError::GltfParseError(format!("invalid glTF structure: {detail}")))?;
 
     // Security gate: reject external URIs (`file://`, `http://`, `https://`, relative paths)
     for buffer in gltf_doc.buffers() {
@@ -866,5 +1293,64 @@ mod tests {
         let one_mib = 1024 * 1024;
         assert_eq!(round_vram_mb(one_mib * 12345 / 10000), 1.23);
         assert_eq!(round_vram_mb(one_mib * 726 / 100), 7.26);
+    }
+
+    #[test]
+    fn malicious_gltf_primitive_indices_and_image_descriptors_return_errors_without_panicking() {
+        let cases = [
+            r#"{"asset":{"version":"2.0"},"meshes":[{"primitives":[{"attributes":{"POSITION":99}}]}]}"#,
+            r#"{"asset":{"version":"2.0"},"images":[{}]}"#,
+        ];
+        for json in cases {
+            let glb = pack_glb_chunks(&[(GLB_CHUNK_JSON, padded_json(json.as_bytes()))], None);
+            let result = inspect_asset(&glb, None);
+            assert!(
+                result.is_err(),
+                "expected clean error for {json}, got {result:?}"
+            );
+            assert!(
+                matches!(result, Err(InspectorError::GltfParseError(_))),
+                "expected GltfParseError for {json}"
+            );
+        }
+    }
+
+    #[test]
+    fn png_16_bit_sets_bytes_per_pixel_from_bit_depth_and_channels() {
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        png.extend_from_slice(&13u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&64u32.to_be_bytes());
+        png.extend_from_slice(&32u32.to_be_bytes());
+        png.push(16); // 2 bytes per sample
+        png.push(6); // RGBA = 4 channels -> 8 bpp
+        png.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(inspect_image_header(&png), Some((64, 32, 8)));
+
+        // 16-bit grayscale = 1 channel * 2 bytes/sample = 2 bpp
+        let mut gray16 = png.clone();
+        gray16[25] = 0;
+        assert_eq!(inspect_image_header(&gray16), Some((64, 32, 2)));
+
+        // 8-bit RGBA = 4 bpp
+        let mut rgba8 = png;
+        rgba8[24] = 8;
+        assert_eq!(inspect_image_header(&rgba8), Some((64, 32, 4)));
+    }
+
+    #[test]
+    fn webp_vp8l_header_dimensions_are_parsed() {
+        let mut vp8l = Vec::new();
+        vp8l.extend_from_slice(b"RIFF");
+        vp8l.extend_from_slice(&21u32.to_le_bytes());
+        vp8l.extend_from_slice(b"WEBP");
+        vp8l.extend_from_slice(b"VP8L");
+        vp8l.extend_from_slice(&5u32.to_le_bytes());
+        vp8l.push(0x2F);
+        let bits = (320u32 - 1) | ((200u32 - 1) << 14);
+        vp8l.extend_from_slice(&bits.to_le_bytes());
+        assert_eq!(vp8l.len(), 25);
+        assert_eq!(inspect_image_header(&vp8l), Some((320, 200, 4)));
     }
 }

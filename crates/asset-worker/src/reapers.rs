@@ -307,6 +307,7 @@ async fn build_branch_updated_frame(
     branch_id: Uuid,
     override_sequence: Option<u64>,
     override_head_snapshot_id: Option<Uuid>,
+    requires_full_reload: bool,
 ) -> Result<Option<(Uuid, Vec<u8>)>, WorkerError> {
     let Some(meta) = load_branch_durable_meta(pool, org_id, branch_id).await? else {
         return Ok(None);
@@ -316,7 +317,7 @@ async fn build_branch_updated_frame(
         branch_id,
         head_snapshot_id: override_head_snapshot_id.or(meta.head_snapshot_id),
         branch_sequence,
-        requires_full_reload: true,
+        requires_full_reload,
         review_status: meta.review_status,
         is_release_locked: meta.is_release_locked,
     };
@@ -354,6 +355,7 @@ async fn build_outbox_branch_frame(
                 branch_id,
                 payload_u64(payload, "branch_sequence"),
                 None,
+                false,
             )
             .await
         }
@@ -370,6 +372,7 @@ async fn build_outbox_branch_frame(
                 branch_id,
                 payload_u64(payload, "branch_sequence"),
                 payload_uuid(payload, "merged_snapshot_id"),
+                true,
             )
             .await
         }
@@ -383,6 +386,7 @@ async fn build_outbox_branch_frame(
                 branch_id,
                 payload_u64(payload, "branch_sequence"),
                 payload_uuid(payload, "release_snapshot_id"),
+                true,
             )
             .await
         }
@@ -450,14 +454,14 @@ async fn build_outbox_branch_frame(
                 )?;
                 Ok(Some((branch_id, wire)))
             } else {
-                build_branch_updated_frame(pool, *org_id, branch_id, None, None).await
+                build_branch_updated_frame(pool, *org_id, branch_id, None, None, false).await
             }
         }
         _ => {
             let Some(branch_id) = branch_from_payload.or(branch_from_aggregate) else {
                 return Ok(None);
             };
-            build_branch_updated_frame(pool, *org_id, branch_id, None, None).await
+            build_branch_updated_frame(pool, *org_id, branch_id, None, None, false).await
         }
     }
 }

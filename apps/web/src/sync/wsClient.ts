@@ -273,18 +273,27 @@ export class TesseraSyncEngine {
       this.sentFrames.delete(key);
 
       // Correlate by tracked frame kind; fall back to ACK shape for direct engine calls.
+      // A successful lock ACK carries both `client_op_id` (acquire_request_id) and
+      // `fencing_token`, so prefer Lock whenever a fencing token is present.
+      const explicitKind = (ack as FrameAck & { kind?: SentFrameKind }).kind;
       const kind: SentFrameKind =
+        explicitKind ??
         tracked?.kind ??
-        (ack.client_op_id
-          ? "CrdtUpdate"
-          : typeof ack.fencing_token === "number"
-            ? "Lock"
+        (typeof ack.fencing_token === "number"
+          ? "Lock"
+          : ack.client_op_id
+            ? "CrdtUpdate"
             : "Replay");
+
+      // Lock ACKs (accepted or rejected, e.g. ERR_BRANCH_RELEASE_LOCKED on acquire)
+      // never own pending CRDT ops. Skip all CRDT rollback/cursor handling so lock
+      // rejections cannot create phantom rollback rows or force a full reload.
+      if (kind === "Lock") continue;
+
       const clientOpId = ack.client_op_id ?? tracked?.clientOpId ?? null;
 
       if (ack.accepted) {
-        // Lock ACKs never own pending CRDT ops or advance the branch sequence cursor.
-        if (kind !== "Lock" && clientOpId) {
+        if (clientOpId) {
           await this.db.removePendingOp(clientOpId);
           ackedCount += 1;
         }
@@ -297,16 +306,20 @@ export class TesseraSyncEngine {
       const terminal = ack.error_code ? TERMINAL_REJECTION_CODES[ack.error_code] : undefined;
       if (!terminal || !clientOpId) continue;
 
+      // `markPendingOpRolledBack` returns the reverted record only when the op
+      // actually exists; missing/unknown IDs must never emit a phantom notice
+      // (which would inject "unknown_node" rows and force a full reload).
       const updated = await this.db.markPendingOpRolledBack(
         clientOpId,
         terminal.status,
         `${terminal.reason} [${ack.error_code}]`
       );
+      if (!updated) continue;
       rolledBack.push({
         clientOpId,
-        nodeUuidPath: updated?.node_uuid_path ?? "unknown_node",
+        nodeUuidPath: updated.node_uuid_path,
         errorCode: ack.error_code!,
-        message: `Selective rollback applied to '${updated?.node_uuid_path ?? clientOpId}' (${ack.error_code}).`,
+        message: `Selective rollback applied to '${updated.node_uuid_path}' (${ack.error_code}).`,
         occurredAtMs: Date.now(),
       });
     }
@@ -545,10 +558,12 @@ export class LiveBranchWsClient {
             const lockNodeKey = String(ack.acked_message_id);
             const lockNode = this.sentLockNodes.get(lockNodeKey);
             if (lockNode) this.sentLockNodes.delete(lockNodeKey);
-            this.handlers.onAck?.(ack, decoded, sentInfo?.kind, lockNode);
+            const effectiveKind = sentInfo?.kind ?? (lockNode ? "Lock" : undefined);
+            this.handlers.onAck?.(ack, decoded, effectiveKind, lockNode);
             if (!ack.accepted && ack.error_code === "ERR_SNAPSHOT_TOO_LARGE_USE_REST") {
               void this.bootstrapFromRestSnapshot(branchId);
-            } else {
+            } else if (effectiveKind !== "Lock") {
+              // Lock ACKs are terminal for lock state only and never touch the CRDT queue.
               void this.engine
                 .reconcileServerAcks(branchId, [ack])
                 .then((res) => {

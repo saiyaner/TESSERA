@@ -9,7 +9,7 @@ import type {
   SessionDto,
   WorkspaceDto,
 } from "../types/protocol";
-import { getGovernanceBridge, getSceneBridge } from "./storeBridge";
+import { getGovernanceBridge, getSceneBridge, getViewportBridge } from "./storeBridge";
 
 // Purge any legacy client-side auth storage entries if present from earlier builds.
 try {
@@ -30,17 +30,63 @@ function makeInitials(name: string): string {
   return ((first[0] ?? "T") + (last[0] ?? "S")).toUpperCase();
 }
 
-function mapSessionDtosToItems(sessions: SessionDto[]): ActiveSessionItem[] {
+function decodeBase64UrlSegment(segment: string): string | null {
+  try {
+    const normalized = segment.replace(/-/g, "+").replace(/_/g, "/");
+    const padding = (4 - (normalized.length % 4)) % 4;
+    const binary = atob(normalized + "=".repeat(padding));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function parseJwtClaims(token: string | null | undefined): Record<string, unknown> | null {
+  if (!token) return null;
+  const parts = token.split(".");
+  if (parts.length < 2) return null;
+  const payloadText = decodeBase64UrlSegment(parts[1] ?? "");
+  if (!payloadText) return null;
+  try {
+    const parsed: unknown = JSON.parse(payloadText);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Malformed JWT payload; treat as no claims.
+  }
+  return null;
+}
+
+function getActiveSessionIdFromToken(token: string | null | undefined): string | null {
+  const claims = parseJwtClaims(token);
+  if (!claims) return null;
+  const sessionId = claims.session_id ?? claims.sid;
+  return typeof sessionId === "string" && sessionId.length > 0 ? sessionId : null;
+}
+
+function isTokenMfaVerified(token: string | null | undefined): boolean {
+  return parseJwtClaims(token)?.mfa_verified === true;
+}
+
+function mapSessionDtosToItems(
+  sessions: SessionDto[],
+  activeSessionId: string | null
+): ActiveSessionItem[] {
   const ordered = [...sessions].sort(
     (a, b) => Date.parse(b.issued_at) - Date.parse(a.issued_at)
   );
-  return ordered.map((session, index) => ({
+  return ordered.map((session) => ({
     sessionId: session.session_id,
     device: `Web Session • ${session.org_role}`,
     ip: session.org_id.slice(0, 8),
     mfaVerified: session.mfa_verified,
     lastSeen: `expires ${session.expires_at}`,
-    current: index === 0,
+    current: activeSessionId !== null && session.session_id === activeSessionId,
   }));
 }
 
@@ -69,16 +115,19 @@ async function loadLiveIdentityContext(): Promise<LiveIdentityContext> {
   const organizations = orgsRes.status === "fulfilled" ? orgsRes.value : [];
   const workspaces = workspacesRes.status === "fulfilled" ? workspacesRes.value : [];
   const sessionDtos = sessionsRes.status === "fulfilled" ? sessionsRes.value.sessions : [];
-  const sessions = mapSessionDtosToItems(sessionDtos);
+  const activeSessionId = getActiveSessionIdFromToken(apiClient.getAccessToken());
+  const sessions = mapSessionDtosToItems(sessionDtos, activeSessionId);
 
-  const newestSession = [...sessionDtos].sort(
-    (a, b) => Date.parse(b.issued_at) - Date.parse(a.issued_at)
-  )[0];
+  const currentSession =
+    (activeSessionId
+      ? sessionDtos.find((s) => s.session_id === activeSessionId)
+      : undefined) ??
+    [...sessionDtos].sort((a, b) => Date.parse(b.issued_at) - Date.parse(a.issued_at))[0];
   const org =
-    organizations.find((o) => o.id === newestSession?.org_id) ??
+    organizations.find((o) => o.id === currentSession?.org_id) ??
     organizations[0];
-  const orgId = org?.id ?? newestSession?.org_id ?? "";
-  const role: OrgRole = newestSession?.org_role ?? "MEMBER";
+  const orgId = org?.id ?? currentSession?.org_id ?? "";
+  const role: OrgRole = currentSession?.org_role ?? "MEMBER";
   const workspace =
     workspaces.find((w) => w.org_id === orgId) ?? workspaces[0];
 
@@ -264,6 +313,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       return;
     }
     getSceneBridge().disconnectLiveBranchWs();
+    getViewportBridge().resetForLogout();
     apiClient.setAccessToken(null);
     set({
       connectionMode: "DEMO_OFFLINE",
@@ -288,6 +338,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     getSceneBridge().disconnectLiveBranchWs();
     getSceneBridge().resetForLogout();
     getGovernanceBridge().resetForLogout();
+    getViewportBridge().resetForLogout();
     apiClient.setAccessToken(null);
     set({
       connectionMode: "DEMO_OFFLINE",
@@ -324,13 +375,32 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       return "Verifikasi TOTP MFA nyata memerlukan koneksi ke sync-server.";
     }
     try {
-      const res = await apiClient.verifyMfa({ totp_code: code });
+      await apiClient.verifyMfa({ totp_code: code });
+      const tokenBeforeRefresh = apiClient.getAccessToken();
+      let activeToken = tokenBeforeRefresh;
+      // Verifying TOTP only enrolls/activates MFA server-side; the existing JWT
+      // still carries the old `mfa_verified` claim. Try one silent refresh to
+      // obtain fresh claims, but never trust `mfa_enabled` as MFA verification.
+      if (tokenBeforeRefresh && !isTokenMfaVerified(tokenBeforeRefresh)) {
+        try {
+          const refreshedToken = await apiClient.refreshAccessToken(tokenBeforeRefresh);
+          if (refreshedToken) activeToken = refreshedToken;
+        } catch {
+          // Refresh is best-effort; fall through to the active JWT claim.
+        }
+      }
+      const jwtMfaVerified = isTokenMfaVerified(activeToken ?? apiClient.getAccessToken());
+      if (get().connectionMode !== "LIVE_BACKEND" || !get().currentUser) {
+        return "Sesi berakhir setelah verifikasi TOTP; silakan masuk ulang dengan kode TOTP untuk Release Sign-Off (Gate 5).";
+      }
       set((s) => ({
-        mfaVerified: res.mfa_enabled,
-        totpEnrolled: res.mfa_enabled,
+        mfaVerified: jwtMfaVerified,
+        totpEnrolled: true,
         mfaEnrollUri: null,
-        currentUser: s.currentUser ? { ...s.currentUser, mfaEnabled: res.mfa_enabled } : null,
-        toastMessage: "Verifikasi TOTP MFA dikonfirmasi oleh sync-server.",
+        currentUser: s.currentUser ? { ...s.currentUser, mfaEnabled: true } : null,
+        toastMessage: jwtMfaVerified
+          ? "Verifikasi TOTP MFA dikonfirmasi oleh sync-server."
+          : "TOTP MFA aktif, tetapi klaim JWT sesi ini belum mfa_verified. Silakan keluar lalu masuk ulang dengan kode TOTP agar Release Sign-Off (Gate 5) dapat disetujui.",
       }));
       return null;
     } catch (err) {
@@ -352,6 +422,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     getSceneBridge().resetTenantSceneState();
     getSceneBridge().resetForLogout();
     getGovernanceBridge().resetForLogout();
+    getViewportBridge().resetForLogout();
     set({
       isDemoSandbox: false,
       connectionMode: "DEMO_OFFLINE",
@@ -444,7 +515,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     if (state.connectionMode !== "LIVE_BACKEND" || !apiClient.getAccessToken()) return null;
     try {
       const res = await apiClient.listSessions();
-      set({ sessions: mapSessionDtosToItems(res.sessions) });
+      const activeSessionId = getActiveSessionIdFromToken(apiClient.getAccessToken());
+      set({ sessions: mapSessionDtosToItems(res.sessions, activeSessionId) });
       return null;
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Gagal memuat daftar sesi aktif.";
@@ -456,9 +528,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   revokeSession: async (sessionId) => {
     const state = get();
     const target = state.sessions.find((s) => s.sessionId === sessionId);
-    if (!target) return "Sesi tidak ditemukan.";
+    const activeSessionId = getActiveSessionIdFromToken(apiClient.getAccessToken());
+    const isActiveSession =
+      (activeSessionId !== null && sessionId === activeSessionId) || target?.current === true;
+    if (!target && !isActiveSession) return "Sesi tidak ditemukan.";
     if (state.connectionMode === "LIVE_BACKEND" && apiClient.getAccessToken()) {
-      if (target.current) {
+      if (isActiveSession) {
         get().logoutAccount();
         return null;
       }
@@ -471,7 +546,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         // the authoritative session list instead of mutating local state.
         try {
           const res = await apiClient.listSessions();
-          set({ sessions: mapSessionDtosToItems(res.sessions) });
+          const refreshTokenActiveId = getActiveSessionIdFromToken(apiClient.getAccessToken());
+          set({ sessions: mapSessionDtosToItems(res.sessions, refreshTokenActiveId) });
         } catch {
           // Keep the current list when the refresh call also fails.
         }
@@ -501,6 +577,7 @@ apiClient.setOnAuthLost(() => {
   if (state.connectionMode !== "LIVE_BACKEND" && !state.currentUser) return;
   getSceneBridge().resetForLogout();
   getGovernanceBridge().resetForLogout();
+  getViewportBridge().resetForLogout();
   orgSwitchSequence += 1;
   useAuthStore.setState({
     connectionMode: "DEMO_OFFLINE",

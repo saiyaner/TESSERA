@@ -70,6 +70,7 @@ type RefreshContextRow = (
 pub async fn register_handler(
     State(state): State<AppState>,
     jar: CookieJar,
+    ClientIp(client_ip): ClientIp,
     Json(req): Json<RegisterRequest>,
 ) -> Result<(HeaderMap, CookieJar, Json<LoginResponse>), AppError> {
     let display_name = req.display_name.trim();
@@ -101,8 +102,13 @@ pub async fn register_handler(
         .auth
         .check_rate_limit(&format!("register:{email}"), 5, 0.2)
         .await?;
+    // Independent per-IP bucket so random emails cannot bypass registration lockout.
+    state
+        .auth
+        .check_rate_limit(&format!("register_ip:{client_ip}"), 10, 0.2)
+        .await?;
 
-    let password_hash = AuthService::hash_password(&req.password)?;
+    let password_hash = AuthService::hash_password_async(&req.password).await?;
     let user_id = Uuid::new_v4();
     let org_id = Uuid::new_v4();
     let workspace_id = Uuid::new_v4();
@@ -276,13 +282,15 @@ pub async fn login_handler(
     )) = row
     else {
         // Equalize Argon2id timing for nonexistent accounts.
-        let _ = AuthService::verify_password(&req.password, DUMMY_ARGON2ID_PHC_HASH);
+        let _ = AuthService::verify_password_async(&req.password, DUMMY_ARGON2ID_PHC_HASH).await;
         return Err(AppError::Unauthorized("invalid email or password".into()));
     };
 
     // Always verify the password before checking account status so inactive
     // accounts cannot be distinguished from wrong passwords.
-    let password_ok = AuthService::verify_password(&req.password, &password_hash).unwrap_or(false);
+    let password_ok = AuthService::verify_password_async(&req.password, &password_hash)
+        .await
+        .unwrap_or(false);
     if !password_ok || status_str != "ACTIVE" {
         return Err(AppError::Unauthorized("invalid email or password".into()));
     }
@@ -782,7 +790,7 @@ pub async fn complete_password_reset_handler(
         .and_then(|s| s.parse().ok())
         .ok_or_else(|| AppError::Internal("corrupt pwd_reset redis entry".into()))?;
 
-    let password_hash = AuthService::hash_password(&req.new_password)?;
+    let password_hash = AuthService::hash_password_async(&req.new_password).await?;
 
     let updated: Option<bool> =
         sqlx::query_scalar("SELECT fn_auth_complete_password_reset($1, $2)")
