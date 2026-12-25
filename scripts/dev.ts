@@ -3,12 +3,15 @@
 // runs one throttled sequential `cargo build` (avoiding parallel lock contention),
 // then boots `sync-server` (:8080), `asset-worker`, and `apps/web` Vite (:5173).
 
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import type { Readable } from "node:stream";
-import { startLocalRedis, startLocalS3 } from "./dev-services.ts";
+import { isProductionRuntime, startLocalRedis, startLocalS3 } from "./dev-services.ts";
+
+const NPM_BIN = process.platform === "win32" ? "npm.cmd" : "npm";
 
 const BASE_HOST_ENV_ALLOWLIST = [
   "PATH",
@@ -24,7 +27,73 @@ const BASE_HOST_ENV_ALLOWLIST = [
   "RUSTFLAGS",
   "NODE_ENV",
   "TESSERA_ENV",
+  "APP_ENV",
+  "RUST_ENV",
+  "SYSTEMROOT",
+  "COMSPEC",
+  "PATHEXT",
+  "TEMP",
+  "TMP",
+  "USERPROFILE",
+  "LOCALAPPDATA",
+  "APPDATA",
+  "PROGRAMFILES",
+  "PROGRAMFILES(X86)",
+  "PROGRAMDATA",
+  "WINDIR",
+  "HOMEDRIVE",
+  "HOMEPATH",
 ] as const;
+
+function parseDotEnvValue(raw: string): string {
+  const value = raw.trim();
+  if (value.startsWith('"')) {
+    let out = "";
+    for (let i = 1; i < value.length; i++) {
+      const ch = value[i];
+      if (ch === "\\" && i + 1 < value.length) {
+        const next = value[++i];
+        if (next === "n") out += "\n";
+        else if (next === "r") out += "\r";
+        else if (next === "t") out += "\t";
+        else out += next ?? "";
+      } else if (ch === '"') {
+        return out;
+      } else {
+        out += ch ?? "";
+      }
+    }
+    return out;
+  }
+  if (value.startsWith("'")) {
+    const close = value.indexOf("'", 1);
+    return close === -1 ? value.slice(1) : value.slice(1, close);
+  }
+  const commentIndex = value.search(/\s#/);
+  return (commentIndex === -1 ? value : value.slice(0, commentIndex)).trim();
+}
+
+function loadDotEnv(filePath: string = path.resolve(process.cwd(), ".env")): void {
+  let content: string;
+  try {
+    content = fs.readFileSync(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw err;
+  }
+  for (const rawLine of content.split(/\r?\n/)) {
+    let line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    if (line.startsWith("export ")) line = line.slice("export ".length).trim();
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) continue;
+    // Preserve environment variables already set by the OS/shell; .env only fills gaps.
+    if (key in process.env) continue;
+    process.env[key] = parseDotEnvValue(line.slice(eq + 1));
+  }
+}
 
 function pickBaseHostEnv(): Record<string, string> {
   const out: Record<string, string> = {};
@@ -49,9 +118,7 @@ function pickOptionalEnv(keys: readonly string[]): Record<string, string> {
 }
 
 function assertNoDevDefaultsInProduction(serviceName: string, env: Record<string, string>): void {
-  const isProduction =
-    process.env.NODE_ENV === "production" || process.env.TESSERA_ENV === "production";
-  if (!isProduction) return;
+  if (!isProductionRuntime()) return;
 
   for (const [key, value] of Object.entries(env)) {
     if (value.includes("change_me_")) {
@@ -147,21 +214,59 @@ function launch(
   env: NodeJS.ProcessEnv,
   cwd: string = process.cwd()
 ): ChildProcess {
+  const useShell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(cmd);
   const child = spawn(cmd, args, {
     cwd,
     env,
     stdio: ["ignore", "pipe", "pipe"],
     detached: true,
+    shell: useShell,
+    windowsHide: true,
   });
   prefixStream(child.stdout, label, color);
   prefixStream(child.stderr, label, color);
   child.on("exit", (code) => {
+    const idx = children.indexOf(child);
+    if (idx !== -1) children.splice(idx, 1);
     if (!shuttingDown && code !== 0) {
       console.error(`\x1b[31m[${label}] exited with code ${String(code)}\x1b[0m`);
     }
   });
+  child.on("error", (err) => {
+    console.error(`\x1b[31m[${label}] failed to spawn: ${err.message}\x1b[0m`);
+  });
   children.push(child);
   return child;
+}
+
+function killChildTree(child: ChildProcess, force: boolean): void {
+  const pid = child.pid;
+  if (!pid) return;
+  if (process.platform === "win32") {
+    try {
+      spawnSync("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+    } catch {
+      // ignore
+    }
+    try {
+      child.kill();
+    } catch {
+      // ignore
+    }
+    return;
+  }
+  try {
+    process.kill(-pid, force ? "SIGKILL" : "SIGTERM");
+  } catch {
+    try {
+      child.kill(force ? "SIGKILL" : "SIGTERM");
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function checkTcpPortOpen(host: string, port: number, timeoutMs = 400): Promise<boolean> {
@@ -222,6 +327,7 @@ function runSequentialCargoBuild(env: NodeJS.ProcessEnv): Promise<number> {
       env,
       stdio: ["ignore", "pipe", "pipe"],
       detached: true,
+      windowsHide: true,
     });
     prefixStream(child.stdout, "cargo-build", "34");
     prefixStream(child.stderr, "cargo-build", "34");
@@ -241,6 +347,14 @@ function runSequentialCargoBuild(env: NodeJS.ProcessEnv): Promise<number> {
 }
 
 async function main(): Promise<void> {
+  loadDotEnv();
+  if (isProductionRuntime()) {
+    console.error(
+      "\x1b[31m[tessera-dev] Refusing to start local dev launcher/mock services in production (NODE_ENV/TESSERA_ENV=production).\x1b[0m"
+    );
+    process.exit(1);
+  }
+
   const syncServerEnv = buildSyncServerEnv();
   const assetWorkerEnv = buildAssetWorkerEnv();
   const webEnv = buildWebEnv();
@@ -260,28 +374,19 @@ async function main(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log("\n\x1b[33m[tessera-dev]\x1b[0m Shutting down all TESSERA processes...");
-    for (const child of children) {
-      if (!child.pid) continue;
-      try {
-        process.kill(-child.pid, "SIGTERM");
-      } catch {
-        try {
-          child.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
-      }
+    const activeChildren = [...children];
+    for (const child of activeChildren) {
+      killChildTree(child, process.platform === "win32");
     }
     s3Server?.close();
     redisServer?.close();
+    if (process.platform === "win32") {
+      setTimeout(() => process.exit(exitCode), 250);
+      return;
+    }
     setTimeout(() => {
-      for (const child of children) {
-        if (!child.pid) continue;
-        try {
-          process.kill(-child.pid, "SIGKILL");
-        } catch {
-          // ignore
-        }
+      for (const child of activeChildren) {
+        killChildTree(child, true);
       }
       process.exit(exitCode);
     }, 500);
@@ -312,7 +417,7 @@ async function main(): Promise<void> {
     console.log(
       `\x1b[33m[tessera-dev] PostgreSQL on ${pgHost}:${pgPort} is not reachable. Start it with 'docker start postgres-dev' for live backend sync. Starting web dev server (:5173) in UI Sandbox-ready mode...\x1b[0m\n`
     );
-    launch("web", "33", "npm", ["--prefix", "apps/web", "run", "dev"], webEnv);
+    launch("web", "33", NPM_BIN, ["--prefix", "apps/web", "run", "dev"], webEnv);
     return;
   }
 
@@ -353,7 +458,7 @@ async function main(): Promise<void> {
     launch("sync-server", "36", resolveDebugBinary("sync-server"), [], syncServerEnv);
   }
   launch("asset-worker", "35", resolveDebugBinary("asset-worker"), [], assetWorkerEnv);
-  launch("web", "33", "npm", ["--prefix", "apps/web", "run", "dev"], webEnv);
+  launch("web", "33", NPM_BIN, ["--prefix", "apps/web", "run", "dev"], webEnv);
 }
 
 main().catch((err: unknown) => {

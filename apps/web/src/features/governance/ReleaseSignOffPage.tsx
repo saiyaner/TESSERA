@@ -24,6 +24,7 @@ export function ReleaseSignOffPage() {
     "Hero marketing showcar tolerance approved by Engineering Lead for Q4 launch."
   );
   const [overrideErr, setOverrideErr] = useState<string | null>(null);
+  const [overridePending, setOverridePending] = useState(false);
   const [totpCode, setTotpCode] = useState("");
   const [signing, setSigning] = useState(false);
   const [signoffMsg, setSignoffMsg] = useState<string | null>(null);
@@ -34,9 +35,27 @@ export function ReleaseSignOffPage() {
   const gates = releaseGates();
   const passedCount = gates.filter((g) => g.passed).length;
 
-  const handleOverride = () => {
-    const err = applyBoundedOverride(overridePct, overrideReason);
-    setOverrideErr(err);
+  const handleOverride = async () => {
+    setOverrideErr(null);
+    if (!Number.isFinite(overridePct) || overridePct <= 0 || overridePct > 25) {
+      setOverrideErr("Override harus angka > 0 dan <= +25.00%.");
+      return;
+    }
+    if (overrideReason.trim().length < 20) {
+      setOverrideErr("Justifikasi tertulis minimal 20 karakter.");
+      return;
+    }
+    if (overrideReason.trim().length > 1000) {
+      setOverrideErr("Justifikasi tertulis maksimal 1000 karakter.");
+      return;
+    }
+    setOverridePending(true);
+    try {
+      const err = await applyBoundedOverride(overridePct, overrideReason);
+      setOverrideErr(err);
+    } finally {
+      setOverridePending(false);
+    }
   };
 
   const handleSignOff = async () => {
@@ -112,9 +131,10 @@ export function ReleaseSignOffPage() {
               Override Tolerance (% above max_poly_budget, max 25%)
               <input
                 type="number"
-                min={1}
-                max={35}
-                value={overridePct}
+                min={0.01}
+                max={25}
+                step={0.5}
+                value={Number.isFinite(overridePct) ? overridePct : ""}
                 onChange={(e) => setOverridePct(Number(e.target.value))}
                 className="w-32 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
               />
@@ -123,12 +143,18 @@ export function ReleaseSignOffPage() {
               Written Audit Justification (&gt;= 20 characters required)
               <textarea
                 rows={3}
+                maxLength={1000}
                 value={overrideReason}
                 onChange={(e) => setOverrideReason(e.target.value)}
                 className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 text-label text-[#EDEDEC]"
               />
+              <span className="font-telemetry text-caption text-[#9898A0]">
+                {overrideReason.trim().length}/20 karakter minimum
+              </span>
             </label>
-            <GhostButton onClick={handleOverride}>Apply Bounded Override</GhostButton>
+            <GhostButton disabled={overridePending} onClick={() => void handleOverride()}>
+              {overridePending ? "Mengirim Override..." : "Apply Bounded Override"}
+            </GhostButton>
             {overrideErr ? (
               <div className="font-telemetry text-label text-[#F87171]">{overrideErr}</div>
             ) : budgetOverridePct ? (

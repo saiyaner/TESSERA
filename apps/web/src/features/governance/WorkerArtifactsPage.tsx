@@ -44,16 +44,20 @@ export function WorkerArtifactsPage() {
         <div className="p-4 lg:col-span-4">
           <SectionHeader title="Immutable Source (`asset_versions`)" />
           <div className="mt-3 space-y-2 font-telemetry text-label">
-            <div className="flex justify-between">
-              <span className="text-[#9898A0]">raw_storage_key</span>
-              <span className="text-[#EDEDEC]">kinetix/ev09/v3/raw.glb</span>
+            <div className="flex justify-between gap-3">
+              <span className="text-[#9898A0]">active_storage_key</span>
+              <span className="truncate text-[#EDEDEC]">
+                {derivedArtifacts[0]?.storage_key ?? "—"}
+              </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-[#9898A0]">actual_size_bytes</span>
-              <span className="text-[#EDEDEC]">31.46 MB</span>
+              <span className="text-[#9898A0]">asset_version_id</span>
+              <span className="text-[#EDEDEC]">
+                {derivedArtifacts[0]?.asset_version_id ?? "—"}
+              </span>
             </div>
             <div className="flex justify-between">
-              <span className="text-[#9898A0]">fallback_retention</span>
+              <span className="text-[#9898A0]">source_retention</span>
               <StatusDot tone="sage" label="IMMUTABLE" />
             </div>
           </div>

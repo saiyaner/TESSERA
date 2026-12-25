@@ -7,6 +7,16 @@ import { useGovernanceStore } from "../../store/useGovernanceStore";
 export function AuditLedgerPage() {
   const { auditLogs, wormVerified, verifyWormChain } = useGovernanceStore();
   const [selectedId, setSelectedId] = useState(auditLogs[0]?.id ?? "");
+  const [verifying, setVerifying] = useState(false);
+
+  const handleVerify = async () => {
+    setVerifying(true);
+    try {
+      await verifyWormChain();
+    } finally {
+      setVerifying(false);
+    }
+  };
 
   const selected = auditLogs.find((a) => a.id === selectedId) ?? auditLogs[0];
 
@@ -26,9 +36,9 @@ export function AuditLedgerPage() {
             tone={wormVerified ? "sage" : "crimson"}
             label={wormVerified ? "WORM MERKLE VERIFIED" : "UNVERIFIED"}
           />
-          <PrimaryButton onClick={verifyWormChain}>
+          <PrimaryButton disabled={verifying} onClick={() => void handleVerify()}>
             <ShieldCheck className="h-3.5 w-3.5" />
-            Verify Hash Chain &amp; WORM
+            {verifying ? "Verifying Chain..." : "Verify Hash Chain & WORM"}
           </PrimaryButton>
         </div>
       </div>

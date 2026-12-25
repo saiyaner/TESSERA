@@ -2,8 +2,10 @@ import { Suspense, lazy, useEffect } from "react";
 import { X } from "lucide-react";
 import { DesignSystemSheet } from "./components/DesignSystemSheet";
 import { AuthTenantPage } from "./features/auth/AuthTenantPage";
+import { ForgotPasswordPage } from "./features/auth/ForgotPasswordPage";
 import { LoginPage } from "./features/auth/LoginPage";
 import { RegisterPage } from "./features/auth/RegisterPage";
+import { ResetPasswordPage } from "./features/auth/ResetPasswordPage";
 import { SecurityOfflinePage } from "./features/auth/SecurityOfflinePage";
 import { CatalogDashboardPage } from "./features/dashboard/CatalogDashboardPage";
 import { DashboardShell } from "./features/dashboard/DashboardShell";
@@ -142,13 +144,31 @@ export default function App() {
     );
   }
 
+  if (route.kind === "forgot-password") {
+    return (
+      <>
+        <ForgotPasswordPage />
+        {renderToast()}
+      </>
+    );
+  }
+
+  if (route.kind === "reset-password") {
+    return (
+      <>
+        <ResetPasswordPage token={route.token} />
+        {renderToast()}
+      </>
+    );
+  }
+
   if (route.kind === "guest-preview") {
     return (
       <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#111113] text-[#EDEDEC]">
         {renderSandboxBanner()}
         <div className="min-h-0 flex-1 overflow-hidden">
           <Suspense fallback={studioLoaderFallback}>
-            <GuestReviewPage />
+            <GuestReviewPage token={route.token} />
           </Suspense>
         </div>
         {renderToast()}

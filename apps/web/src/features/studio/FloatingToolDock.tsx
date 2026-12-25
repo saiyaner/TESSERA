@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   Box,
   Circle,
@@ -22,6 +22,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { PrimaryButton } from "../../components/ui";
+import { useAuthStore } from "../../store/useAuthStore";
 import { useSceneDocStore } from "../../store/useSceneDocStore";
 import {
   useViewportStore,
@@ -105,7 +106,9 @@ export function FloatingToolDock({
     setShadingMode,
   } = useViewportStore();
   const {
+    nodes,
     selectedNodeIds,
+    selectedNodeId,
     addPrimitive,
     addLight,
     groupSelection,
@@ -115,11 +118,168 @@ export function FloatingToolDock({
     undo,
     redo,
   } = useSceneDocStore();
+  const currentUser = useAuthStore((s) => s.currentUser);
   const [csgMenuOpen, setCsgMenuOpen] = useState(false);
+  const [editParamDraft, setEditParamDraft] = useState(String(editToolParam));
+  const editFocusedRef = useRef(false);
+  const quickAddDialogRef = useRef<HTMLDivElement | null>(null);
+  const quickAddTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const csgMenuRef = useRef<HTMLDivElement | null>(null);
+  const csgTriggerRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    if (!editFocusedRef.current) setEditParamDraft(String(editToolParam));
+  }, [editToolParam]);
+
+  useEffect(() => {
+    if (!quickAddOpen) return;
+    const first = quickAddDialogRef.current?.querySelector<HTMLButtonElement>(
+      "button:not([disabled])"
+    );
+    first?.focus();
+  }, [quickAddOpen]);
+
+  useEffect(() => {
+    if (!csgMenuOpen || editorMode !== "object") return;
+    const first = csgMenuRef.current?.querySelector<HTMLButtonElement>(
+      "button:not([disabled])"
+    );
+    first?.focus();
+  }, [csgMenuOpen, editorMode]);
+
+  const selectionLocked = nodes.some((node) => {
+    if (!(selectedNodeIds.includes(node.id) || node.id === selectedNodeId)) return false;
+    const lock = node.lockedBy;
+    if (!lock) return false;
+    if (lock.holderUserId) return lock.holderUserId !== currentUser?.id;
+    const me = currentUser?.displayName?.split(" ")[0] ?? "You";
+    return lock.displayName !== me;
+  });
+
+  const closeQuickAdd = () => {
+    onQuickAddOpenChange(false);
+    quickAddTriggerRef.current?.focus();
+  };
+
+  const closeCsgMenu = () => {
+    setCsgMenuOpen(false);
+    csgTriggerRef.current?.focus();
+  };
 
   const handleCsg = (op: CsgSpec["op"]) => {
+    if (selectionLocked) return;
     createCsgFromSelection(op);
     setCsgMenuOpen(false);
+  };
+
+  const handleQuickAddKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeQuickAdd();
+      return;
+    }
+    const buttons = Array.from(
+      quickAddDialogRef.current?.querySelectorAll<HTMLButtonElement>("button:not([disabled])") ?? []
+    );
+    if (buttons.length === 0) return;
+    const activeIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "Tab") {
+      if (activeIndex === -1) return;
+      const nextIndex = e.shiftKey
+        ? (activeIndex - 1 + buttons.length) % buttons.length
+        : (activeIndex + 1) % buttons.length;
+      e.preventDefault();
+      buttons[nextIndex]?.focus();
+      return;
+    }
+    let delta = 0;
+    if (e.key === "ArrowRight") delta = 1;
+    else if (e.key === "ArrowLeft") delta = -1;
+    else if (e.key === "ArrowDown") delta = 4;
+    else if (e.key === "ArrowUp") delta = -4;
+    if (delta !== 0) {
+      e.preventDefault();
+      e.stopPropagation();
+      const base = activeIndex === -1 ? 0 : activeIndex;
+      const nextIndex = Math.min(buttons.length - 1, Math.max(0, base + delta));
+      buttons[nextIndex]?.focus();
+    }
+  };
+
+  const handleCsgMenuKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeCsgMenu();
+      return;
+    }
+    const buttons = Array.from(
+      csgMenuRef.current?.querySelectorAll<HTMLButtonElement>("button:not([disabled])") ?? []
+    );
+    if (buttons.length === 0) return;
+    const activeIndex = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === "Tab") {
+      if (activeIndex === -1) return;
+      const nextIndex = e.shiftKey
+        ? (activeIndex - 1 + buttons.length) % buttons.length
+        : (activeIndex + 1) % buttons.length;
+      e.preventDefault();
+      buttons[nextIndex]?.focus();
+      return;
+    }
+    if (["ArrowRight", "ArrowDown", "ArrowLeft", "ArrowUp", "Home", "End"].includes(e.key)) {
+      e.preventDefault();
+      e.stopPropagation();
+      let nextIndex = activeIndex === -1 ? 0 : activeIndex;
+      if (e.key === "ArrowRight" || e.key === "ArrowDown") nextIndex = (nextIndex + 1) % buttons.length;
+      else if (e.key === "ArrowLeft" || e.key === "ArrowUp")
+        nextIndex = (nextIndex - 1 + buttons.length) % buttons.length;
+      else if (e.key === "Home") nextIndex = 0;
+      else if (e.key === "End") nextIndex = buttons.length - 1;
+      buttons[nextIndex]?.focus();
+    }
+  };
+
+  const handleToolbarKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (e.key === "Escape") {
+      if (quickAddOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeQuickAdd();
+      } else if (csgMenuOpen) {
+        e.preventDefault();
+        e.stopPropagation();
+        closeCsgMenu();
+      }
+      return;
+    }
+    if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
+    const target = e.target as HTMLElement | null;
+    if (!target) return;
+    if (
+      target.tagName === "INPUT" ||
+      target.tagName === "SELECT" ||
+      target.tagName === "TEXTAREA"
+    ) {
+      return;
+    }
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), select:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])'
+      )
+    ).filter((el) => el.getAttribute("aria-hidden") !== "true");
+    if (items.length === 0) return;
+    const currentIndex = items.indexOf(target as HTMLElement);
+    if (currentIndex === -1) return;
+    e.preventDefault();
+    let nextIndex = currentIndex;
+    if (e.key === "ArrowRight") nextIndex = (currentIndex + 1) % items.length;
+    else if (e.key === "ArrowLeft")
+      nextIndex = (currentIndex - 1 + items.length) % items.length;
+    else if (e.key === "Home") nextIndex = 0;
+    else if (e.key === "End") nextIndex = items.length - 1;
+    items[nextIndex]?.focus();
   };
 
   return (
@@ -127,9 +287,12 @@ export function FloatingToolDock({
       {/* Quick Add Popover (Shift+A) */}
       {quickAddOpen ? (
         <div
+          ref={quickAddDialogRef}
+          id="quick-add-menu"
           className="pointer-events-auto w-[360px] rounded-[8px] border border-[#323238] bg-[#161619]/96 p-3.5 shadow-2xl backdrop-blur-md"
           role="dialog"
           aria-label="Quick Add Menu"
+          onKeyDown={handleQuickAddKeyDown}
         >
           <div className="mb-1.5 flex items-center justify-between px-1">
             <span className="font-telemetry text-caption tracking-[0.06em] text-[#9898A0] uppercase">
@@ -137,11 +300,12 @@ export function FloatingToolDock({
             </span>
             <span className="font-telemetry text-caption text-[#9898A0]">Shift+A</span>
           </div>
-          <div className="grid grid-cols-4 gap-2">
+          <div className="grid grid-cols-4 gap-2" role="group" aria-label="Primitives">
             {PRIMITIVE_ITEMS.map(({ type, label, icon: Icon }) => (
               <button
                 key={type}
                 type="button"
+                aria-label={`Add ${label}`}
                 onClick={() => {
                   addPrimitive(type);
                   onQuickAddOpenChange(false);
@@ -154,11 +318,14 @@ export function FloatingToolDock({
             ))}
             <button
               type="button"
+              disabled={selectionLocked}
+              title={selectionLocked ? "Locked by another user" : "Group selected nodes"}
               onClick={() => {
+                if (selectionLocked) return;
                 groupSelection();
                 onQuickAddOpenChange(false);
               }}
-              className="flex flex-col items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] py-2.5 text-label text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC]"
+              className="flex flex-col items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] py-2.5 text-label text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC] disabled:cursor-not-allowed disabled:opacity-40"
             >
               <FolderPlus className="h-4 w-4 text-[#22D3EE]" />
               Group
@@ -168,11 +335,12 @@ export function FloatingToolDock({
           <div className="mt-2.5 mb-1.5 px-1 font-telemetry text-caption tracking-[0.06em] text-[#9898A0] uppercase">
             Lights
           </div>
-          <div className="grid grid-cols-3 gap-1">
+          <div className="grid grid-cols-3 gap-1" role="group" aria-label="Lights">
             {LIGHT_ITEMS.map(({ type, label }) => (
               <button
                 key={type}
                 type="button"
+                aria-label={`Add ${label}`}
                 onClick={() => {
                   addLight(type);
                   onQuickAddOpenChange(false);
@@ -190,16 +358,21 @@ export function FloatingToolDock({
       {/* CSG Boolean Popover */}
       {csgMenuOpen && editorMode === "object" ? (
         <div
+          ref={csgMenuRef}
+          id="csg-boolean-menu"
           className="pointer-events-auto flex items-center gap-1 rounded-[6px] border border-[#323238] bg-[#161619]/96 p-1.5 shadow-xl backdrop-blur-md"
           role="menu"
           aria-label="Boolean CSG Operations"
+          onKeyDown={handleCsgMenuKeyDown}
         >
           {(["union", "subtract", "intersect"] as CsgSpec["op"][]).map((op) => (
             <button
               key={op}
               type="button"
+              role="menuitem"
+              disabled={selectionLocked}
               onClick={() => handleCsg(op)}
-              className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-label capitalize text-[#EDEDEC] hover:border-[#F2542D]"
+              className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-label capitalize text-[#EDEDEC] hover:border-[#F2542D] disabled:cursor-not-allowed disabled:opacity-40"
             >
               {op}
             </button>
@@ -213,12 +386,19 @@ export function FloatingToolDock({
       ) : null}
 
       {/* Main Dock Bar */}
-      <div className="pointer-events-auto flex h-14 max-w-full items-center gap-1 overflow-x-auto rounded-[10px] border border-[#323238] bg-[#161619]/92 px-2.5 shadow-xl backdrop-blur-md">
+      <div
+        role="toolbar"
+        aria-label="Studio tool dock"
+        aria-orientation="horizontal"
+        onKeyDown={handleToolbarKeyDown}
+        className="pointer-events-auto flex h-14 max-w-full items-center gap-1 overflow-x-auto rounded-[10px] border border-[#323238] bg-[#161619]/92 px-2.5 shadow-xl backdrop-blur-md"
+      >
         {/* Object / Edit Mode Toggle */}
         <button
           type="button"
           title="Toggle Object / Edit Mode (Tab)"
           aria-label="Toggle Edit Mode"
+          aria-pressed={editorMode === "edit"}
           onClick={onToggleEditMode}
           className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border px-3 font-telemetry text-label transition-colors ${
             editorMode === "edit"
@@ -245,6 +425,7 @@ export function FloatingToolDock({
                 key={sub.id}
                 type="button"
                 title={sub.title}
+                aria-pressed={editSubMode === sub.id}
                 onClick={() => setEditSubMode(sub.id)}
                 className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-3 font-telemetry text-label transition-colors ${
                   editSubMode === sub.id
@@ -295,14 +476,43 @@ export function FloatingToolDock({
 
             <input
               type="number"
+              inputMode="decimal"
               aria-label="Edit Operation Amount"
               step={0.05}
               min={0.01}
               max={5}
-              value={editToolParam}
+              value={editParamDraft}
+              onFocus={(e) => {
+                editFocusedRef.current = true;
+                setEditParamDraft(String(editToolParam));
+                e.currentTarget.select();
+              }}
               onChange={(e) => {
-                const v = Number.parseFloat(e.target.value);
-                if (Number.isFinite(v)) setEditToolParam(v);
+                const raw = e.target.value;
+                setEditParamDraft(raw);
+                if (raw.trim() === "" || raw === "-" || raw === ".") return;
+                const v = Number.parseFloat(raw);
+                if (Number.isFinite(v)) setEditToolParam(Math.min(5, Math.max(0.01, v)));
+              }}
+              onBlur={() => {
+                editFocusedRef.current = false;
+                const parsed = Number.parseFloat(editParamDraft);
+                if (Number.isFinite(parsed)) {
+                  const clamped = Math.min(5, Math.max(0.01, parsed));
+                  setEditToolParam(clamped);
+                  setEditParamDraft(String(clamped));
+                } else {
+                  setEditParamDraft(String(editToolParam));
+                }
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.currentTarget.blur();
+                } else if (e.key === "Escape") {
+                  e.stopPropagation();
+                  setEditParamDraft(String(editToolParam));
+                  e.currentTarget.blur();
+                }
               }}
               className="h-10 w-16 shrink-0 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-label text-[#EDEDEC] outline-none focus:border-[#F2542D]"
             />
@@ -317,6 +527,7 @@ export function FloatingToolDock({
                   type="button"
                   title={`${label} (${hotkey})`}
                   aria-label={`${label} (${hotkey})`}
+                  aria-pressed={active}
                   onClick={() => setActiveTool(tool)}
                   className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-3 text-label transition-colors ${
                     active
@@ -333,9 +544,13 @@ export function FloatingToolDock({
             <span className="mx-1 h-6 w-[1px] shrink-0 bg-[#242429]" />
 
             <button
+              ref={quickAddTriggerRef}
               type="button"
               title="Quick Add (Shift+A)"
               aria-label="Quick Add"
+              aria-haspopup="dialog"
+              aria-expanded={quickAddOpen}
+              aria-controls="quick-add-menu"
               onClick={() => {
                 setCsgMenuOpen(false);
                 onQuickAddOpenChange(!quickAddOpen);
@@ -351,9 +566,13 @@ export function FloatingToolDock({
             </button>
 
             <button
+              ref={csgTriggerRef}
               type="button"
               title="Boolean CSG"
               aria-label="Boolean CSG"
+              aria-haspopup="menu"
+              aria-expanded={csgMenuOpen}
+              aria-controls="csg-boolean-menu"
               onClick={() => {
                 onQuickAddOpenChange(false);
                 setCsgMenuOpen((v) => !v);
@@ -373,6 +592,8 @@ export function FloatingToolDock({
             <button
               type="button"
               title="Toggle Grid & Angle Snap"
+              aria-label="Toggle Grid and Angle Snap"
+              aria-pressed={snapEnabled}
               onClick={() => setSnapEnabled(!snapEnabled)}
               className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-3 font-telemetry text-label transition-colors ${
                 snapEnabled
@@ -387,6 +608,8 @@ export function FloatingToolDock({
             <button
               type="button"
               title="Toggle World / Local Transform Space"
+              aria-label={`Transform space: ${transformSpace}. Toggle world or local`}
+              aria-pressed={transformSpace === "local"}
               onClick={() => setTransformSpace(transformSpace === "world" ? "local" : "world")}
               className="inline-flex h-10 shrink-0 items-center rounded-[4px] border border-[#242429] bg-[#111113] px-3 font-telemetry text-label uppercase text-[#9898A0] hover:text-[#EDEDEC]"
             >

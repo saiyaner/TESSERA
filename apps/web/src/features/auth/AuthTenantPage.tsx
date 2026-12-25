@@ -22,6 +22,20 @@ export function AuthTenantPage() {
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [isError, setIsError] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [switchingOrgId, setSwitchingOrgId] = useState<string | null>(null);
+  const [orgError, setOrgError] = useState<string | null>(null);
+
+  const handleSwitchOrg = async (orgId: string) => {
+    if (switchingOrgId) return;
+    setOrgError(null);
+    setSwitchingOrgId(orgId);
+    try {
+      const err = await setActiveOrg(orgId);
+      if (err) setOrgError(err);
+    } finally {
+      setSwitchingOrgId(null);
+    }
+  };
 
   const handleVerify = async () => {
     setSubmitting(true);
@@ -132,18 +146,33 @@ export function AuthTenantPage() {
 
         <div className="p-6">
           <SectionHeader title="Organization Tenant Switcher (MinIO S3 Quota)" />
+          {orgError ? (
+            <div
+              role="alert"
+              className="mt-3 rounded-[4px] border border-[#F87171]/40 bg-[#111113] px-3 py-2 font-telemetry text-label text-[#F87171]"
+            >
+              {orgError}
+            </div>
+          ) : null}
           <div className="mt-3 divide-y divide-[#242429] border border-[#242429]">
+            {organizations.length === 0 ? (
+              <div className="px-3 py-3 text-label text-[#9898A0]">
+                Belum ada organisasi tenant yang termuat.
+              </div>
+            ) : null}
             {organizations.map((org) => {
               const usedGb = (org.storage_used_bytes / 1024 ** 3).toFixed(0);
               const quotaGb = (org.storage_quota_bytes / 1024 ** 3).toFixed(0);
               const pct = Math.round((org.storage_used_bytes / org.storage_quota_bytes) * 100);
               const selected = org.id === activeOrgId;
+              const switching = switchingOrgId === org.id;
               return (
                 <button
                   key={org.id}
                   type="button"
-                  onClick={() => setActiveOrg(org.id)}
-                  className={`flex w-full items-center justify-between px-3 py-3 text-left transition-colors ${
+                  disabled={switchingOrgId !== null}
+                  onClick={() => void handleSwitchOrg(org.id)}
+                  className={`flex w-full items-center justify-between px-3 py-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                     selected ? "bg-[#1E1E22]" : "bg-[#161619] hover:bg-[#1E1E22]"
                   }`}
                 >
@@ -160,7 +189,10 @@ export function AuthTenantPage() {
                     <div className="font-telemetry text-label text-[#EDEDEC]">
                       {usedGb} / {quotaGb} GB ({pct}%)
                     </div>
-                    <StatusDot tone={selected ? "sage" : "muted"} label={selected ? "ACTIVE TENANT" : "SWITCH"} />
+                    <StatusDot
+                      tone={selected ? "sage" : switching ? "ochre" : "muted"}
+                      label={selected ? "ACTIVE TENANT" : switching ? "SWITCHING..." : "SWITCH"}
+                    />
                   </div>
                 </button>
               );

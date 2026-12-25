@@ -31,12 +31,13 @@ export function BranchLineagePage() {
         </div>
         <div className="flex items-center gap-2">
           <input
+            aria-label="New branch name"
             value={newBranchName}
             onChange={(e) => setNewBranchName(e.target.value)}
             placeholder="feat/new-variant"
             className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
           />
-          <PrimaryButton onClick={handleFork}>
+          <PrimaryButton onClick={handleFork} disabled={!newBranchName.trim()}>
             <GitBranch className="h-3.5 w-3.5" />
             Fork Branch
           </PrimaryButton>
@@ -120,8 +121,9 @@ export function BranchLineagePage() {
         <div className="mt-4 border border-[#242429] bg-[#161619] p-4">
           <input
             type="range"
+            aria-label="Snapshot time-travel scrubber"
             min={0}
-            max={snapshots.length - 1}
+            max={Math.max(0, snapshots.length - 1)}
             value={scrubIndex}
             onChange={(e) => setScrubIndex(Number(e.target.value))}
             className="w-full accent-[#F2542D]"

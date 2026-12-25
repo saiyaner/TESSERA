@@ -8,8 +8,17 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run src",
+    "pretest:e2e": "npm run build",
     "test:e2e": "playwright test",
+    "pretest:e2e:sandbox": "npm run build",
+    "test:e2e:sandbox": "playwright test --project=sandbox-smoke",
+    "pretest:e2e:live": "npm run build",
+    "test:e2e:live": "playwright test --project=live-backend",
     "preview": "vite preview"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
   },
   "dependencies": {
     "@react-three/fiber": "^9.1.2",

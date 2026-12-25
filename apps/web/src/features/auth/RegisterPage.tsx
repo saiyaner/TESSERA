@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Box, Building2, ShieldCheck, Sparkles, UserPlus } from "lucide-react";
 import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
 import { navigateTo } from "../../router/useAppRouter";
+import { isSandboxEnabled } from "../../sandbox/runtime";
 import { useAuthStore } from "../../store/useAuthStore";
 
 export function RegisterPage() {
@@ -14,12 +15,33 @@ export function RegisterPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [enableMfa, setEnableMfa] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [sandboxLoading, setSandboxLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const sandboxAvailable = isSandboxEnabled();
+
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    setErrorMsg(null);
+    if (password.length < 8) {
+      setErrorMsg("Password minimal 8 karakter.");
+      return;
+    }
     if (password !== confirmPassword) {
       setErrorMsg("Konfirmasi password tidak cocok.");
+      return;
+    }
+    if (!EMAIL_RE.test(email.trim())) {
+      setErrorMsg("Masukkan alamat email yang valid.");
+      return;
+    }
+    if (displayName.trim().length < 2) {
+      setErrorMsg("Nama lengkap minimal 2 karakter.");
+      return;
+    }
+    if (orgName.trim().length < 2) {
+      setErrorMsg("Nama organisasi minimal 2 karakter.");
       return;
     }
     setSubmitting(true);
@@ -172,7 +194,7 @@ export function RegisterPage() {
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="grid gap-1 text-label text-[#9898A0]">
-                Password (min 6 chars)
+                Password (min 8 chars)
                 <input
                   type="password"
                   required
@@ -211,17 +233,24 @@ export function RegisterPage() {
               <ArrowRight className="h-3.5 w-3.5" />
             </PrimaryButton>
 
-            <GhostButton
-              type="button"
-              onClick={() => {
-                enterDemoSandbox();
-                navigateTo("/dashboard", true);
-              }}
-              className="h-[38px] w-full justify-center"
-            >
-              <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
-              Enter UI Sandbox Mode (Offline Preview)
-            </GhostButton>
+            {sandboxAvailable ? (
+              <GhostButton
+                type="button"
+                disabled={sandboxLoading}
+                onClick={() => {
+                  setSandboxLoading(true);
+                  void enterDemoSandbox()
+                    .then(() => navigateTo("/dashboard", true))
+                    .finally(() => setSandboxLoading(false));
+                }}
+                className="h-[38px] w-full justify-center"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
+                {sandboxLoading
+                  ? "Memuat Sandbox..."
+                  : "Enter UI Sandbox Mode (Offline Preview)"}
+              </GhostButton>
+            ) : null}
 
             <div className="border-t border-[#242429] pt-4 text-center text-label text-[#9898A0]">
               Sudah punya akun?{" "}

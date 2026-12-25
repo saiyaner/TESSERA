@@ -20,7 +20,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
+import { GhostButton, PrimaryButton, StatusDot, useFocusTrap } from "../../components/ui";
 import { navigateTo, type DashboardSection } from "../../router/useAppRouter";
 import { useStudioStore } from "../../store/useStudioStore";
 
@@ -83,6 +83,21 @@ export function DashboardShell({
     releaseGates,
   } = useStudioStore();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [switchingOrg, setSwitchingOrg] = useState(false);
+  const [orgSwitchError, setOrgSwitchError] = useState<string | null>(null);
+  const sidebarRef = useFocusTrap<HTMLElement>(sidebarOpen, () => setSidebarOpen(false));
+
+  const handleOrgChange = async (orgId: string) => {
+    if (switchingOrg || orgId === activeOrgId) return;
+    setOrgSwitchError(null);
+    setSwitchingOrg(true);
+    try {
+      const err = await setActiveOrg(orgId);
+      if (err) setOrgSwitchError(err);
+    } finally {
+      setSwitchingOrg(false);
+    }
+  };
 
   const activeOrg = organizations.find((o) => o.id === activeOrgId) ?? organizations[0];
   const usedGb = ((activeOrg?.storage_used_bytes ?? 0) / 1024 ** 3).toFixed(0);
@@ -135,6 +150,8 @@ export function DashboardShell({
 
       {/* Figma-Style Left Workspace Sidebar */}
       <aside
+        ref={sidebarRef}
+        aria-label="Workspace Navigation"
         className={`fixed inset-y-0 left-0 z-40 flex w-[268px] shrink-0 flex-col border-r border-[#242429] bg-[#161619] transition-transform md:static md:translate-x-0 ${
           sidebarOpen ? "translate-x-0" : "-translate-x-full"
         }`}
@@ -175,15 +192,29 @@ export function DashboardShell({
           <select
             aria-label="Active Organization"
             value={activeOrgId}
-            onChange={(e) => setActiveOrg(e.target.value)}
-            className="mt-1.5 w-full rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-2 text-label text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+            disabled={switchingOrg || organizations.length === 0}
+            onChange={(e) => void handleOrgChange(e.target.value)}
+            className="mt-1.5 w-full rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-2 text-label text-[#EDEDEC] outline-none focus:border-[#F2542D] disabled:cursor-not-allowed disabled:opacity-60"
           >
+            {organizations.length === 0 ? (
+              <option value="">No organization loaded</option>
+            ) : null}
             {organizations.map((org) => (
               <option key={org.id} value={org.id}>
                 {org.name} ({org.tier})
               </option>
             ))}
           </select>
+          {switchingOrg ? (
+            <div role="status" className="mt-1.5 font-telemetry text-caption text-[#FBBF24]">
+              Switching organization &amp; refreshing tenant state...
+            </div>
+          ) : null}
+          {orgSwitchError ? (
+            <div role="alert" className="mt-1.5 font-telemetry text-caption text-[#F87171]">
+              {orgSwitchError}
+            </div>
+          ) : null}
         </div>
 
         {/* Scrollable Navigation Groups */}

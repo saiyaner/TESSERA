@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import {
   ArrowLeft,
   Box,
@@ -75,9 +82,47 @@ export function StudioEditorShell({
   const [pipelineOpen, setPipelineOpen] = useState(false);
   const [exporting, setExporting] = useState(false);
   const pipelineRef = useRef<HTMLDivElement | null>(null);
+  const pipelineTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const userMenuRef = useRef<HTMLDivElement | null>(null);
+  const userMenuTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const autoModeRef = useRef<"desktop" | "tablet" | "mobile" | null>(null);
 
   const activeScene = scenes.find((s) => s.id === sceneId) ?? scenes[0];
   const activeBranch = branches.find((b) => b.id === activeBranchId) ?? branches[0];
+
+  // Responsive matchMedia auto-mode: keep tablet/mobile layouts reachable at 1024–1279px
+  // unless the user explicitly picked a mode for the current breakpoint.
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mobileQuery = window.matchMedia("(max-width: 767px)");
+    const tabletQuery = window.matchMedia("(min-width: 768px) and (max-width: 1279px)");
+    const resolveMode = (): "desktop" | "tablet" | "mobile" =>
+      mobileQuery.matches ? "mobile" : tabletQuery.matches ? "tablet" : "desktop";
+    const applyAutoMode = (force: boolean) => {
+      const next = resolveMode();
+      const current = useViewportStore.getState().studioViewportMode;
+      if (force || current === autoModeRef.current) {
+        useViewportStore.getState().setStudioViewportMode(next);
+      }
+      autoModeRef.current = next;
+    };
+    applyAutoMode(true);
+    const onChange = () => applyAutoMode(false);
+    if (typeof mobileQuery.addEventListener === "function") {
+      mobileQuery.addEventListener("change", onChange);
+      tabletQuery.addEventListener("change", onChange);
+      return () => {
+        mobileQuery.removeEventListener("change", onChange);
+        tabletQuery.removeEventListener("change", onChange);
+      };
+    }
+    mobileQuery.addListener(onChange);
+    tabletQuery.addListener(onChange);
+    return () => {
+      mobileQuery.removeListener(onChange);
+      tabletQuery.removeListener(onChange);
+    };
+  }, []);
 
   useEffect(() => {
     if (connectionMode !== "LIVE_BACKEND" || !activeBranch?.id) return;
@@ -88,15 +133,80 @@ export function StudioEditorShell({
   }, [connectionMode, activeBranch?.id, connectLiveBranchWs, disconnectLiveBranchWs]);
 
   useEffect(() => {
-    if (!pipelineOpen) return;
+    if (!pipelineOpen && !userMenuOpen) return;
     const onDocClick = (e: MouseEvent) => {
-      if (pipelineRef.current && !pipelineRef.current.contains(e.target as Node)) {
+      if (
+        pipelineOpen &&
+        pipelineRef.current &&
+        !pipelineRef.current.contains(e.target as Node)
+      ) {
         setPipelineOpen(false);
+      }
+      if (
+        userMenuOpen &&
+        userMenuRef.current &&
+        !userMenuRef.current.contains(e.target as Node)
+      ) {
+        setUserMenuOpen(false);
+      }
+    };
+    const onDocKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      if (pipelineOpen) {
+        setPipelineOpen(false);
+        pipelineTriggerRef.current?.focus();
+      } else if (userMenuOpen) {
+        setUserMenuOpen(false);
+        userMenuTriggerRef.current?.focus();
       }
     };
     window.addEventListener("mousedown", onDocClick);
-    return () => window.removeEventListener("mousedown", onDocClick);
-  }, [pipelineOpen]);
+    window.addEventListener("keydown", onDocKeyDown);
+    return () => {
+      window.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onDocKeyDown);
+    };
+  }, [pipelineOpen, userMenuOpen]);
+
+  const handleMenuKeyDown = (
+    e: ReactKeyboardEvent<HTMLDivElement>,
+    closeMenu: () => void,
+    triggerRef: RefObject<HTMLButtonElement | null>
+  ) => {
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu();
+      triggerRef.current?.focus();
+      return;
+    }
+    if (e.key === "Tab") {
+      closeMenu();
+      return;
+    }
+    if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+    const items = Array.from(
+      e.currentTarget.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled])'
+      )
+    );
+    if (items.length === 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const activeIndex = items.indexOf(document.activeElement as HTMLButtonElement);
+    let nextIndex = activeIndex === -1 ? 0 : activeIndex;
+    if (e.key === "ArrowDown") nextIndex = (nextIndex + 1) % items.length;
+    else if (e.key === "ArrowUp")
+      nextIndex = (nextIndex - 1 + items.length) % items.length;
+    else if (e.key === "Home") nextIndex = 0;
+    else if (e.key === "End") nextIndex = items.length - 1;
+    items[nextIndex]?.focus();
+  };
+
+  const handleSelectViewportMode = (mode: "desktop" | "tablet" | "mobile") => {
+    autoModeRef.current = null;
+    setStudioViewportMode(mode);
+  };
 
   const pendingOps = offlineOps.filter((o) => o.status === "PENDING").length;
   const rolledBackOps = offlineOps.filter((o) => o.status === "ROLLED_BACK").length;
@@ -194,8 +304,10 @@ export function StudioEditorShell({
                 <button
                   key={mode}
                   type="button"
-                  onClick={() => setStudioViewportMode(mode)}
+                  onClick={() => handleSelectViewportMode(mode)}
                   title={label}
+                  aria-label={label}
+                  aria-pressed={studioViewportMode === mode}
                   className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-telemetry text-caption transition-colors ${
                     studioViewportMode === mode
                       ? "bg-[#1E1E22] text-[#F2542D]"
@@ -293,8 +405,12 @@ export function StudioEditorShell({
 
               <div ref={pipelineRef} className="relative">
                 <button
+                  ref={pipelineTriggerRef}
                   type="button"
                   onClick={() => setPipelineOpen((v) => !v)}
+                  aria-haspopup="menu"
+                  aria-expanded={pipelineOpen}
+                  aria-controls="pipeline-governance-menu"
                   className="inline-flex h-9 items-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-3 text-label font-medium text-[#EDEDEC] hover:border-[#F2542D]"
                 >
                   <span>Pipeline</span>
@@ -303,12 +419,17 @@ export function StudioEditorShell({
 
                 {pipelineOpen ? (
                   <div
+                    id="pipeline-governance-menu"
                     role="menu"
                     aria-label="Pipeline Governance Menu"
+                    onKeyDown={(e) =>
+                      handleMenuKeyDown(e, () => setPipelineOpen(false), pipelineTriggerRef)
+                    }
                     className="absolute top-11 right-0 z-50 w-60 rounded-[6px] border border-[#323238] bg-[#161619] py-1.5 shadow-2xl"
                   >
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         setPipelineOpen(false);
                         navigateTo(studioPath("upload"));
@@ -320,6 +441,7 @@ export function StudioEditorShell({
                     </button>
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         setPipelineOpen(false);
                         navigateTo(studioPath("branches"));
@@ -331,6 +453,7 @@ export function StudioEditorShell({
                     </button>
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         setPipelineOpen(false);
                         navigateTo(studioPath("merge"));
@@ -342,6 +465,7 @@ export function StudioEditorShell({
                     </button>
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         setPipelineOpen(false);
                         navigateTo(studioPath("release"));
@@ -358,6 +482,7 @@ export function StudioEditorShell({
                     </button>
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         setPipelineOpen(false);
                         navigateTo(studioPath("share"));
@@ -367,9 +492,10 @@ export function StudioEditorShell({
                       <Users className="h-4 w-4 text-[#9898A0]" />
                       Share &amp; RBAC
                     </button>
-                    <div className="my-1.5 border-t border-[#242429]" />
+                    <div role="separator" className="my-1.5 border-t border-[#242429]" />
                     <button
                       type="button"
+                      role="menuitem"
                       onClick={() => {
                         setPipelineOpen(false);
                         navigateTo("/dashboard/audit");
@@ -401,18 +527,30 @@ export function StudioEditorShell({
           ) : null}
 
           {/* User Avatar Menu */}
-          <div className="relative">
+          <div ref={userMenuRef} className="relative">
             <button
+              ref={userMenuTriggerRef}
               type="button"
               onClick={() => setUserMenuOpen((v) => !v)}
               aria-label="Account Menu"
+              aria-haspopup="menu"
+              aria-expanded={userMenuOpen}
+              aria-controls="account-menu"
               className="flex h-9 w-9 items-center justify-center rounded-[4px] font-telemetry text-caption font-semibold text-[#111113]"
               style={{ backgroundColor: currentUser?.avatarColor ?? "#F2542D" }}
             >
               {currentUser?.initials ?? "TS"}
             </button>
             {userMenuOpen ? (
-              <div className="absolute top-11 right-0 z-50 w-56 rounded-[6px] border border-[#323238] bg-[#161619] py-1.5 shadow-xl">
+              <div
+                id="account-menu"
+                role="menu"
+                aria-label="Account Menu"
+                onKeyDown={(e) =>
+                  handleMenuKeyDown(e, () => setUserMenuOpen(false), userMenuTriggerRef)
+                }
+                className="absolute top-11 right-0 z-50 w-56 rounded-[6px] border border-[#323238] bg-[#161619] py-1.5 shadow-xl"
+              >
                 <div className="border-b border-[#242429] px-4 py-3">
                   <div className="truncate text-label font-semibold text-[#EDEDEC]">
                     {currentUser?.displayName}
@@ -423,6 +561,7 @@ export function StudioEditorShell({
                 </div>
                 <button
                   type="button"
+                  role="menuitem"
                   onClick={() => {
                     setUserMenuOpen(false);
                     navigateTo("/dashboard");
@@ -433,6 +572,7 @@ export function StudioEditorShell({
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   onClick={() => {
                     setUserMenuOpen(false);
                     navigateTo("/dashboard/account");
@@ -443,6 +583,7 @@ export function StudioEditorShell({
                 </button>
                 <button
                   type="button"
+                  role="menuitem"
                   onClick={() => {
                     setUserMenuOpen(false);
                     navigateTo("/dashboard/audit");
@@ -451,9 +592,10 @@ export function StudioEditorShell({
                 >
                   Audit ledger
                 </button>
-                <div className="my-1.5 border-t border-[#242429]" />
+                <div role="separator" className="my-1.5 border-t border-[#242429]" />
                 <button
                   type="button"
+                  role="menuitem"
                   onClick={() => {
                     setUserMenuOpen(false);
                     logoutAccount();
@@ -471,7 +613,10 @@ export function StudioEditorShell({
 
       {/* Progressive-Disclosure Sub-Bar: full governance tabs shown only on sub-routes */}
       {section !== "viewport" ? (
-        <nav className="flex h-12 shrink-0 items-center justify-between gap-3 overflow-x-auto border-b border-[#242429] bg-[#141417] px-4">
+        <nav
+          aria-label="Studio pipeline sections"
+          className="flex h-12 shrink-0 items-center justify-between gap-3 overflow-x-auto border-b border-[#242429] bg-[#141417] px-4"
+        >
           <div className="flex items-center gap-1.5">
             <button
               type="button"
@@ -489,6 +634,7 @@ export function StudioEditorShell({
                 <button
                   key={tab.section}
                   type="button"
+                  aria-current={active ? "page" : undefined}
                   onClick={() => navigateTo(studioPath(tab.section))}
                   className={`inline-flex h-12 shrink-0 items-center gap-2 border-b-2 px-4 text-label transition-colors ${
                     active
@@ -513,7 +659,9 @@ export function StudioEditorShell({
               <button
                 key={m}
                 type="button"
-                onClick={() => setStudioViewportMode(m)}
+                onClick={() => handleSelectViewportMode(m)}
+                aria-label={`${m} viewport layout`}
+                aria-pressed={studioViewportMode === m}
                 className={`rounded-[4px] px-2.5 py-1 font-telemetry text-caption capitalize ${
                   studioViewportMode === m ? "bg-[#F2542D] text-[#111113]" : "text-[#9898A0]"
                 }`}

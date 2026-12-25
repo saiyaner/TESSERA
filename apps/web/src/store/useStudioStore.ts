@@ -7,7 +7,7 @@ import type {
   SceneStageStatus,
   SnapshotNode,
   UserAccount,
-} from "../sandbox/fixtures";
+} from "../sandbox/types";
 import { useAuthStore, type AuthState } from "./useAuthStore";
 import { useGovernanceStore, type GovernanceState } from "./useGovernanceStore";
 import {

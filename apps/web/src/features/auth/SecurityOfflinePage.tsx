@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Database, RefreshCw, ShieldAlert, Trash2 } from "lucide-react";
 import { GhostButton, PrimaryButton, SectionHeader, StatusDot } from "../../components/ui";
 import { useStudioStore } from "../../store/useStudioStore";
@@ -9,8 +9,10 @@ export function SecurityOfflinePage() {
     totpEnrolled,
     mfaEnrollUri,
     enrollMfaAsync,
+    clearMfaEnrollUri,
     isDemoSandbox,
     sessions,
+    refreshSessions,
     revokeSession,
     offlineOps,
     serverAckCursor,
@@ -21,6 +23,16 @@ export function SecurityOfflinePage() {
   } = useStudioStore();
   const [mfaMsg, setMfaMsg] = useState<string | null>(null);
   const [enrolling, setEnrolling] = useState(false);
+  const [sessionBusyId, setSessionBusyId] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+
+  // Never leave the raw TOTP provisioning URI in store memory after leaving the page.
+  useEffect(() => {
+    void refreshSessions();
+    return () => {
+      clearMfaEnrollUri();
+    };
+  }, [clearMfaEnrollUri, refreshSessions]);
 
   const handleEnrollMfa = async () => {
     setEnrolling(true);
@@ -29,6 +41,17 @@ export function SecurityOfflinePage() {
       setMfaMsg(err ?? "TOTP MFA secret provisioned by sync-server.");
     } finally {
       setEnrolling(false);
+    }
+  };
+
+  const handleRevokeSession = async (sessionId: string) => {
+    setSessionError(null);
+    setSessionBusyId(sessionId);
+    try {
+      const err = await revokeSession(sessionId);
+      if (err) setSessionError(err);
+    } finally {
+      setSessionBusyId(null);
     }
   };
 
@@ -66,31 +89,65 @@ export function SecurityOfflinePage() {
             <div className="mt-2 font-telemetry text-label text-[#9898A0]">{mfaMsg}</div>
           ) : null}
           <div className="mt-3 break-all rounded-[4px] border border-[#242429] bg-[#111113] p-2.5 font-telemetry text-label text-[#9898A0]">
-            {mfaEnrollUri
-              ? mfaEnrollUri
-              : isDemoSandbox
-                ? "UI Sandbox Mode — Non-Production (Server MFA enrollment disabled offline)"
-                : "Enroll via live sync-server to generate your encrypted TOTP provisioning URI."}
+            {mfaEnrollUri ? (
+              <div className="space-y-2">
+                <div className="select-all text-[#FBBF24]">{mfaEnrollUri}</div>
+                <div className="flex flex-wrap gap-2">
+                  <GhostButton onClick={clearMfaEnrollUri}>Hide Provisioning URI</GhostButton>
+                </div>
+                <div className="text-label text-[#9898A0]">
+                  Verifikasi kode 6-digit melalui menu Organization &amp; MFA Settings; URI ini
+                  otomatis dihapus dari memori setelah verifikasi berhasil atau saat halaman ditutup.
+                </div>
+              </div>
+            ) : isDemoSandbox ? (
+              "UI Sandbox Mode — Non-Production (Server MFA enrollment disabled offline)"
+            ) : (
+              "Enroll via live sync-server to generate your encrypted TOTP provisioning URI."
+            )}
           </div>
         </div>
 
         <div>
-          <SectionHeader title={`Active Sessions (${sessions.length})`} />
+          <SectionHeader
+            title={`Active Sessions (${sessions.length})`}
+            right={
+              <GhostButton onClick={() => void refreshSessions()} disabled={isDemoSandbox}>
+                Refresh
+              </GhostButton>
+            }
+          />
+          {sessionError ? (
+            <div
+              role="alert"
+              className="border-b border-[#242429] px-4 py-2 font-telemetry text-label text-[#F87171]"
+            >
+              {sessionError}
+            </div>
+          ) : null}
           <div className="divide-y divide-[#242429]">
+            {sessions.length === 0 ? (
+              <div className="px-4 py-3 text-label text-[#9898A0]">
+                Tidak ada sesi aktif yang tercatat untuk akun ini.
+              </div>
+            ) : null}
             {sessions.map((s) => (
-              <div key={s.sessionId} className="flex items-center justify-between px-4 py-3">
-                <div>
-                  <div className="text-body text-[#EDEDEC]">{s.device}</div>
-                  <div className="font-telemetry text-label text-[#9898A0]">
+              <div key={s.sessionId} className="flex items-center justify-between gap-2 px-4 py-3">
+                <div className="min-w-0">
+                  <div className="truncate text-body text-[#EDEDEC]">{s.device}</div>
+                  <div className="break-all font-telemetry text-label text-[#9898A0]">
                     {s.sessionId} &bull; {s.ip} &bull; {s.lastSeen}
                   </div>
                 </div>
                 {s.current ? (
                   <StatusDot tone="sage" label="CURRENT" />
                 ) : (
-                  <GhostButton onClick={() => revokeSession(s.sessionId)}>
+                  <GhostButton
+                    disabled={sessionBusyId === s.sessionId}
+                    onClick={() => void handleRevokeSession(s.sessionId)}
+                  >
                     <Trash2 className="h-3.5 w-3.5 text-[#F87171]" />
-                    Revoke
+                    {sessionBusyId === s.sessionId ? "Revoking..." : "Revoke"}
                   </GhostButton>
                 )}
               </div>

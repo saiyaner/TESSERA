@@ -5,12 +5,234 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
-import http, { type IncomingMessage, type Server as HttpServer, type ServerResponse } from "node:http";
+import http, {
+  type ClientRequest,
+  type IncomingMessage,
+  type Server as HttpServer,
+  type ServerResponse,
+} from "node:http";
 import net, { type Server as NetServer, type Socket } from "node:net";
 import path from "node:path";
 
-const DATA_ROOT = path.resolve(process.cwd(), ".tessera-data", "s3");
-fs.mkdirSync(DATA_ROOT, { recursive: true });
+const BUCKET_NAME_RE = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+const MAX_BODY_BYTES = 100 * 1024 * 1024;
+const S3_SERVICE_ID = "s3-mock";
+
+const DEFAULT_DEV_CORS_ORIGINS = [
+  "http://127.0.0.1:5173",
+  "http://localhost:5173",
+  "http://127.0.0.1:4173",
+  "http://localhost:4173",
+] as const;
+
+const S3_ALLOWED_HEADERS = [
+  "Content-Type",
+  "Authorization",
+  "Range",
+  "X-Amz-Acl",
+  "X-Amz-Content-Sha256",
+  "X-Amz-Copy-Source",
+  "X-Amz-Date",
+  "X-Amz-Metadata-Directive",
+  "X-Amz-Security-Token",
+  "X-Amz-Server-Side-Encryption",
+  "X-Amz-User-Agent",
+  "X-Amz-Version-Id",
+].join(", ");
+
+export function isProductionRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  const values = [env.NODE_ENV, env.TESSERA_ENV, env.APP_ENV, env.RUST_ENV];
+  return values.some(
+    (value) => typeof value === "string" && value.trim().toLowerCase() === "production"
+  );
+}
+
+class HttpError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(status: number, code: string, message: string) {
+    super(message);
+    this.name = "HttpError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+function getDataRoot(): string {
+  return path.resolve(process.cwd(), ".tessera-data", "s3");
+}
+
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function assertValidBucket(bucket: string): void {
+  if (
+    bucket.length < 3 ||
+    bucket.length > 63 ||
+    bucket.includes("..") ||
+    !BUCKET_NAME_RE.test(bucket)
+  ) {
+    throw new HttpError(400, "InvalidBucketName", "The specified bucket is not valid.");
+  }
+}
+
+function safePath(bucket: string, key = ""): string {
+  assertValidBucket(bucket);
+  const base = getDataRoot();
+  const bDir = path.resolve(base, bucket);
+  if (!bDir.startsWith(base + path.sep)) {
+    throw new HttpError(400, "InvalidBucketName", "path traversal");
+  }
+  if (!key) return bDir;
+  if (key.includes("\0") || key.split(/[\\/]+/).some((segment) => segment === "..")) {
+    throw new HttpError(400, "InvalidArgument", "path traversal");
+  }
+  const full = path.resolve(bDir, key);
+  if (!full.startsWith(bDir + path.sep)) {
+    throw new HttpError(400, "InvalidArgument", "path traversal");
+  }
+  return full;
+}
+
+function readBody(req: IncomingMessage): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const contentLengthHeader = req.headers["content-length"];
+    if (contentLengthHeader !== undefined) {
+      const declared = Number(contentLengthHeader);
+      if (Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+        req.resume();
+        reject(new HttpError(413, "EntityTooLarge", "Request body exceeds 100 MiB limit"));
+        return;
+      }
+    }
+
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let settled = false;
+
+    const fail = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      chunks.length = 0;
+      reject(err);
+    };
+
+    req.on("data", (chunk: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
+      total += buf.length;
+      if (total > MAX_BODY_BYTES) {
+        fail(new HttpError(413, "EntityTooLarge", "Request body exceeds 100 MiB limit"));
+        req.resume();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on("error", (err) => fail(err));
+  });
+}
+
+function getAllowedCorsOrigins(): Set<string> {
+  const raw = process.env.TESSERA_DEV_CORS_ORIGINS;
+  if (raw && raw.trim().length > 0) {
+    const configured = raw
+      .split(",")
+      .map((origin) => origin.trim())
+      .filter((origin) => origin.length > 0);
+    if (configured.length > 0) return new Set(configured);
+  }
+  return new Set(DEFAULT_DEV_CORS_ORIGINS);
+}
+
+function applyS3CorsHeaders(res: ServerResponse, origin: string): void {
+  res.setHeader("Access-Control-Allow-Origin", origin);
+  res.setHeader("Vary", "Origin");
+  res.setHeader("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, HEAD, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", S3_ALLOWED_HEADERS);
+  res.setHeader("Access-Control-Expose-Headers", "ETag, x-amz-version-id");
+  res.setHeader("Access-Control-Max-Age", "600");
+}
+
+function sendS3XmlError(res: ServerResponse, status: number, code: string, message: string): void {
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
+  res.writeHead(status, { "Content-Type": "application/xml" });
+  res.end(
+    `<Error><Code>${escapeXml(code)}</Code><Message>${escapeXml(message)}</Message></Error>`
+  );
+}
+
+function collectKeys(dir: string, prefix = ""): Array<{ key: string; size: number }> {
+  const out: Array<{ key: string; size: number }> = [];
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return out;
+  }
+  for (const entry of entries) {
+    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      out.push(...collectKeys(full, rel));
+    } else if (entry.isFile()) {
+      try {
+        out.push({ key: rel, size: fs.statSync(full).size });
+      } catch {
+        // ignore races on local disk
+      }
+    }
+  }
+  return out;
+}
+
+function probeS3ServiceIdentity(port: number, timeoutMs = 750): Promise<boolean> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    let req: ClientRequest | undefined;
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      req?.destroy();
+      resolve(ok);
+    };
+    timer = setTimeout(() => finish(false), timeoutMs);
+    req = http.request(
+      {
+        host: "127.0.0.1",
+        port,
+        path: "/__tessera_dev/health",
+        method: "GET",
+        headers: { connection: "close" },
+        agent: false,
+      },
+      (res) => {
+        const isTesseraS3 = res.headers["x-tessera-dev-service"] === S3_SERVICE_ID;
+        res.resume();
+        res.on("end", () => finish(isTesseraS3));
+        res.on("error", () => finish(false));
+      }
+    );
+    req.on("error", () => finish(false));
+    req.end();
+  });
+}
 
 // =============================================================================
 // 1. Local S3-Compatible HTTP Server (Port 9000)
@@ -28,70 +250,139 @@ interface MultipartUploadState {
 
 const multipartUploads = new Map<string, MultipartUploadState>();
 
-function safePath(bucket: string, key = ""): string {
-  const bDir = path.join(DATA_ROOT, path.basename(bucket));
-  if (!key) return bDir;
-  const full = path.resolve(bDir, key);
-  if (!full.startsWith(bDir)) throw new Error("path traversal");
-  return full;
-}
-
-function readBody(req: IncomingMessage): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    req.on("data", (chunk: Buffer | string) => {
-      chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk);
-    });
-    req.on("end", () => resolve(Buffer.concat(chunks)));
-    req.on("error", reject);
-  });
-}
-
-function applyS3CorsHeaders(req: IncomingMessage, res: ServerResponse): void {
-  const origin = req.headers.origin;
-  res.setHeader("Access-Control-Allow-Origin", origin ?? "http://localhost:5173");
-  res.setHeader("Access-Control-Allow-Methods", "GET, PUT, POST, DELETE, HEAD, OPTIONS");
-  res.setHeader("Access-Control-Allow-Headers", "*");
-  res.setHeader("Access-Control-Expose-Headers", "ETag, x-amz-version-id");
-}
-
 export function startLocalS3(port = 9000): Promise<HttpServer | null> {
+  if (isProductionRuntime()) {
+    return Promise.reject(
+      new Error("[tessera-dev] Refusing to start local S3 mock in production environment")
+    );
+  }
+
+  const allowedOrigins = getAllowedCorsOrigins();
+
   return new Promise((resolve, reject) => {
     const server = http.createServer(async (req, res) => {
+      res.setHeader("x-tessera-dev-service", S3_SERVICE_ID);
       try {
-        applyS3CorsHeaders(req, res);
+        const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
+
+        if (req.method === "GET" && url.pathname === "/__tessera_dev/health") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ service: "tessera-dev-s3-mock", ok: true }));
+          return;
+        }
+
+        const origin = req.headers.origin;
+        if (origin !== undefined && allowedOrigins.has(origin)) {
+          applyS3CorsHeaders(res, origin);
+        } else if (origin !== undefined) {
+          req.resume();
+          sendS3XmlError(res, 403, "AccessDenied", "Origin not allowed");
+          return;
+        }
+
         if (req.method === "OPTIONS") {
           res.writeHead(204);
           res.end();
           return;
         }
 
-        const url = new URL(req.url ?? "/", `http://127.0.0.1:${port}`);
-        const parts = url.pathname.replace(/^\/+/, "").split("/");
-        const bucket = decodeURIComponent(parts[0] ?? "");
-        const key = decodeURIComponent(parts.slice(1).join("/"));
+        const contentLengthHeader = req.headers["content-length"];
+        if (contentLengthHeader !== undefined) {
+          const declaredLength = Number(contentLengthHeader);
+          if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
+            req.resume();
+            sendS3XmlError(res, 413, "EntityTooLarge", "Request body exceeds 100 MiB limit");
+            return;
+          }
+        }
 
-        if (!bucket) {
-          res.writeHead(200, { "Content-Type": "application/xml" });
-          res.end("<ListAllMyBucketsResult/>");
+        const rawPathname = (req.url ?? "/").split("?")[0] ?? "/";
+        const parts = rawPathname.replace(/^\/+/, "").split("/");
+        let bucket: string;
+        let key: string;
+        try {
+          bucket = decodeURIComponent(parts[0] ?? "");
+          key = decodeURIComponent(parts.slice(1).join("/"));
+        } catch {
+          sendS3XmlError(res, 400, "InvalidURI", "Could not parse the specified URI.");
           return;
         }
 
+        if (!bucket) {
+          if (req.method !== "GET") {
+            req.resume();
+            sendS3XmlError(res, 405, "MethodNotAllowed", "The specified method is not allowed.");
+            return;
+          }
+          const root = getDataRoot();
+          const buckets = fs.existsSync(root)
+            ? fs
+                .readdirSync(root, { withFileTypes: true })
+                .filter(
+                  (entry) =>
+                    entry.isDirectory() &&
+                    BUCKET_NAME_RE.test(entry.name) &&
+                    !entry.name.includes("..")
+                )
+                .map((entry) => entry.name)
+            : [];
+          res.writeHead(200, { "Content-Type": "application/xml" });
+          res.end(
+            `<ListAllMyBucketsResult><Buckets>${buckets
+              .map((name) => `<Bucket><Name>${escapeXml(name)}</Name></Bucket>`)
+              .join("")}</Buckets></ListAllMyBucketsResult>`
+          );
+          return;
+        }
+
+        const filePath = safePath(bucket, key);
+
         // Bucket creation: PUT /{bucket}
         if (!key && req.method === "PUT") {
-          fs.mkdirSync(safePath(bucket), { recursive: true });
+          fs.mkdirSync(filePath, { recursive: true });
           res.writeHead(200);
+          res.end();
+          return;
+        }
+
+        // Bucket listing: GET /{bucket}
+        if (!key && req.method === "GET") {
+          if (!fs.existsSync(filePath) || !fs.statSync(filePath).isDirectory()) {
+            sendS3XmlError(res, 404, "NoSuchBucket", "The specified bucket does not exist.");
+            return;
+          }
+          const entries = collectKeys(filePath);
+          res.writeHead(200, { "Content-Type": "application/xml" });
+          res.end(
+            `<ListBucketResult><Name>${escapeXml(bucket)}</Name><Prefix></Prefix><KeyCount>${entries.length}</KeyCount><IsTruncated>false</IsTruncated>${entries
+              .map(
+                (entry) =>
+                  `<Contents><Key>${escapeXml(entry.key)}</Key><Size>${entry.size}</Size></Contents>`
+              )
+              .join("")}</ListBucketResult>`
+          );
+          return;
+        }
+
+        if (!key && req.method === "HEAD") {
+          const exists = fs.existsSync(filePath) && fs.statSync(filePath).isDirectory();
+          res.writeHead(exists ? 200 : 404);
           res.end();
           return;
         }
 
         // Multipart Initiate: POST /{bucket}/{key}?uploads
         if (req.method === "POST" && url.searchParams.has("uploads")) {
+          if (!key) {
+            req.resume();
+            sendS3XmlError(res, 400, "InvalidArgument", "Object key is required.");
+            return;
+          }
           const uploadId = crypto.randomUUID();
           multipartUploads.set(uploadId, { bucket, key, parts: new Map() });
           res.writeHead(200, { "Content-Type": "application/xml" });
           res.end(
-            `<InitiateMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${key}</Key><UploadId>${uploadId}</UploadId></InitiateMultipartUploadResult>`
+            `<InitiateMultipartUploadResult><Bucket>${escapeXml(bucket)}</Bucket><Key>${escapeXml(key)}</Key><UploadId>${escapeXml(uploadId)}</UploadId></InitiateMultipartUploadResult>`
           );
           return;
         }
@@ -101,9 +392,14 @@ export function startLocalS3(port = 9000): Promise<HttpServer | null> {
           const uploadId = url.searchParams.get("uploadId") ?? "";
           const partNum = Number(url.searchParams.get("partNumber"));
           const state = multipartUploads.get(uploadId);
-          if (!state) {
-            res.writeHead(404);
-            res.end("<Error><Code>NoSuchUpload</Code></Error>");
+          if (!state || state.bucket !== bucket || state.key !== key) {
+            req.resume();
+            sendS3XmlError(res, 404, "NoSuchUpload", "The specified multipart upload does not exist.");
+            return;
+          }
+          if (!Number.isInteger(partNum) || partNum < 1 || partNum > 10000) {
+            req.resume();
+            sendS3XmlError(res, 400, "InvalidArgument", "Invalid part number.");
             return;
           }
           const body = await readBody(req);
@@ -118,34 +414,44 @@ export function startLocalS3(port = 9000): Promise<HttpServer | null> {
         if (req.method === "POST" && url.searchParams.has("uploadId")) {
           const uploadId = url.searchParams.get("uploadId") ?? "";
           const state = multipartUploads.get(uploadId);
-          if (!state) {
-            res.writeHead(404);
-            res.end("<Error><Code>NoSuchUpload</Code></Error>");
+          if (!state || state.bucket !== bucket || state.key !== key) {
+            req.resume();
+            sendS3XmlError(res, 404, "NoSuchUpload", "The specified multipart upload does not exist.");
             return;
           }
           await readBody(req);
           const sorted = [...state.parts.entries()].sort((a, b) => a[0] - b[0]);
-          const combined = Buffer.concat(sorted.map(([, p]) => p.data));
-          const filePath = safePath(bucket, key);
+          const totalBytes = sorted.reduce((sum, [, part]) => sum + part.data.length, 0);
+          if (totalBytes > MAX_BODY_BYTES) {
+            sendS3XmlError(res, 413, "EntityTooLarge", "Completed object exceeds 100 MiB limit");
+            return;
+          }
+          const combined = Buffer.concat(sorted.map(([, part]) => part.data));
+          const etag = crypto.createHash("md5").update(combined).digest("hex");
           fs.mkdirSync(path.dirname(filePath), { recursive: true });
           fs.writeFileSync(filePath, combined);
           multipartUploads.delete(uploadId);
           res.writeHead(200, { "Content-Type": "application/xml" });
           res.end(
-            `<CompleteMultipartUploadResult><Bucket>${bucket}</Bucket><Key>${key}</Key></CompleteMultipartUploadResult>`
+            `<CompleteMultipartUploadResult><Bucket>${escapeXml(bucket)}</Bucket><Key>${escapeXml(key)}</Key><ETag>&quot;${escapeXml(etag)}&quot;</ETag></CompleteMultipartUploadResult>`
           );
           return;
         }
 
         // Multipart Abort: DELETE /{bucket}/{key}?uploadId=...
         if (req.method === "DELETE" && url.searchParams.has("uploadId")) {
-          multipartUploads.delete(url.searchParams.get("uploadId") ?? "");
+          const uploadId = url.searchParams.get("uploadId") ?? "";
+          const state = multipartUploads.get(uploadId);
+          if (!state || state.bucket !== bucket || state.key !== key) {
+            req.resume();
+            sendS3XmlError(res, 404, "NoSuchUpload", "The specified multipart upload does not exist.");
+            return;
+          }
+          multipartUploads.delete(uploadId);
           res.writeHead(204);
           res.end();
           return;
         }
-
-        const filePath = safePath(bucket, key);
 
         if (req.method === "PUT") {
           const body = await readBody(req);
@@ -158,9 +464,8 @@ export function startLocalS3(port = 9000): Promise<HttpServer | null> {
         }
 
         if (req.method === "GET") {
-          if (!fs.existsSync(filePath)) {
-            res.writeHead(404);
-            res.end("<Error><Code>NoSuchKey</Code></Error>");
+          if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
+            sendS3XmlError(res, 404, "NoSuchKey", "The specified key does not exist.");
             return;
           }
           const stat = fs.statSync(filePath);
@@ -170,7 +475,7 @@ export function startLocalS3(port = 9000): Promise<HttpServer | null> {
         }
 
         if (req.method === "HEAD") {
-          if (!fs.existsSync(filePath)) {
+          if (!fs.existsSync(filePath) || !fs.statSync(filePath).isFile()) {
             res.writeHead(404);
             res.end();
             return;
@@ -182,7 +487,10 @@ export function startLocalS3(port = 9000): Promise<HttpServer | null> {
         }
 
         if (req.method === "DELETE") {
-          if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+          if (fs.existsSync(filePath)) {
+            const stat = fs.statSync(filePath);
+            if (stat.isFile()) fs.unlinkSync(filePath);
+          }
           res.writeHead(204);
           res.end();
           return;
@@ -191,17 +499,37 @@ export function startLocalS3(port = 9000): Promise<HttpServer | null> {
         res.writeHead(405);
         res.end();
       } catch (err) {
-        res.writeHead(500);
-        res.end(String(err));
+        if (err instanceof HttpError) {
+          sendS3XmlError(res, err.status, err.code, err.message);
+        } else {
+          sendS3XmlError(
+            res,
+            500,
+            "InternalError",
+            err instanceof Error ? err.message : String(err)
+          );
+        }
       }
     });
 
     server.on("error", (err: NodeJS.ErrnoException) => {
-      if (err.code === "EADDRINUSE") {
-        resolve(null);
-      } else {
+      if (err.code !== "EADDRINUSE") {
         reject(err);
+        return;
       }
+      void probeS3ServiceIdentity(port)
+        .then((isTesseraS3) => {
+          if (isTesseraS3) {
+            resolve(null);
+          } else {
+            reject(
+              new Error(
+                `[tessera-dev] Port ${port} is in use by an unrelated service; refusing to reuse it as the local S3 mock`
+              )
+            );
+          }
+        })
+        .catch(() => reject(err));
     });
     server.listen(port, "127.0.0.1", () => resolve(server));
   });
@@ -389,7 +717,41 @@ function respBulk(buf: Buffer | null): Buffer {
   return Buffer.concat([Buffer.from(`$${buf.length}\r\n`), buf, Buffer.from("\r\n")]);
 }
 
+function probeRedisService(port: number, timeoutMs = 750): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = new net.Socket();
+    let settled = false;
+    let data = "";
+    const finish = (ok: boolean): void => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(ok);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once("connect", () => {
+      socket.write("*1\r\n$4\r\nPING\r\n");
+    });
+    socket.on("data", (chunk: Buffer | string) => {
+      data += chunk.toString("utf8");
+      const newline = data.indexOf("\r\n");
+      if (newline !== -1) {
+        finish(data.slice(0, newline) === "+PONG");
+      }
+    });
+    socket.once("timeout", () => finish(false));
+    socket.once("error", () => finish(false));
+    socket.once("close", () => finish(false));
+    socket.connect(port, "127.0.0.1");
+  });
+}
+
 export function startLocalRedis(port = 6379): Promise<NetServer | null> {
+  if (isProductionRuntime()) {
+    return Promise.reject(
+      new Error("[tessera-dev] Refusing to start local Redis mock in production environment")
+    );
+  }
   return new Promise((resolve, reject) => {
     const server = net.createServer((socket: Socket) => {
       let pending: Buffer = Buffer.alloc(0);
@@ -501,7 +863,8 @@ export function startLocalRedis(port = 6379): Promise<NetServer | null> {
               socket.write(":1\r\n");
             }
           } else {
-            socket.write("+OK\r\n");
+            const safeCmd = cmd.replace(/[\r\n]/g, "");
+            socket.write(`-ERR unknown command '${safeCmd}'\r\n`);
           }
         }
       });
@@ -511,11 +874,23 @@ export function startLocalRedis(port = 6379): Promise<NetServer | null> {
     });
 
     server.on("error", (err: NodeJS.ErrnoException) => {
-      if (err.code === "EADDRINUSE") {
-        resolve(null);
-      } else {
+      if (err.code !== "EADDRINUSE") {
         reject(err);
+        return;
       }
+      void probeRedisService(port)
+        .then((isRedis) => {
+          if (isRedis) {
+            resolve(null);
+          } else {
+            reject(
+              new Error(
+                `[tessera-dev] Port ${port} is in use by a non-Redis service; refusing to reuse it as the local Redis mock`
+              )
+            );
+          }
+        })
+        .catch(() => reject(err));
     });
     server.listen(port, "127.0.0.1", () => resolve(server));
   });

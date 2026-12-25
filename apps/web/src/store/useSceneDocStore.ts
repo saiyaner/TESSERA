@@ -1,15 +1,7 @@
 import { create } from "zustand";
 import { apiClient } from "../api/client";
-import {
-  SANDBOX_ASSET_VER_ID,
-  SANDBOX_INITIAL_LOCKS,
-  SANDBOX_OFFLINE_OPS,
-  SANDBOX_REMOTE_CURSORS,
-  SANDBOX_SCENE_NODES,
-  type NodeLockBadge,
-  type OfflineOpItem,
-  type RemoteCursor,
-} from "../sandbox/fixtures";
+import { getLoadedSandboxFixtures, isSandboxEnabled } from "../sandbox/runtime";
+import type { NodeLockBadge, OfflineOpItem, RemoteCursor } from "../sandbox/types";
 import {
   generateUuidV7,
   OfflineSyncDb,
@@ -181,7 +173,7 @@ function resolveOfflineDb(): OfflineSyncDb {
 }
 
 let liveWsClientInstance: LiveBranchWsClient | null = null;
-let locksMap: Record<string, SceneNodeLock> = { ...SANDBOX_INITIAL_LOCKS };
+let locksMap: Record<string, SceneNodeLock> = {};
 let storeReady = false;
 let connectToken = 0;
 let reloadCounter = 0;
@@ -393,8 +385,6 @@ function createSceneBinding(branchId = ""): YjsSceneBinding {
 }
 
 let sceneBinding: YjsSceneBinding = createSceneBinding();
-// Seed initial sandbox graph so Landing / Preview / Sandbox renders cleanly without emitting WS updates
-sceneBinding.seedNodes(SANDBOX_SCENE_NODES, SANDBOX_ASSET_VER_ID);
 
 export function getActiveYjsBinding(): YjsSceneBinding {
   return sceneBinding;
@@ -569,15 +559,15 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
   activeGlbFileName: null,
   nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap),
   environment: sceneBinding.getEnvironment(),
-  selectedNodeId: "root/chassis/spoiler_rear",
-  selectedNodeIds: ["root/chassis/spoiler_rear"],
+  selectedNodeId: "",
+  selectedNodeIds: [],
   canUndo: false,
   canRedo: false,
-  remoteCursors: SANDBOX_REMOTE_CURSORS,
+  remoteCursors: [],
   collaborators: [],
   isOffline: false,
-  serverAckCursor: 1428,
-  offlineOps: SANDBOX_OFFLINE_OPS,
+  serverAckCursor: 0,
+  offlineOps: [],
   rollbackBanner: null,
 
   connectLiveBranchWs: async (branchId) => {
@@ -1055,8 +1045,32 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
     const freshBinding = createSceneBinding("");
     sceneBinding = freshBinding;
     prevBinding.destroy();
-    freshBinding.seedNodes(SANDBOX_SCENE_NODES, SANDBOX_ASSET_VER_ID);
-    locksMap = { ...SANDBOX_INITIAL_LOCKS };
+
+    const fx = isSandboxEnabled() ? getLoadedSandboxFixtures() : null;
+    if (!fx) {
+      locksMap = {};
+      set({
+        liveWsState: "DISCONNECTED",
+        activeGlbUrl: null,
+        activeGlbFileName: null,
+        nodes: materializeTree(freshBinding.getNodesSnapshot(), locksMap),
+        environment: freshBinding.getEnvironment(),
+        selectedNodeId: "",
+        selectedNodeIds: [],
+        canUndo: false,
+        canRedo: false,
+        remoteCursors: [],
+        collaborators: [],
+        isOffline: false,
+        serverAckCursor: 0,
+        offlineOps: [],
+        rollbackBanner: null,
+      });
+      return;
+    }
+
+    freshBinding.seedNodes(fx.SANDBOX_SCENE_NODES, fx.SANDBOX_ASSET_VER_ID);
+    locksMap = { ...fx.SANDBOX_INITIAL_LOCKS };
     set({
       liveWsState: "DISCONNECTED",
       activeGlbUrl: null,
@@ -1067,11 +1081,11 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
       selectedNodeIds: ["root/chassis/spoiler_rear"],
       canUndo: false,
       canRedo: false,
-      remoteCursors: SANDBOX_REMOTE_CURSORS,
+      remoteCursors: [...fx.SANDBOX_REMOTE_CURSORS],
       collaborators: [],
       isOffline: false,
       serverAckCursor: 1428,
-      offlineOps: SANDBOX_OFFLINE_OPS,
+      offlineOps: [...fx.SANDBOX_OFFLINE_OPS],
       rollbackBanner: null,
     });
   },

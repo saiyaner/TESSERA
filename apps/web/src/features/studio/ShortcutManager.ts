@@ -1,13 +1,54 @@
 import { useEffect } from "react";
-import { useSceneDocStore } from "../../store/useSceneDocStore";
+import { useAuthStore } from "../../store/useAuthStore";
+import { useSceneDocStore, type SceneGraphNode, type SceneNodeLock } from "../../store/useSceneDocStore";
 import { useViewportStore } from "../../store/useViewportStore";
 
+const TEXT_INPUT_TYPES = new Set([
+  "text",
+  "search",
+  "email",
+  "url",
+  "tel",
+  "password",
+  "number",
+  "date",
+  "datetime-local",
+  "month",
+  "week",
+  "time",
+]);
+
+/** Only actual text-entry controls should swallow viewport hotkeys (`AUDIT-P1-35`). */
 function isEditableTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
-  const tag = target.tagName;
-  if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return true;
   if (target.isContentEditable) return true;
-  return Boolean(target.closest("[contenteditable='true']"));
+  if (target.closest("[contenteditable='true']")) return true;
+  if (target.tagName === "TEXTAREA") return true;
+  if (target.tagName === "INPUT") {
+    const inputType = (target as HTMLInputElement).type.toLowerCase() || "text";
+    return TEXT_INPUT_TYPES.has(inputType);
+  }
+  return false;
+}
+
+function isLockedByOther(
+  lock: SceneNodeLock | null,
+  currentUser: { id?: string; displayName?: string } | null
+): boolean {
+  if (!lock) return false;
+  if (lock.holderUserId) return lock.holderUserId !== currentUser?.id;
+  const me = currentUser?.displayName?.split(" ")[0] ?? "You";
+  return lock.displayName !== me;
+}
+
+function hasLockedSelection(nodes: SceneGraphNode[]): boolean {
+  const doc = useSceneDocStore.getState();
+  const user = useAuthStore.getState().currentUser;
+  const selectedIds = new Set(doc.selectedNodeIds);
+  if (doc.selectedNodeId) selectedIds.add(doc.selectedNodeId);
+  return nodes.some(
+    (node) => selectedIds.has(node.id) && isLockedByOther(node.lockedBy, user)
+  );
 }
 
 /**
@@ -36,6 +77,10 @@ export function useStudioShortcuts({
     if (!enabled) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
+      // Discrete shortcuts must never auto-repeat while a key is held down
+      // (holding Backspace previously cascaded scene deletion).
+      if (e.repeat) return;
+
       const mod = e.metaKey || e.ctrlKey;
       const key = e.key.toLowerCase();
 
@@ -50,6 +95,12 @@ export function useStudioShortcuts({
         const vp = useViewportStore.getState();
         if (vp.commandPaletteOpen) {
           vp.setCommandPaletteOpen(false);
+          return;
+        }
+        // While typing in an input, Escape must blur the field first instead
+        // of clearing scene selection or exiting edit mode.
+        if (isEditableTarget(e.target)) {
+          (e.target as HTMLElement).blur();
           return;
         }
         if (vp.editorMode === "edit") {
@@ -72,10 +123,18 @@ export function useStudioShortcuts({
         return;
       }
 
+      // Typing in text inputs must never trigger viewport hotkeys.
       if (isEditableTarget(e.target)) return;
 
       const vp = useViewportStore.getState();
       const doc = useSceneDocStore.getState();
+      const guardLockedSelection = (actionLabel: string): boolean => {
+        if (!hasLockedSelection(doc.nodes)) return false;
+        useAuthStore
+          .getState()
+          .showToast(`Node terkunci oleh pengguna lain — ${actionLabel} dinonaktifkan.`);
+        return true;
+      };
 
       if (key === "tab") {
         e.preventDefault();
@@ -100,6 +159,7 @@ export function useStudioShortcuts({
         }
         if (key === "g") {
           e.preventDefault();
+          if (guardLockedSelection("group")) return;
           doc.groupSelection();
           return;
         }
@@ -119,6 +179,7 @@ export function useStudioShortcuts({
         }
         if (key === "d") {
           e.preventDefault();
+          if (guardLockedSelection("duplikasi")) return;
           doc.duplicateSelected();
           return;
         }
@@ -173,10 +234,12 @@ export function useStudioShortcuts({
         case "delete":
         case "backspace":
           e.preventDefault();
+          if (guardLockedSelection("hapus")) return;
           doc.deleteSelected();
           break;
         case "h":
           if (doc.selectedNodeId) {
+            if (guardLockedSelection("visibilitas")) return;
             doc.toggleNodeVisibility(doc.selectedNodeId);
           }
           break;

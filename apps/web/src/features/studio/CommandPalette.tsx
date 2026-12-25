@@ -25,7 +25,18 @@ interface CommandItem {
   label: string;
   hint?: string;
   icon: typeof Box;
+  disabled?: boolean;
   run: () => void;
+}
+
+function isLockedByOther(
+  lock: { holderUserId?: string; displayName?: string } | null,
+  currentUser: { id?: string; displayName?: string } | null
+): boolean {
+  if (!lock) return false;
+  if (lock.holderUserId) return lock.holderUserId !== currentUser?.id;
+  const me = currentUser?.displayName?.split(" ")[0] ?? "You";
+  return lock.displayName !== me;
 }
 
 export function CommandPalette({
@@ -52,6 +63,8 @@ export function CommandPalette({
   } = useViewportStore();
   const {
     selectedNodeId,
+    selectedNodeIds,
+    nodes,
     addPrimitive,
     addLight,
     groupSelection,
@@ -65,11 +78,19 @@ export function CommandPalette({
     setEnvironment,
   } = useSceneDocStore();
   const { scenes } = useGovernanceStore();
+  const currentUser = useAuthStore((s) => s.currentUser);
   const { showToast } = useAuthStore();
 
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+
+  const selectionLocked = nodes.some(
+    (node) =>
+      (selectedNodeIds.includes(node.id) || node.id === selectedNodeId) &&
+      isLockedByOther(node.lockedBy, currentUser)
+  );
 
   const activeScene = scenes.find((s) => s.id === sceneId) ?? scenes[0];
   const encodedScene = encodeURIComponent(activeScene?.id ?? sceneId);
@@ -136,6 +157,7 @@ export function CommandPalette({
         label: "Group Selected Nodes",
         hint: "Ctrl+G",
         icon: Layers,
+        disabled: selectionLocked,
         run: () => groupSelection(),
       },
       {
@@ -143,6 +165,7 @@ export function CommandPalette({
         group: "Modeling",
         label: "CSG Boolean: Union",
         icon: Combine,
+        disabled: selectionLocked,
         run: () => createCsgFromSelection("union"),
       },
       {
@@ -150,6 +173,7 @@ export function CommandPalette({
         group: "Modeling",
         label: "CSG Boolean: Subtract",
         icon: Combine,
+        disabled: selectionLocked,
         run: () => createCsgFromSelection("subtract"),
       },
       {
@@ -157,6 +181,7 @@ export function CommandPalette({
         group: "Modeling",
         label: "CSG Boolean: Intersect",
         icon: Combine,
+        disabled: selectionLocked,
         run: () => createCsgFromSelection("intersect"),
       },
       {
@@ -165,6 +190,7 @@ export function CommandPalette({
         label: "Duplicate Selected",
         hint: "Shift+D",
         icon: Layers,
+        disabled: selectionLocked,
         run: duplicateSelected,
       },
       {
@@ -173,6 +199,7 @@ export function CommandPalette({
         label: "Delete Selected",
         hint: "Del",
         icon: Layers,
+        disabled: selectionLocked,
         run: deleteSelected,
       },
       {
@@ -219,6 +246,7 @@ export function CommandPalette({
         group: "Mesh Edit",
         label: "Mesh: Reset to Base Primitive",
         icon: Hexagon,
+        disabled: selectionLocked,
         run: () => {
           if (selectedNodeId) resetNodeToPrimitive(selectedNodeId);
         },
@@ -345,6 +373,7 @@ export function CommandPalette({
     redo,
     resetNodeToPrimitive,
     selectedNodeId,
+    selectionLocked,
     setEnvironment,
     setShadingMode,
     showToast,
@@ -363,55 +392,113 @@ export function CommandPalette({
   }, [commands, query]);
 
   useEffect(() => {
-    if (commandPaletteOpen) {
-      setQuery("");
-      setActiveIndex(0);
-      window.setTimeout(() => inputRef.current?.focus(), 20);
-    }
+    if (!commandPaletteOpen) return;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setQuery("");
+    setActiveIndex(0);
+    const focusTimer = window.setTimeout(() => inputRef.current?.focus(), 20);
+    return () => {
+      window.clearTimeout(focusTimer);
+      const previous = previousFocusRef.current;
+      if (previous && document.contains(previous)) {
+        previous.focus();
+      } else {
+        inputRef.current?.blur();
+      }
+    };
   }, [commandPaletteOpen]);
 
   useEffect(() => {
     setActiveIndex(0);
   }, [query]);
 
+  useEffect(() => {
+    if (!commandPaletteOpen) return;
+    const active = document.getElementById(`command-palette-option-${activeIndex}`);
+    active?.scrollIntoView?.({ block: "nearest" });
+  }, [activeIndex, commandPaletteOpen, filtered]);
+
   if (!commandPaletteOpen) return null;
 
   const runItem = (item: CommandItem | undefined) => {
-    if (!item) return;
+    if (!item || item.disabled) return;
     setCommandPaletteOpen(false);
     item.run();
   };
 
+  const activeOption = filtered[activeIndex];
+
   return (
     <div
+      role="presentation"
       className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-[12vh] backdrop-blur-[2px]"
-      onMouseDown={() => setCommandPaletteOpen(false)}
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) setCommandPaletteOpen(false);
+      }}
     >
       <div
         role="dialog"
+        aria-modal="true"
         aria-label="Command Palette"
+        tabIndex={-1}
         onMouseDown={(e) => e.stopPropagation()}
+        onKeyDown={(e) => {
+          if (e.key === "Tab") {
+            e.preventDefault();
+            inputRef.current?.focus();
+          }
+        }}
         className="w-full max-w-[600px] overflow-hidden rounded-[8px] border border-[#323238] bg-[#161619] shadow-2xl"
       >
         <div className="flex items-center gap-3 border-b border-[#242429] px-4 py-3">
-          <Search className="h-4 w-4 text-[#9898A0]" />
+          <Search className="h-4 w-4 text-[#9898A0]" aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-label="Search commands"
+            aria-expanded="true"
+            aria-autocomplete="list"
+            aria-controls="command-palette-listbox"
+            aria-activedescendant={
+              activeOption ? `command-palette-option-${activeIndex}` : undefined
+            }
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={(e) => {
+              const count = filtered.length;
               if (e.key === "ArrowDown") {
                 e.preventDefault();
-                setActiveIndex((i) => Math.min(filtered.length - 1, i + 1));
+                e.stopPropagation();
+                if (count > 0) setActiveIndex((i) => (i + 1) % count);
               } else if (e.key === "ArrowUp") {
                 e.preventDefault();
-                setActiveIndex((i) => Math.max(0, i - 1));
+                e.stopPropagation();
+                if (count > 0) setActiveIndex((i) => (i - 1 + count) % count);
+              } else if (e.key === "Home") {
+                e.preventDefault();
+                e.stopPropagation();
+                setActiveIndex(0);
+              } else if (e.key === "End") {
+                e.preventDefault();
+                e.stopPropagation();
+                setActiveIndex(Math.max(0, count - 1));
+              } else if (e.key === "PageDown") {
+                e.preventDefault();
+                e.stopPropagation();
+                setActiveIndex((i) => Math.min(Math.max(0, count - 1), i + 5));
+              } else if (e.key === "PageUp") {
+                e.preventDefault();
+                e.stopPropagation();
+                setActiveIndex((i) => Math.max(0, i - 5));
               } else if (e.key === "Enter") {
                 e.preventDefault();
+                e.stopPropagation();
                 runItem(filtered[activeIndex]);
               } else if (e.key === "Escape") {
                 e.preventDefault();
+                e.stopPropagation();
                 setCommandPaletteOpen(false);
               }
             }}
@@ -423,9 +510,14 @@ export function CommandPalette({
           </kbd>
         </div>
 
-        <div className="max-h-[440px] overflow-y-auto py-2">
+        <div
+          id="command-palette-listbox"
+          role="listbox"
+          aria-label="Commands"
+          className="max-h-[440px] overflow-y-auto py-2"
+        >
           {filtered.length === 0 ? (
-            <div className="px-4 py-8 text-center text-label text-[#9898A0]">
+            <div role="status" className="px-4 py-8 text-center text-label text-[#9898A0]">
               Tidak ada aksi yang cocok dengan &ldquo;{query}&rdquo;.
             </div>
           ) : (
@@ -435,12 +527,17 @@ export function CommandPalette({
               return (
                 <button
                   key={item.id}
+                  id={`command-palette-option-${idx}`}
                   type="button"
+                  role="option"
+                  aria-selected={selected}
+                  aria-disabled={item.disabled || undefined}
+                  tabIndex={-1}
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => runItem(item)}
                   className={`flex w-full items-center justify-between px-4 py-3 text-left text-label transition-colors ${
                     selected ? "bg-[#1E1E22] text-[#EDEDEC]" : "text-[#9898A0]"
-                  }`}
+                  } ${item.disabled ? "cursor-not-allowed opacity-40" : ""}`}
                 >
                   <span className="flex items-center gap-3">
                     <Icon

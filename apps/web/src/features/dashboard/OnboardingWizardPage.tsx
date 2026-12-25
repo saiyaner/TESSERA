@@ -14,16 +14,73 @@ export function OnboardingWizardPage() {
   const [maxVram, setMaxVram] = useState(128);
   const [maxDraws, setMaxDraws] = useState(120);
   const [maxTex, setMaxTex] = useState(2048);
+  const [stepError, setStepError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+
+  const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+  const validateIdentity = (): string | null => {
+    const name = sceneName.trim();
+    const slug = sceneSlug.trim();
+    if (name.length < 2 || name.length > 120) return "Scene name harus 2–120 karakter.";
+    if (slug.length < 2 || slug.length > 80) return "Canonical slug harus 2–80 karakter.";
+    if (!SLUG_RE.test(slug)) {
+      return "Slug hanya boleh huruf kecil, angka, dan tanda hubung (-) tanpa spasi.";
+    }
+    if (description.length > 2000) return "Engineering notes maksimal 2000 karakter.";
+    return null;
+  };
+
+  const validateBudget = (): string | null => {
+    if (!Number.isFinite(maxPoly) || !Number.isInteger(maxPoly) || maxPoly <= 0 || maxPoly > 100_000_000) {
+      return "max_poly_budget harus bilangan bulat positif (maks 100.000.000).";
+    }
+    if (!Number.isFinite(maxVram) || maxVram <= 0 || maxVram > 1024) {
+      return "max_vram_mb harus angka > 0 dan <= 1024 MB.";
+    }
+    if (!Number.isFinite(maxDraws) || !Number.isInteger(maxDraws) || maxDraws <= 0 || maxDraws > 100_000) {
+      return "max_draw_calls harus bilangan bulat positif (maks 100.000).";
+    }
+    if (![1024, 2048, 4096].includes(maxTex)) {
+      return "max_texture_res harus 1024, 2048, atau 4096 px.";
+    }
+    return null;
+  };
+
+  const handleNextStep = () => {
+    const err = validateIdentity();
+    setStepError(err);
+    if (!err) setStep(2);
+  };
 
   const handleCreate = async () => {
-    await createSceneAsync({
-      workspace_id: activeWorkspaceId,
-      name: sceneName,
-      slug: sceneSlug,
-      description,
-      budget: createBudgetSpecFromForm(maxPoly, maxVram, maxDraws, maxTex),
-    });
-    setActiveScreen("07_catalog_dashboard");
+    const identityErr = validateIdentity();
+    if (identityErr) {
+      setStepError(identityErr);
+      setStep(1);
+      return;
+    }
+    const budgetErr = validateBudget();
+    if (budgetErr) {
+      setStepError(budgetErr);
+      return;
+    }
+    setStepError(null);
+    setSubmitting(true);
+    try {
+      await createSceneAsync({
+        workspace_id: activeWorkspaceId,
+        name: sceneName.trim(),
+        slug: sceneSlug.trim(),
+        description: description.trim(),
+        budget: createBudgetSpecFromForm(maxPoly, maxVram, maxDraws, maxTex),
+      });
+      setActiveScreen("07_catalog_dashboard");
+    } catch (err) {
+      setStepError(err instanceof Error ? err.message : "Gagal membuat scene di server.");
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -63,6 +120,15 @@ export function OnboardingWizardPage() {
           </button>
         </div>
 
+        {stepError ? (
+          <div
+            role="alert"
+            className="border-b border-[#F87171]/40 bg-[#111113] px-5 py-2.5 font-telemetry text-label text-[#F87171]"
+          >
+            {stepError}
+          </div>
+        ) : null}
+
         {step === 1 ? (
           <div className="space-y-4 p-5">
             <label className="grid gap-1 text-label text-[#9898A0]">
@@ -91,7 +157,7 @@ export function OnboardingWizardPage() {
               />
             </label>
             <div className="flex justify-end">
-              <PrimaryButton onClick={() => setStep(2)}>
+              <PrimaryButton onClick={handleNextStep}>
                 <Sliders className="h-3.5 w-3.5" />
                 Configure Technical Budget Gate
               </PrimaryButton>
@@ -105,7 +171,10 @@ export function OnboardingWizardPage() {
                 max_poly_budget (triangles)
                 <input
                   type="number"
-                  value={maxPoly}
+                  min={1}
+                  max={100000000}
+                  step={1}
+                  value={Number.isFinite(maxPoly) ? maxPoly : ""}
                   onChange={(e) => setMaxPoly(Number(e.target.value))}
                   className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-body text-[#EDEDEC]"
                 />
@@ -114,7 +183,10 @@ export function OnboardingWizardPage() {
                 max_vram_mb (MB)
                 <input
                   type="number"
-                  value={maxVram}
+                  min={1}
+                  max={1024}
+                  step={1}
+                  value={Number.isFinite(maxVram) ? maxVram : ""}
                   onChange={(e) => setMaxVram(Number(e.target.value))}
                   className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-body text-[#EDEDEC]"
                 />
@@ -123,7 +195,10 @@ export function OnboardingWizardPage() {
                 max_draw_calls
                 <input
                   type="number"
-                  value={maxDraws}
+                  min={1}
+                  max={100000}
+                  step={1}
+                  value={Number.isFinite(maxDraws) ? maxDraws : ""}
                   onChange={(e) => setMaxDraws(Number(e.target.value))}
                   className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-body text-[#EDEDEC]"
                 />
@@ -142,10 +217,18 @@ export function OnboardingWizardPage() {
               </label>
             </div>
             <div className="flex items-center justify-between border-t border-[#242429] p-4">
-              <GhostButton onClick={() => setStep(1)}>Back</GhostButton>
-              <PrimaryButton onClick={handleCreate}>
+              <GhostButton
+                disabled={submitting}
+                onClick={() => {
+                  setStepError(null);
+                  setStep(1);
+                }}
+              >
+                Back
+              </GhostButton>
+              <PrimaryButton disabled={submitting} onClick={() => void handleCreate()}>
                 <Check className="h-3.5 w-3.5" />
-                Provision Scene &amp; Main Branch
+                {submitting ? "Provisioning..." : "Provision Scene & Main Branch"}
               </PrimaryButton>
             </div>
           </div>

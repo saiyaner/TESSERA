@@ -16,6 +16,8 @@ import type {
 import type { CompletedPartEtag } from "../../types/protocol";
 
 const MULTIPART_CHUNK_BYTES = 5 * 1024 * 1024;
+const MAX_LOCAL_GLB_BYTES = 256 * 1024 * 1024;
+const WASM_AUDIT_TIMEOUT_MS = 30_000;
 
 /** Builds a small valid synthetic GLB in-browser so engineers can verify the Rust WASM Web Worker & GLTFLoader live. */
 function buildSyntheticDemoGlb(): ArrayBuffer {
@@ -90,8 +92,12 @@ export function AssetUploadPage() {
   const [auditing, setAuditing] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadStatusBadge, setUploadStatusBadge] = useState<string | null>(null);
+  const [uploadMode, setUploadMode] = useState<"live" | "demo" | null>(null);
   const [uploadPartsProgress, setUploadPartsProgress] = useState<number[]>([]);
   const lastGlbBytesRef = useRef<Uint8Array | null>(null);
+
+  const liveUploadAvailable =
+    connectionMode === "LIVE_BACKEND" && Boolean(apiClient.getAccessToken());
 
   const activeScene = scenes.find((s) => s.id === activeSceneId) ?? scenes[0];
   const budget = activeScene?.budget ?? {
@@ -105,8 +111,10 @@ export function AssetUploadPage() {
     setFileName(name);
     setErrorMsg(null);
     setAuditing(true);
+    setElapsedMs(null);
     setUploadPartsProgress([]);
     setUploadStatusBadge(null);
+    setUploadMode(null);
 
     // Keep an intact copy for S3 multipart upload & immediate GLTFLoader rendering
     const copyBytes = new Uint8Array(buffer.slice(0));
@@ -118,13 +126,31 @@ export function AssetUploadPage() {
       });
 
       const result = await new Promise<WasmAuditWorkerResponse>((resolve, reject) => {
-        worker.onmessage = (ev: MessageEvent<WasmAuditWorkerResponse>) => {
-          resolve(ev.data);
+        const timeoutId = window.setTimeout(() => {
           worker.terminate();
+          reject(new Error("WASM pre-flight audit timed out after 30s."));
+        }, WASM_AUDIT_TIMEOUT_MS);
+        const finish = (fn: () => void) => {
+          window.clearTimeout(timeoutId);
+          fn();
+        };
+        worker.onmessage = (ev: MessageEvent<WasmAuditWorkerResponse>) => {
+          finish(() => {
+            resolve(ev.data);
+            worker.terminate();
+          });
         };
         worker.onerror = (ev) => {
-          reject(new Error(ev.message || "WASM Web Worker failed"));
-          worker.terminate();
+          finish(() => {
+            reject(new Error(ev.message || "WASM Web Worker failed"));
+            worker.terminate();
+          });
+        };
+        worker.onmessageerror = () => {
+          finish(() => {
+            reject(new Error("WASM Web Worker message could not be deserialized."));
+            worker.terminate();
+          });
         };
         const req: WasmAuditWorkerRequest = {
           id: crypto.randomUUID(),
@@ -156,8 +182,18 @@ export function AssetUploadPage() {
   const onFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const buf = await file.arrayBuffer();
-    await runWasmAudit(file.name, buf);
+    if (file.size > MAX_LOCAL_GLB_BYTES) {
+      setErrorMsg(
+        `File "${file.name}" exceeds the 256 MiB local pre-flight limit (${file.size.toLocaleString()} bytes).`
+      );
+      return;
+    }
+    try {
+      const buf = await file.arrayBuffer();
+      await runWasmAudit(file.name, buf);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : "Failed to read selected file.");
+    }
   };
 
   const startChunkedMultipartUpload = async () => {
@@ -166,10 +202,16 @@ export function AssetUploadPage() {
     const partCount = Math.max(1, Math.ceil(lastAuditReport.byte_length / MULTIPART_CHUNK_BYTES));
     setUploading(true);
     setErrorMsg(null);
+    setUploadMode(null);
     setUploadPartsProgress(Array.from({ length: partCount }, () => 0));
 
     try {
-      if (connectionMode === "LIVE_BACKEND" && apiClient.getAccessToken() && rawBytes) {
+      if (
+        connectionMode === "LIVE_BACKEND" &&
+        apiClient.getAccessToken() &&
+        rawBytes
+      ) {
+        setUploadMode("live");
         // Real end-to-end flow: initiate -> Presigned PUT chunks -> complete (streaming SHA-256)
         const initRes = await apiClient.initiateUpload(activeBranchId, {
           original_filename: fileName,
@@ -198,16 +240,17 @@ export function AssetUploadPage() {
         });
 
         setUploadStatusBadge(
-          `STREAMING SHA-256 VERIFIED (v${assetVersion.version_number})`
+          `LIVE S3 • STREAMING SHA-256 VERIFIED (v${assetVersion.version_number})`
         );
         showToast(
           `Aset "${fileName}" terverifikasi streaming SHA-256 di server & antre di asset-worker.`
         );
       } else {
-        // Explicit local/demo fallback when backend is offline
+        // Explicit local/demo fallback when backend is offline — never claim S3 production status.
+        setUploadMode("demo");
         setUploadPartsProgress(Array.from({ length: partCount }, () => 100));
-        setUploadStatusBadge("STREAMING SHA-256 VERIFIED");
-        showToast(`Aset "${fileName}" dimuat ke 3D Viewport (mode Demo/Offline).`);
+        setUploadStatusBadge("DEMO PREVIEW ONLY • NOT UPLOADED TO S3");
+        showToast(`Aset "${fileName}" dimuat ke 3D Viewport (mode Demo/Offline, tanpa upload S3).`);
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Multipart S3 upload failed");
@@ -224,8 +267,12 @@ export function AssetUploadPage() {
           <div className="flex items-center justify-between font-telemetry text-label text-[#9898A0] uppercase">
             <span>Screen 10 &bull; Client-Side Rust WASM Pre-Flight (Web Worker)</span>
             <StatusDot
-              tone={connectionMode === "LIVE_BACKEND" ? "sage" : "ochre"}
-              label={connectionMode === "LIVE_BACKEND" ? "LIVE S3 PIPELINE" : "LOCAL PREVIEW"}
+              tone={liveUploadAvailable ? "sage" : "ochre"}
+              label={
+                liveUploadAvailable
+                  ? "LIVE S3 PIPELINE"
+                  : "DEMO / SANDBOX — NO S3 UPLOAD"
+              }
             />
           </div>
           <h1 className="mt-1 text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
@@ -234,6 +281,14 @@ export function AssetUploadPage() {
           <p className="mt-1 text-label text-[#9898A0]">
             Executes `apps/web/src/wasm` off main thread, computes full-object SHA-256, uploads 5 MiB chunks via Presigned S3 URLs, and loads the real `.glb` directly into Three.js `GLTFLoader`.
           </p>
+          {!liveUploadAvailable ? (
+            <div
+              role="status"
+              className="mt-3 rounded-[4px] border border-[#FBBF24]/40 bg-[#111113] p-3 font-telemetry text-label text-[#FBBF24]"
+            >
+              Demo/sandbox mode: the WASM pre-flight audit and 3D viewport preview run locally only — no bytes are uploaded to S3.
+            </div>
+          ) : null}
         </div>
 
         <div className="p-5">
@@ -258,10 +313,21 @@ export function AssetUploadPage() {
             </GhostButton>
             <PrimaryButton
               disabled={!lastAuditReport || uploading}
+              title={
+                liveUploadAvailable
+                  ? "Upload 5 MiB multipart chunks to presigned S3 URLs"
+                  : "Demo/sandbox preview only — no S3 upload will occur"
+              }
               onClick={() => void startChunkedMultipartUpload()}
             >
               <FileBox className="h-3.5 w-3.5" />
-              {uploading ? "Uploading Parts to S3..." : "Commit Presigned Multipart Upload"}
+              {uploading
+                ? liveUploadAvailable
+                  ? "Uploading Parts to S3..."
+                  : "Preparing Demo Preview..."
+                : liveUploadAvailable
+                  ? "Commit Presigned Multipart Upload"
+                  : "Load Demo Preview (No Upload)"}
             </PrimaryButton>
           </div>
 
@@ -273,9 +339,18 @@ export function AssetUploadPage() {
 
           {uploadPartsProgress.length > 0 ? (
             <div className="mt-4 border-t border-[#242429] pt-3">
-              <div className="mb-2 flex items-center justify-between font-telemetry text-label">
-                <span className="text-[#9898A0]">MinIO Multipart Chunks (&gt;= 5 MiB)</span>
-                {uploadStatusBadge ? <StatusDot tone="sage" label={uploadStatusBadge} /> : null}
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 font-telemetry text-label">
+                <span className="text-[#9898A0]">
+                  {uploadMode === "live"
+                    ? "MinIO Multipart Chunks (>= 5 MiB)"
+                    : "Local Demo Preview Chunks (Not Uploaded to S3)"}
+                </span>
+                {uploadStatusBadge ? (
+                  <StatusDot
+                    tone={uploadMode === "live" ? "sage" : "ochre"}
+                    label={uploadStatusBadge}
+                  />
+                ) : null}
               </div>
               <div className="space-y-1.5">
                 {uploadPartsProgress.map((pct, i) => (

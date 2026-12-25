@@ -27,6 +27,7 @@ import type {
   MfaEnrollResponse,
   MfaVerifyRequest,
   OrganizationDto,
+  OrgRole,
   PasswordResetCompleteRequest,
   PasswordResetCompleteResponse,
   PasswordResetRequest,
@@ -45,8 +46,17 @@ import type {
   SpatialAnnotationDto,
   UpdateAnnotationRequest,
   UpdateSceneRequest,
+  UpdateWorkspaceRoleRequest,
   WorkspaceDto,
+  WorkspaceMemberDto,
 } from "../types/protocol";
+
+export interface WorkspaceMemberRecord extends WorkspaceMemberDto {
+  email?: string;
+  display_name?: string;
+  displayName?: string;
+  org_role?: OrgRole;
+}
 
 const AUTH_REFRESH_LOCK_NAME = "tessera_auth_refresh";
 const AUTH_BROADCAST_CHANNEL = "tessera_auth";
@@ -355,6 +365,13 @@ class TesseraApiClient {
     return this.request<SessionListResponse>("/auth/sessions", { method: "GET" });
   }
 
+  async revokeSessionById(sessionId: string): Promise<SessionRevokeResponse> {
+    return this.request<SessionRevokeResponse>(
+      `/auth/sessions/${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" }
+    );
+  }
+
   async requestPasswordReset(email: string): Promise<PasswordResetResponse> {
     const body: PasswordResetRequest = { email };
     return this.request<PasswordResetResponse>(
@@ -477,6 +494,33 @@ class TesseraApiClient {
     });
   }
 
+  async listWorkspaceMembers(workspaceId: string): Promise<WorkspaceMemberRecord[]> {
+    const res = await this.request<
+      WorkspaceMemberRecord[] | { members?: WorkspaceMemberRecord[] }
+    >(`/workspaces/${encodeURIComponent(workspaceId)}/members`, { method: "GET" });
+    if (Array.isArray(res)) return res;
+    return res?.members ?? [];
+  }
+
+  async updateWorkspaceMember(
+    workspaceId: string,
+    memberId: string,
+    req: UpdateWorkspaceRoleRequest
+  ): Promise<WorkspaceMemberRecord | null> {
+    const res = await this.request<
+      WorkspaceMemberRecord | { member?: WorkspaceMemberRecord } | null
+    >(
+      `/workspaces/${encodeURIComponent(workspaceId)}/members/${encodeURIComponent(memberId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(req),
+      }
+    );
+    if (!res) return null;
+    if ("member" in res && res.member) return res.member;
+    return res as WorkspaceMemberRecord;
+  }
+
   async listScenes(workspaceId?: string): Promise<SceneDto[]> {
     const qs = workspaceId ? `?workspace_id=${encodeURIComponent(workspaceId)}` : "";
     return this.request<SceneDto[]>(`/scenes${qs}`, { method: "GET" });
@@ -593,6 +637,15 @@ class TesseraApiClient {
         body: JSON.stringify(req),
       }
     );
+  }
+
+  async listGuestLinks(branchId: string): Promise<GuestShareLinkDto[]> {
+    const res = await this.request<
+      | GuestShareLinkDto[]
+      | { guest_links?: GuestShareLinkDto[]; links?: GuestShareLinkDto[] }
+    >(`/branches/${encodeURIComponent(branchId)}/guest-links`, { method: "GET" });
+    if (Array.isArray(res)) return res;
+    return res?.guest_links ?? res?.links ?? [];
   }
 
   async createGuestLink(

@@ -20,7 +20,10 @@ import {
 } from "../../components/ui";
 import { useAuthStore } from "../../store/useAuthStore";
 import { useGovernanceStore } from "../../store/useGovernanceStore";
-import { useSceneDocStore } from "../../store/useSceneDocStore";
+import {
+  useSceneDocStore,
+  type SceneNodeLock,
+} from "../../store/useSceneDocStore";
 import { useViewportStore } from "../../store/useViewportStore";
 import { meshKernelClient } from "../../sync/meshKernelClient";
 import { getVertexIdsForSelection } from "../../sync/meshKernelTs";
@@ -33,6 +36,38 @@ import { useStudioShortcuts } from "./ShortcutManager";
 import { StudioViewport } from "./viewport/StudioViewport";
 import type { CameraPresetView } from "./viewport/ViewCubeGizmo";
 
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState<boolean>(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
+    return window.matchMedia(query).matches;
+  });
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mediaQuery = window.matchMedia(query);
+    const onChange = () => setMatches(mediaQuery.matches);
+    onChange();
+    if (typeof mediaQuery.addEventListener === "function") {
+      mediaQuery.addEventListener("change", onChange);
+      return () => mediaQuery.removeEventListener("change", onChange);
+    }
+    mediaQuery.addListener(onChange);
+    return () => mediaQuery.removeListener(onChange);
+  }, [query]);
+
+  return matches;
+}
+
+function isLockedByOther(
+  lock: SceneNodeLock | null,
+  currentUser: { id?: string; displayName?: string } | null
+): boolean {
+  if (!lock) return false;
+  if (lock.holderUserId) return lock.holderUserId !== currentUser?.id;
+  const me = currentUser?.displayName?.split(" ")[0] ?? "You";
+  return lock.displayName !== me;
+}
+
 /**
  * Screens 02 (Desktop Studio IDE), 03 (Tablet Glass Drawer),
  * & 04 (Mobile 56%/44% Draggable Bottom Sheet + FAB).
@@ -42,7 +77,9 @@ export function StudioWorkspacePage({
 }: {
   forcedMode: "desktop" | "tablet" | "mobile";
 }) {
-  const { showToast } = useAuthStore();
+  const { showToast, currentUser } = useAuthStore();
+  const isCompactViewport = useMediaQuery("(max-width: 1279px)");
+  const isNarrowViewport = useMediaQuery("(max-width: 1023px)");
   const {
     activeGlbUrl,
     activeGlbFileName,
@@ -101,6 +138,7 @@ export function StudioWorkspacePage({
   } = useGovernanceStore();
 
   const [tabletDrawerOpen, setTabletDrawerOpen] = useState(true);
+  const [tabletOutlinerOpen, setTabletOutlinerOpen] = useState(false);
   const [quickAddOpen, setQuickAddOpen] = useState(false);
   const [mobileTab, setMobileTab] = useState<"Pins" | "Budget" | "Release">("Pins");
   const [mobileSheetExpanded, setMobileSheetExpanded] = useState(false);
@@ -111,6 +149,15 @@ export function StudioWorkspacePage({
   } | null>(null);
 
   const selectedNode = nodes.find((n) => n.id === selectedNodeId) ?? null;
+
+  const guardLockedNode = (node: (typeof nodes)[number] | null | undefined): boolean => {
+    const auth = useAuthStore.getState();
+    if (!node || !isLockedByOther(node.lockedBy, auth.currentUser)) return false;
+    auth.showToast(
+      `Node "${node.name}" terkunci oleh ${node.lockedBy?.displayName ?? "pengguna lain"} — edit dinonaktifkan.`
+    );
+    return true;
+  };
 
   // Auto-exit Edit Mode if user switches to a non-editable node
   useEffect(() => {
@@ -147,8 +194,9 @@ export function StudioWorkspacePage({
       showToast("Pilih node primitive atau editable_mesh untuk masuk ke Edit Mode.");
       return;
     }
+    if (guardLockedNode(target)) return;
     vp.setEditorMode("edit");
-  }, [showToast]);
+  }, [showToast, currentUser]);
 
   const handleExtrude = useCallback(
     (distance: number) => {
@@ -156,6 +204,7 @@ export function StudioWorkspacePage({
       const doc = useSceneDocStore.getState();
       const target = doc.nodes.find((n) => n.id === doc.selectedNodeId);
       if (!target || (target.kind !== "primitive" && target.kind !== "editable_mesh")) return;
+      if (guardLockedNode(target)) return;
       if (vp.selectedFaceIds.length === 0) {
         showToast("Pilih minimal 1 face (mode Face / 3) sebelum Extrude.");
         return;
@@ -176,6 +225,7 @@ export function StudioWorkspacePage({
       const doc = useSceneDocStore.getState();
       const target = doc.nodes.find((n) => n.id === doc.selectedNodeId);
       if (!target || (target.kind !== "primitive" && target.kind !== "editable_mesh")) return;
+      if (guardLockedNode(target)) return;
       if (vp.selectedFaceIds.length === 0) {
         showToast("Pilih minimal 1 face (mode Face / 3) sebelum Inset.");
         return;
@@ -197,6 +247,7 @@ export function StudioWorkspacePage({
       const doc = useSceneDocStore.getState();
       const target = doc.nodes.find((n) => n.id === doc.selectedNodeId);
       if (!target || (target.kind !== "primitive" && target.kind !== "editable_mesh")) return;
+      if (guardLockedNode(target)) return;
       if (vp.selectedEdgeIds.length === 0) {
         showToast("Pilih minimal 1 edge (mode Edge / 2) sebelum Bevel.");
         return;
@@ -216,6 +267,7 @@ export function StudioWorkspacePage({
       const doc = useSceneDocStore.getState();
       const target = doc.nodes.find((n) => n.id === doc.selectedNodeId);
       if (!target || (target.kind !== "primitive" && target.kind !== "editable_mesh")) return;
+      if (guardLockedNode(target)) return;
       doc.appendMeshOp(target.id, {
         op: "subdivide",
         levels,
@@ -233,6 +285,7 @@ export function StudioWorkspacePage({
       const doc = useSceneDocStore.getState();
       const target = doc.nodes.find((n) => n.id === doc.selectedNodeId);
       if (!target || (target.kind !== "primitive" && target.kind !== "editable_mesh")) return;
+      if (guardLockedNode(target)) return;
       const activeIds =
         vp.editSubMode === "vertex"
           ? vp.selectedVertexIds
@@ -308,7 +361,10 @@ export function StudioWorkspacePage({
 
   const renderRollbackBanner = () =>
     rollbackBanner ? (
-      <div className="flex items-center justify-between gap-3 border-b border-[#F87171]/40 bg-[#1E1E22] px-4 py-2.5 font-telemetry text-caption text-[#F87171]">
+      <div
+        role="status"
+        className="flex items-center justify-between gap-3 border-b border-[#F87171]/40 bg-[#1E1E22] px-4 py-2.5 font-telemetry text-caption text-[#F87171]"
+      >
         <span className="inline-flex items-center gap-2">
           <AlertTriangle className="h-4 w-4 shrink-0" />
           <strong>{rollbackBanner.errorCode}:</strong> {rollbackBanner.message}
@@ -352,7 +408,12 @@ export function StudioWorkspacePage({
     onClearEditSelection: clearEditSelection,
     onCommitSubObjectMove: handleCommitSubObjectMove,
     onSelectPin: setActivePinId,
-    onTransformNodeFull: setNodeTransform,
+    onTransformNodeFull: (nodeId: string, transform: Parameters<typeof setNodeTransform>[1]) => {
+      const doc = useSceneDocStore.getState();
+      const targetNode = doc.nodes.find((n) => n.id === nodeId);
+      if (guardLockedNode(targetNode)) return;
+      setNodeTransform(nodeId, transform);
+    },
     onDragStart: acquireLockIfFree,
     onDragEnd: stopUndoCapturing,
     onPointerMove3D: sendLiveCursor,
@@ -389,7 +450,7 @@ export function StudioWorkspacePage({
           </div>
 
           <div
-            className={`relative ${mobileSheetExpanded ? "h-[34%]" : "h-[56%]"} transition-all duration-200`}
+            className={`relative ${mobileSheetExpanded ? "h-[34%]" : "h-[56%]"} transition-all duration-200 motion-reduce:transition-none`}
           >
             <StudioViewport {...sharedViewportProps} />
             <button
@@ -406,15 +467,19 @@ export function StudioWorkspacePage({
           <button
             type="button"
             onClick={() => setMobileSheetExpanded((v) => !v)}
+            aria-label={mobileSheetExpanded ? "Collapse review sheet" : "Expand review sheet"}
+            aria-expanded={mobileSheetExpanded}
             className="flex h-7 w-full items-center justify-center"
           >
             <span className="h-[3px] w-10 rounded-full bg-[#323238]" />
           </button>
-          <div className="grid grid-cols-3 border-b border-[#242429]">
+          <div role="tablist" aria-label="Mobile review panels" className="grid grid-cols-3 border-b border-[#242429]">
             {(["Pins", "Budget", "Release"] as const).map((tab) => (
               <button
                 key={tab}
                 type="button"
+                role="tab"
+                aria-selected={mobileTab === tab}
                 onClick={() => setMobileTab(tab)}
                 className={`h-12 text-label font-medium ${
                   mobileTab === tab
@@ -490,8 +555,22 @@ export function StudioWorkspacePage({
         <div className="relative min-h-0 flex-1">
           <StudioViewport {...sharedViewportProps} />
 
+          {tabletOutlinerOpen ? (
+            <aside
+              id="tablet-outliner-drawer"
+              aria-label="Scene outliner"
+              className="absolute top-4 left-4 bottom-20 z-20 w-[300px] overflow-hidden rounded-[6px] border border-[#323238] bg-[#161619]/95 shadow-2xl backdrop-blur-md"
+            >
+              <HierarchyOutliner />
+            </aside>
+          ) : null}
+
           {tabletDrawerOpen ? (
-            <aside className="absolute top-4 right-4 bottom-20 z-20 w-[340px] overflow-hidden rounded-[6px] border border-[#323238] bg-[#161619]/90 backdrop-blur-md">
+            <aside
+              id="tablet-inspector-drawer"
+              aria-label="Contextual inspector"
+              className="absolute top-4 right-4 bottom-20 z-20 w-[340px] overflow-hidden rounded-[6px] border border-[#323238] bg-[#161619]/90 backdrop-blur-md"
+            >
               <ContextualInspector
                 compact
                 onToggleEditMode={handleToggleEditMode}
@@ -504,8 +583,28 @@ export function StudioWorkspacePage({
             </aside>
           ) : null}
 
-          <div className="absolute bottom-4 left-1/2 z-20 flex h-14 -translate-x-1/2 items-center gap-2 rounded-[8px] border border-[#323238] bg-[#1A1A1E]/90 px-3 backdrop-blur-md">
-            <GhostButton onClick={() => setTabletDrawerOpen((v) => !v)} className="h-10">
+          <div
+            role="toolbar"
+            aria-label="Tablet review controls"
+            className="absolute bottom-4 left-1/2 z-20 flex h-14 -translate-x-1/2 items-center gap-2 rounded-[8px] border border-[#323238] bg-[#1A1A1E]/90 px-3 backdrop-blur-md"
+          >
+            <GhostButton
+              onClick={() => setTabletOutlinerOpen((v) => !v)}
+              className="h-10"
+              active={tabletOutlinerOpen}
+              aria-expanded={tabletOutlinerOpen}
+              aria-controls="tablet-outliner-drawer"
+            >
+              <PanelLeftOpen className="h-4 w-4" />
+              {tabletOutlinerOpen ? "Hide outliner" : "Outliner"}
+            </GhostButton>
+            <GhostButton
+              onClick={() => setTabletDrawerOpen((v) => !v)}
+              className="h-10"
+              active={tabletDrawerOpen}
+              aria-expanded={tabletDrawerOpen}
+              aria-controls="tablet-inspector-drawer"
+            >
               <SlidersHorizontal className="h-4 w-4" />
               {tabletDrawerOpen ? "Hide inspector" : "Inspector"}
             </GhostButton>
@@ -533,9 +632,17 @@ export function StudioWorkspacePage({
     <div className="flex h-full flex-col overflow-hidden bg-[#111113]">
       {renderCommandPalette()}
       {renderRollbackBanner()}
-      <div className="flex min-h-0 flex-1">
+      <div className="relative flex min-h-0 flex-1">
         {leftPanelOpen ? (
-          <aside className="hidden w-[288px] shrink-0 border-r border-[#242429] lg:block">
+          <aside
+            id="studio-outliner-panel"
+            aria-label="Scene outliner"
+            className={
+              isNarrowViewport
+                ? "absolute top-0 bottom-0 left-0 z-30 w-[288px] border-r border-[#242429] bg-[#161619] shadow-2xl"
+                : "w-[288px] shrink-0 border-r border-[#242429]"
+            }
+          >
             <HierarchyOutliner onQuickAdd={() => setQuickAddOpen(true)} />
           </aside>
         ) : null}
@@ -549,6 +656,9 @@ export function StudioWorkspacePage({
               <button
                 type="button"
                 title="Open Outliner ([)"
+                aria-label="Open outliner"
+                aria-expanded={false}
+                aria-controls="studio-outliner-panel"
                 onClick={toggleLeftPanel}
                 className="pointer-events-auto inline-flex h-9 items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-3 text-label text-[#EDEDEC] backdrop-blur-sm hover:border-[#F2542D]"
               >
@@ -597,6 +707,9 @@ export function StudioWorkspacePage({
             <button
               type="button"
               title="Open Inspector (])"
+              aria-label="Open inspector"
+              aria-expanded={false}
+              aria-controls="studio-inspector-panel"
               onClick={toggleRightPanel}
               className="absolute right-4 bottom-24 z-20 inline-flex h-9 items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-3 text-label text-[#EDEDEC] backdrop-blur-sm hover:border-[#F2542D]"
             >
@@ -618,8 +731,17 @@ export function StudioWorkspacePage({
         </main>
 
         {rightPanelOpen ? (
-          <aside className="hidden w-[344px] shrink-0 border-l border-[#242429] xl:block">
+          <aside
+            id="studio-inspector-panel"
+            aria-label="Contextual inspector"
+            className={
+              isCompactViewport
+                ? "absolute top-4 right-4 bottom-20 z-30 w-[340px] overflow-hidden rounded-[6px] border border-[#323238] bg-[#161619]/95 shadow-2xl backdrop-blur-md"
+                : "w-[344px] shrink-0 border-l border-[#242429]"
+            }
+          >
             <ContextualInspector
+              compact={isCompactViewport}
               onToggleEditMode={handleToggleEditMode}
               onExtrude={handleExtrude}
               onInset={handleInset}
@@ -627,6 +749,17 @@ export function StudioWorkspacePage({
               onSubdivide={handleSubdivide}
               onMoveSelection={handleCommitSubObjectMove}
             />
+            {isCompactViewport ? (
+              <button
+                type="button"
+                onClick={toggleRightPanel}
+                aria-label="Close inspector"
+                title="Close inspector (])"
+                className="absolute top-2 right-2 z-10 flex h-8 w-8 items-center justify-center rounded-[4px] bg-[#111113] text-[#9898A0] hover:text-[#EDEDEC]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            ) : null}
           </aside>
         ) : null}
       </div>

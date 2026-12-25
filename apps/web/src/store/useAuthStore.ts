@@ -1,16 +1,8 @@
 import { create } from "zustand";
 import { apiClient, ApiClientError } from "../api/client";
 import { navigateTo } from "../router/useAppRouter";
-import {
-  SANDBOX_ORG_ID,
-  SANDBOX_ORGANIZATIONS,
-  SANDBOX_PERSONA,
-  SANDBOX_SESSIONS,
-  SANDBOX_WORKSPACES,
-  SANDBOX_WS_ID,
-  type ActiveSessionItem,
-  type UserAccount,
-} from "../sandbox/fixtures";
+import { isSandboxEnabled, loadSandboxFixtures } from "../sandbox/runtime";
+import type { ActiveSessionItem, UserAccount } from "../sandbox/types";
 import type {
   OrgRole,
   OrganizationDto,
@@ -124,31 +116,49 @@ export interface AuthState {
     orgName: string;
     enableMfa: boolean;
   }) => Promise<string | null>;
-  enterDemoSandbox: () => void;
+  enterDemoSandbox: () => Promise<void>;
   exitDemoSandbox: () => void;
   enrollMfaAsync: () => Promise<string | null>;
   verifyMfaAsync: (totpCode: string) => Promise<string | null>;
+  clearMfaEnrollUri: () => void;
   logoutAccount: () => void;
-  setActiveOrg: (orgId: string) => void;
+  setActiveOrg: (orgId: string) => Promise<string | null>;
   setOrganizationsAndWorkspaces: (orgs: OrganizationDto[], workspaces: WorkspaceDto[]) => void;
   showToast: (message: string) => void;
   clearToast: () => void;
-  revokeSession: (sessionId: string) => void;
+  refreshSessions: () => Promise<string | null>;
+  revokeSession: (sessionId: string) => Promise<string | null>;
+}
+
+let orgSwitchSequence = 0;
+
+function emptySessionState() {
+  return {
+    currentUser: null,
+    organizations: [] as OrganizationDto[],
+    workspaces: [] as WorkspaceDto[],
+    activeOrgId: "",
+    activeWorkspaceId: "",
+    sessions: [] as ActiveSessionItem[],
+    mfaVerified: false,
+    totpEnrolled: false,
+    mfaEnrollUri: null,
+  };
 }
 
 export const useAuthStore = create<AuthState>((set, get) => ({
   connectionMode: "DEMO_OFFLINE",
   isDemoSandbox: false,
   currentUser: null,
-  organizations: SANDBOX_ORGANIZATIONS,
-  workspaces: SANDBOX_WORKSPACES,
-  activeOrgId: SANDBOX_ORG_ID,
-  activeWorkspaceId: SANDBOX_WS_ID,
+  organizations: [],
+  workspaces: [],
+  activeOrgId: "",
+  activeWorkspaceId: "",
   mfaVerified: false,
   totpEnrolled: false,
   mfaEnrollUri: null,
   toastMessage: null,
-  sessions: SANDBOX_SESSIONS,
+  sessions: [],
 
   loginAccountAsync: async (email, password, totpCode) => {
     try {
@@ -184,7 +194,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         mfaEnrollUri: null,
         toastMessage: `Terhubung ke sync-server sebagai ${res.user.display_name}.`,
       });
-      await useGovernanceStore.getState().hydrateLiveWorkspace();
+      await useGovernanceStore.getState().hydrateLiveWorkspace(identity.orgId);
       return null;
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -232,7 +242,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         mfaEnrollUri: null,
         toastMessage: `Workspace "${input.orgName.trim()}" berhasil dibuat di PostgreSQL!`,
       });
-      await useGovernanceStore.getState().hydrateLiveWorkspace();
+      await useGovernanceStore.getState().hydrateLiveWorkspace(identity.orgId);
       return null;
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -244,42 +254,46 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
-  enterDemoSandbox: () => {
+  enterDemoSandbox: async () => {
+    if (!isSandboxEnabled()) {
+      get().showToast("UI Sandbox Mode dinonaktifkan pada build produksi ini.");
+      return;
+    }
+    const fixtures = await loadSandboxFixtures();
+    if (!fixtures) {
+      get().showToast("Fixture UI Sandbox Mode gagal dimuat.");
+      return;
+    }
     useSceneDocStore.getState().disconnectLiveBranchWs();
     apiClient.setAccessToken(null);
-    useSceneDocStore.getState().hydrateSandboxScene();
-    useGovernanceStore.getState().hydrateSandboxWorkspace();
     set({
       connectionMode: "DEMO_OFFLINE",
       isDemoSandbox: true,
-      currentUser: SANDBOX_PERSONA,
-      organizations: SANDBOX_ORGANIZATIONS,
-      workspaces: SANDBOX_WORKSPACES,
-      activeOrgId: SANDBOX_ORG_ID,
-      activeWorkspaceId: SANDBOX_WS_ID,
-      sessions: SANDBOX_SESSIONS,
+      currentUser: fixtures.SANDBOX_PERSONA,
+      organizations: fixtures.SANDBOX_ORGANIZATIONS,
+      workspaces: fixtures.SANDBOX_WORKSPACES,
+      activeOrgId: fixtures.SANDBOX_ORG_ID,
+      activeWorkspaceId: fixtures.SANDBOX_WS_ID,
+      sessions: fixtures.SANDBOX_SESSIONS,
       mfaVerified: false,
       totpEnrolled: false,
       mfaEnrollUri: null,
       toastMessage: "UI Sandbox Mode — Non-Production aktif (simulasi lokal tanpa autentikasi nyata).",
     });
+    useSceneDocStore.getState().hydrateSandboxScene();
+    useGovernanceStore.getState().hydrateSandboxWorkspace(fixtures.SANDBOX_ORG_ID);
   },
 
   exitDemoSandbox: () => {
+    orgSwitchSequence += 1;
     useSceneDocStore.getState().disconnectLiveBranchWs();
+    useSceneDocStore.getState().resetForLogout();
+    useGovernanceStore.getState().resetForLogout();
     apiClient.setAccessToken(null);
     set({
       connectionMode: "DEMO_OFFLINE",
       isDemoSandbox: false,
-      currentUser: null,
-      organizations: SANDBOX_ORGANIZATIONS,
-      workspaces: SANDBOX_WORKSPACES,
-      activeOrgId: SANDBOX_ORG_ID,
-      activeWorkspaceId: SANDBOX_WS_ID,
-      sessions: SANDBOX_SESSIONS,
-      mfaVerified: false,
-      totpEnrolled: false,
-      mfaEnrollUri: null,
+      ...emptySessionState(),
       toastMessage: "Keluar dari UI Sandbox Mode.",
     });
     navigateTo("/");
@@ -315,6 +329,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       set((s) => ({
         mfaVerified: res.mfa_enabled,
         totpEnrolled: res.mfa_enabled,
+        mfaEnrollUri: null,
         currentUser: s.currentUser ? { ...s.currentUser, mfaEnabled: res.mfa_enabled } : null,
         toastMessage: "Verifikasi TOTP MFA dikonfirmasi oleh sync-server.",
       }));
@@ -324,6 +339,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
   },
 
+  clearMfaEnrollUri: () => set({ mfaEnrollUri: null }),
+
   logoutAccount: () => {
     const wasLive = get().connectionMode === "LIVE_BACKEND";
     if (wasLive) {
@@ -332,31 +349,72 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       void apiClient.logoutSession().catch(() => undefined);
     }
     apiClient.setAccessToken(null);
+    orgSwitchSequence += 1;
     useSceneDocStore.getState().resetForLogout();
     useGovernanceStore.getState().resetForLogout();
     set({
-      currentUser: null,
       isDemoSandbox: false,
       connectionMode: "DEMO_OFFLINE",
-      organizations: [],
-      workspaces: [],
-      activeOrgId: "",
-      activeWorkspaceId: "",
-      sessions: [],
-      mfaVerified: false,
-      totpEnrolled: false,
-      mfaEnrollUri: null,
+      ...emptySessionState(),
       toastMessage: "Anda telah keluar dari sesi TESSERA Studio.",
     });
     navigateTo("/");
   },
 
-  setActiveOrg: (activeOrgId) =>
-    set((s) => ({
-      activeOrgId,
-      activeWorkspaceId:
-        s.workspaces.find((w) => w.org_id === activeOrgId)?.id ?? s.activeWorkspaceId,
-    })),
+  setActiveOrg: async (activeOrgId) => {
+    const state = get();
+    const targetOrg = state.organizations.find((o) => o.id === activeOrgId);
+    if (!targetOrg) {
+      const msg = "Organisasi tujuan tidak ditemukan.";
+      state.showToast(msg);
+      return msg;
+    }
+    if (activeOrgId === state.activeOrgId) return null;
+
+    const sequence = ++orgSwitchSequence;
+    const activeWorkspaceId =
+      state.workspaces.find((w) => w.org_id === activeOrgId)?.id ?? "";
+
+    // Clear every org-scoped collection before switching so the previous tenant
+    // can never flash while the new tenant context is loading.
+    useGovernanceStore.getState().resetForLogout();
+    set({ activeOrgId, activeWorkspaceId });
+
+    if (state.isDemoSandbox) {
+      if (!isSandboxEnabled()) {
+        const msg = "UI Sandbox Mode tidak tersedia pada build produksi.";
+        state.showToast(msg);
+        return msg;
+      }
+      const fixtures = await loadSandboxFixtures();
+      if (sequence !== orgSwitchSequence) return null;
+      if (!fixtures) {
+        const msg = "Fixture UI Sandbox Mode gagal dimuat.";
+        state.showToast(msg);
+        return msg;
+      }
+      const sandboxWorkspaceId =
+        fixtures.SANDBOX_WORKSPACES.find((w) => w.org_id === activeOrgId)?.id ?? "";
+      set({ activeWorkspaceId: sandboxWorkspaceId });
+      useGovernanceStore.getState().hydrateSandboxWorkspace(activeOrgId);
+      return null;
+    }
+
+    if (state.connectionMode === "LIVE_BACKEND" && apiClient.getAccessToken()) {
+      try {
+        const ok = await useGovernanceStore.getState().hydrateLiveWorkspace(activeOrgId);
+        if (sequence !== orgSwitchSequence) return null;
+        if (!ok) return "Gagal memuat data organisasi dari server.";
+        return null;
+      } catch (err) {
+        if (sequence !== orgSwitchSequence) return null;
+        const msg = err instanceof Error ? err.message : "Gagal memuat data organisasi.";
+        state.showToast(msg);
+        return msg;
+      }
+    }
+    return null;
+  },
 
   setOrganizationsAndWorkspaces: (organizations, workspaces) =>
     set((s) => {
@@ -379,30 +437,60 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   showToast: (toastMessage) => set({ toastMessage }),
   clearToast: () => set({ toastMessage: null }),
 
-  revokeSession: (sessionId) => {
+  refreshSessions: async () => {
     const state = get();
-    if (state.connectionMode === "LIVE_BACKEND" && apiClient.getAccessToken()) {
-      const target = state.sessions.find((s) => s.sessionId === sessionId);
-      if (target?.current) {
-        get().logoutAccount();
-        return;
-      }
-      // Server only exposes current-session revocation; re-sync the authoritative
-      // session list from `/auth/sessions` rather than mutating locally.
-      state.showToast(
-        "Mencabut sesi aktif saat ini dilakukan lewat logout. Sesi perangkat lain tidak dapat dicabut dari endpoint ini."
-      );
-      void apiClient
-        .listSessions()
-        .then((res) => {
-          set({ sessions: mapSessionDtosToItems(res.sessions) });
-        })
-        .catch(() => {
-          // Keep current list on transient network errors.
-        });
-      return;
+    if (state.connectionMode !== "LIVE_BACKEND" || !apiClient.getAccessToken()) return null;
+    try {
+      const res = await apiClient.listSessions();
+      set({ sessions: mapSessionDtosToItems(res.sessions) });
+      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Gagal memuat daftar sesi aktif.";
+      state.showToast(msg);
+      return msg;
     }
-    set((s) => ({ sessions: s.sessions.filter((x) => x.sessionId !== sessionId) }));
+  },
+
+  revokeSession: async (sessionId) => {
+    const state = get();
+    const target = state.sessions.find((s) => s.sessionId === sessionId);
+    if (!target) return "Sesi tidak ditemukan.";
+    if (state.connectionMode === "LIVE_BACKEND" && apiClient.getAccessToken()) {
+      if (target.current) {
+        get().logoutAccount();
+        return null;
+      }
+      try {
+        await apiClient.revokeSessionById(sessionId);
+        set((s) => ({ sessions: s.sessions.filter((x) => x.sessionId !== sessionId) }));
+        return null;
+      } catch (err) {
+        // Backend may only expose DELETE /auth/sessions (current session). Re-sync
+        // the authoritative session list instead of mutating local state.
+        try {
+          const res = await apiClient.listSessions();
+          set({ sessions: mapSessionDtosToItems(res.sessions) });
+        } catch {
+          // Keep the current list when the refresh call also fails.
+        }
+        if (err instanceof ApiClientError && (err.status === 404 || err.status === 405)) {
+          const msg =
+            "Server hanya mendukung pencabutan sesi aktif saat ini; daftar sesi dimuat ulang.";
+          state.showToast(msg);
+          return msg;
+        }
+        const msg = err instanceof Error ? err.message : "Gagal mencabut sesi.";
+        state.showToast(msg);
+        return msg;
+      }
+    }
+    if (state.isDemoSandbox) {
+      set((s) => ({ sessions: s.sessions.filter((x) => x.sessionId !== sessionId) }));
+      return null;
+    }
+    const msg = "Pencabutan sesi memerlukan koneksi sync-server atau UI Sandbox Mode.";
+    state.showToast(msg);
+    return msg;
   },
 }));
 
@@ -411,18 +499,11 @@ apiClient.setOnAuthLost(() => {
   if (state.connectionMode !== "LIVE_BACKEND" && !state.currentUser) return;
   useSceneDocStore.getState().resetForLogout();
   useGovernanceStore.getState().resetForLogout();
+  orgSwitchSequence += 1;
   useAuthStore.setState({
     connectionMode: "DEMO_OFFLINE",
     isDemoSandbox: false,
-    currentUser: null,
-    organizations: [],
-    workspaces: [],
-    activeOrgId: "",
-    activeWorkspaceId: "",
-    sessions: [],
-    mfaVerified: false,
-    totpEnrolled: false,
-    mfaEnrollUri: null,
+    ...emptySessionState(),
     toastMessage: "Sesi berakhir — silakan masuk kembali.",
   });
   navigateTo("/login");

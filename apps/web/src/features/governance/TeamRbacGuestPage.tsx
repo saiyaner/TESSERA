@@ -1,6 +1,12 @@
 import { useState } from "react";
 import { Copy, ExternalLink, KeyRound, Link2, Shield, X } from "lucide-react";
-import { GhostButton, PrimaryButton, SectionHeader, StatusDot } from "../../components/ui";
+import {
+  GhostButton,
+  PrimaryButton,
+  SectionHeader,
+  StatusDot,
+  useFocusTrap,
+} from "../../components/ui";
 import { navigateTo } from "../../router/useAppRouter";
 import { useStudioStore } from "../../store/useStudioStore";
 import type { WorkspaceRole } from "../../types/protocol";
@@ -21,14 +27,94 @@ export function TeamRbacGuestPage() {
   const [label, setLabel] = useState("External Industrial Partner");
   const [watermark, setWatermark] = useState("CONFIDENTIAL • PARTNER REVIEW");
   const [maxViews, setMaxViews] = useState(15);
+  const [ttlHours, setTtlHours] = useState(168);
   const [allowComment, setAllowComment] = useState(true);
   const [copied, setCopied] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
+  const [formPending, setFormPending] = useState(false);
+  const [rowBusyId, setRowBusyId] = useState<string | null>(null);
+  const [rowError, setRowError] = useState<string | null>(null);
+  const [revokeBusyId, setRevokeBusyId] = useState<string | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+
+  const tokenModalRef = useFocusTrap<HTMLDivElement>(
+    Boolean(lastOneTimeGuestToken),
+    clearOneTimeGuestToken
+  );
 
   const handleCopy = () => {
     if (!lastOneTimeGuestToken) return;
     void navigator.clipboard?.writeText(lastOneTimeGuestToken);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
+  };
+
+  const handleRoleChange = async (memberId: string, role: WorkspaceRole) => {
+    setRowError(null);
+    setRowBusyId(memberId);
+    try {
+      const err = await updateMemberRole(memberId, role);
+      if (err) setRowError(err);
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  const handleToggleApprove = async (memberId: string) => {
+    setRowError(null);
+    setRowBusyId(memberId);
+    try {
+      const err = await toggleCanApproveRelease(memberId);
+      if (err) setRowError(err);
+    } finally {
+      setRowBusyId(null);
+    }
+  };
+
+  const handleCreateGuestLink = async () => {
+    setFormError(null);
+    const trimmedLabel = label.trim();
+    const trimmedWatermark = watermark.trim();
+    if (trimmedLabel.length < 2 || trimmedLabel.length > 80) {
+      setFormError("Client label wajib 2–80 karakter.");
+      return;
+    }
+    if (trimmedWatermark.length < 2 || trimmedWatermark.length > 80) {
+      setFormError("Watermark wajib 2–80 karakter.");
+      return;
+    }
+    if (!Number.isInteger(maxViews) || maxViews < 1 || maxViews > 10_000) {
+      setFormError("Atomic max_views harus bilangan bulat antara 1 dan 10.000.");
+      return;
+    }
+    if (!Number.isInteger(ttlHours) || ttlHours < 1 || ttlHours > 720) {
+      setFormError("Masa berlaku tautan harus bilangan bulat 1–720 jam.");
+      return;
+    }
+    setFormPending(true);
+    try {
+      const err = await createGuestLink(
+        trimmedLabel,
+        trimmedWatermark,
+        maxViews,
+        allowComment,
+        ttlHours
+      );
+      if (err) setFormError(err);
+    } finally {
+      setFormPending(false);
+    }
+  };
+
+  const handleRevokeGuestLink = async (id: string) => {
+    setRevokeError(null);
+    setRevokeBusyId(id);
+    try {
+      const err = await revokeGuestLink(id);
+      if (err) setRevokeError(err);
+    } finally {
+      setRevokeBusyId(null);
+    }
   };
 
   return (
@@ -48,6 +134,14 @@ export function TeamRbacGuestPage() {
           title="Workspace Members & Release Approval Authority"
           right={<span className="font-telemetry text-label text-[#9898A0]">MFA enforced on approvers</span>}
         />
+        {rowError ? (
+          <div
+            role="alert"
+            className="border-b border-[#F87171]/40 bg-[#111113] px-4 py-2 font-telemetry text-label text-[#F87171]"
+          >
+            {rowError}
+          </div>
+        ) : null}
         <div className="overflow-x-auto">
           <table className="w-full border-collapse text-left text-label">
             <thead>
@@ -60,46 +154,62 @@ export function TeamRbacGuestPage() {
               </tr>
             </thead>
             <tbody className="divide-y divide-[#242429]">
-              {members.map((m) => (
-                <tr key={m.id} className="hover:bg-[#1E1E22]">
-                  <td className="px-4 py-2.5">
-                    <div className="text-[#EDEDEC]">{m.displayName}</div>
-                    <div className="font-telemetry text-label text-[#9898A0]">{m.email}</div>
-                  </td>
-                  <td className="px-4 py-2.5 font-telemetry text-label text-[#9898A0]">
-                    {m.orgRole}
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <select
-                      value={m.role}
-                      onChange={(e) => updateMemberRole(m.id, e.target.value as WorkspaceRole)}
-                      className="rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 font-telemetry text-label text-[#EDEDEC]"
-                    >
-                      <option value="ADMIN">ADMIN</option>
-                      <option value="TECH_ARTIST">TECH_ARTIST</option>
-                      <option value="REVIEWER">REVIEWER</option>
-                      <option value="VIEWER">VIEWER</option>
-                    </select>
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <button
-                      type="button"
-                      onClick={() => toggleCanApproveRelease(m.id)}
-                      className={`inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-1 font-telemetry text-label ${
-                        m.can_approve_release
-                          ? "border-[#34D399]/40 bg-[#1E1E22] text-[#34D399]"
-                          : "border-[#242429] bg-[#111113] text-[#9898A0]"
-                      }`}
-                    >
-                      <Shield className="h-3 w-3" />
-                      {m.can_approve_release ? "TRUE" : "FALSE"}
-                    </button>
-                  </td>
-                  <td className="px-4 py-2.5">
-                    <StatusDot tone="sage" label={m.status} />
+              {members.length === 0 ? (
+                <tr>
+                  <td colSpan={5} className="px-4 py-4 text-label text-[#9898A0]">
+                    Belum ada anggota workspace dari server. Anggota tampil setelah login live
+                    atau saat UI Sandbox Mode aktif.
                   </td>
                 </tr>
-              ))}
+              ) : null}
+              {members.map((m) => {
+                const busy = rowBusyId === m.id;
+                return (
+                  <tr key={m.id} className="hover:bg-[#1E1E22]">
+                    <td className="px-4 py-2.5">
+                      <div className="text-[#EDEDEC]">{m.displayName}</div>
+                      <div className="font-telemetry text-label text-[#9898A0]">{m.email}</div>
+                    </td>
+                    <td className="px-4 py-2.5 font-telemetry text-label text-[#9898A0]">
+                      {m.orgRole}
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <select
+                        aria-label={`Workspace role for ${m.displayName}`}
+                        value={m.role}
+                        disabled={busy}
+                        onChange={(e) =>
+                          void handleRoleChange(m.id, e.target.value as WorkspaceRole)
+                        }
+                        className="rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 font-telemetry text-label text-[#EDEDEC] disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <option value="ADMIN">ADMIN</option>
+                        <option value="TECH_ARTIST">TECH_ARTIST</option>
+                        <option value="REVIEWER">REVIEWER</option>
+                        <option value="VIEWER">VIEWER</option>
+                      </select>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <button
+                        type="button"
+                        disabled={busy}
+                        onClick={() => void handleToggleApprove(m.id)}
+                        className={`inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-1 font-telemetry text-label disabled:cursor-not-allowed disabled:opacity-50 ${
+                          m.can_approve_release
+                            ? "border-[#34D399]/40 bg-[#1E1E22] text-[#34D399]"
+                            : "border-[#242429] bg-[#111113] text-[#9898A0]"
+                        }`}
+                      >
+                        <Shield className="h-3 w-3" />
+                        {busy ? "SAVING..." : m.can_approve_release ? "TRUE" : "FALSE"}
+                      </button>
+                    </td>
+                    <td className="px-4 py-2.5">
+                      <StatusDot tone="sage" label={m.status} />
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>
@@ -114,6 +224,7 @@ export function TeamRbacGuestPage() {
               Client Label
               <input
                 value={label}
+                maxLength={80}
                 onChange={(e) => setLabel(e.target.value)}
                 className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 text-label text-[#EDEDEC]"
               />
@@ -122,6 +233,7 @@ export function TeamRbacGuestPage() {
               Dynamic Diagonal Watermark
               <input
                 value={watermark}
+                maxLength={80}
                 onChange={(e) => setWatermark(e.target.value)}
                 className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
               />
@@ -131,8 +243,22 @@ export function TeamRbacGuestPage() {
               <input
                 type="number"
                 min={1}
-                value={maxViews}
+                max={10000}
+                step={1}
+                value={Number.isFinite(maxViews) ? maxViews : ""}
                 onChange={(e) => setMaxViews(Number(e.target.value))}
+                className="w-28 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
+              />
+            </label>
+            <label className="grid gap-1 text-label text-[#9898A0]">
+              Link Expiry (ttl_hours, 1–720)
+              <input
+                type="number"
+                min={1}
+                max={720}
+                step={1}
+                value={Number.isFinite(ttlHours) ? ttlHours : ""}
+                onChange={(e) => setTtlHours(Number(e.target.value))}
                 className="w-28 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
               />
             </label>
@@ -144,19 +270,38 @@ export function TeamRbacGuestPage() {
               />
               allow_commenting = TRUE
             </label>
+            {formError ? (
+              <div role="alert" className="font-telemetry text-label text-[#F87171]">
+                {formError}
+              </div>
+            ) : null}
             <PrimaryButton
               className="w-full"
-              onClick={() => createGuestLink(label, watermark, maxViews, allowComment)}
+              disabled={formPending}
+              onClick={() => void handleCreateGuestLink()}
             >
               <Link2 className="h-3.5 w-3.5" />
-              Generate One-Time Secret Link
+              {formPending ? "Minting Link..." : "Generate One-Time Secret Link"}
             </PrimaryButton>
           </div>
         </div>
 
         <div className="lg:col-span-8">
           <SectionHeader title={`Issued Guest Links (${guestLinks.length}) • SHA-256 Stored Only`} />
+          {revokeError ? (
+            <div
+              role="alert"
+              className="border-b border-[#F87171]/40 bg-[#111113] px-4 py-2 font-telemetry text-label text-[#F87171]"
+            >
+              {revokeError}
+            </div>
+          ) : null}
           <div className="divide-y divide-[#242429]">
+            {guestLinks.length === 0 ? (
+              <div className="px-4 py-4 text-label text-[#9898A0]">
+                Belum ada guest share link untuk branch aktif.
+              </div>
+            ) : null}
             {guestLinks.map((g) => {
               const revoked = Boolean(g.revoked_at);
               return (
@@ -179,7 +324,12 @@ export function TeamRbacGuestPage() {
                           <ExternalLink className="h-3 w-3" />
                           Open Preview
                         </GhostButton>
-                        <GhostButton onClick={() => revokeGuestLink(g.id)}>Revoke</GhostButton>
+                        <GhostButton
+                          disabled={revokeBusyId === g.id}
+                          onClick={() => void handleRevokeGuestLink(g.id)}
+                        >
+                          {revokeBusyId === g.id ? "Revoking..." : "Revoke"}
+                        </GhostButton>
                       </>
                     ) : null}
                   </div>
@@ -193,15 +343,26 @@ export function TeamRbacGuestPage() {
       {/* One-Time 256-Bit Secret Token Modal */}
       {lastOneTimeGuestToken ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-          <div className="w-full max-w-lg rounded-[6px] border border-[#323238] bg-[#161619]">
+          <div
+            ref={tokenModalRef}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="guest-token-modal-title"
+            tabIndex={-1}
+            className="w-full max-w-lg rounded-[6px] border border-[#323238] bg-[#161619]"
+          >
             <div className="flex items-center justify-between border-b border-[#242429] px-4 py-3">
-              <span className="inline-flex items-center gap-2 text-body font-semibold text-[#EDEDEC]">
+              <span
+                id="guest-token-modal-title"
+                className="inline-flex items-center gap-2 text-body font-semibold text-[#EDEDEC]"
+              >
                 <KeyRound className="h-4 w-4 text-[#F2542D]" />
                 One-Time 256-Bit Guest Secret Token
               </span>
               <button
                 type="button"
                 onClick={clearOneTimeGuestToken}
+                aria-label="Close one-time guest token modal"
                 className="text-[#9898A0] hover:text-[#EDEDEC]"
               >
                 <X className="h-4 w-4" />

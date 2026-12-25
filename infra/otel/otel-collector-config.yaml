@@ -1,36 +1,61 @@
 extensions:
   health_check:
-    endpoint: 0.0.0.0:13133
+    endpoint: 127.0.0.1:13133
 
 receivers:
   otlp:
     protocols:
       grpc:
-        endpoint: 0.0.0.0:4317
+        endpoint: 127.0.0.1:4317
+        max_recv_msg_size_mib: 4
+        max_concurrent_streams: 64
       http:
-        endpoint: 0.0.0.0:4318
+        endpoint: 127.0.0.1:4318
+        max_request_body_size: 4194304
+        cors:
+          allowed_origins:
+            - http://127.0.0.1:5173
+            - http://localhost:5173
+            - http://127.0.0.1:4173
+            - http://localhost:4173
+          max_age: 7200
 
 processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 160
+    spike_limit_mib: 32
   batch:
     timeout: 2s
     send_batch_size: 512
+    send_batch_max_size: 1024
 
 exporters:
-  debug:
-    verbosity: normal
+  # Hindari menulis payload mentah ke stdout; simpan telemetry terotasi di tmpfs volume.
+  file:
+    path: /var/lib/otelcol/telemetry.json
+    rotation:
+      max_megabytes: 20
+      max_days: 3
+      max_backups: 3
 
 service:
   extensions: [health_check]
+  telemetry:
+    logs:
+      level: info
+    metrics:
+      level: basic
   pipelines:
     traces:
       receivers: [otlp]
-      processors: [batch]
-      exporters: [debug]
+      processors: [memory_limiter, batch]
+      exporters: [file]
     metrics:
       receivers: [otlp]
-      processors: [batch]
-      exporters: [debug]
+      processors: [memory_limiter, batch]
+      exporters: [file]
     logs:
       receivers: [otlp]
-      processors: [batch]
-      exporters: [debug]
+      processors: [memory_limiter, batch]
+      exporters: [file]

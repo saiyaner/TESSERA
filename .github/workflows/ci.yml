@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (tests + clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Workspace library tests
+        run: cargo test --workspace --lib --locked
+
+      - name: shared-protocol integration tests
+        run: cargo test -p shared-protocol --test protocol_tests --locked
+
+      - name: wasm-inspector integration tests
+        run: cargo test -p wasm-inspector --test inspector_tests --locked
+
+      - name: Clippy (all targets, deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  web:
+    name: Web (typecheck, unit tests, build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Web unit tests
+        run: npm run test:web
+
+      - name: Production build
+        run: npm run build
+
+      - name: Verify sandbox fixtures are excluded from the production entry bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          entry_path="$(grep -oE '/assets/index-[^"]+\.js' apps/web/dist/index.html | head -n 1)"
+          if [ -z "$entry_path" ]; then
+            echo "::error::Could not locate the production entry chunk in apps/web/dist/index.html"
+            exit 1
+          fi
+          entry_file="apps/web/dist${entry_path}"
+          echo "Checking production entry chunk: ${entry_file}"
+          if grep -qF 'org-0001-tessera-automotive' "$entry_file"; then
+            echo "::error::Sandbox fixtures leaked into the production entry chunk (${entry_file})"
+            exit 1
+          fi
+          echo "OK: sandbox fixtures are excluded from the production entry bundle."
+
+      - name: Verify checked-in WASM artifact checksums
+        run: npm run verify:wasm

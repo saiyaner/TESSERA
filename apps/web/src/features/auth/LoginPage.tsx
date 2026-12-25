@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Box, KeyRound, ShieldCheck, Sparkles } from "lucide-react";
 import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
-import { getQueryParam, navigateTo } from "../../router/useAppRouter";
+import { getQueryParam, navigateTo, sanitizeNextPath } from "../../router/useAppRouter";
+import { isSandboxEnabled } from "../../sandbox/runtime";
 import { useAuthStore } from "../../store/useAuthStore";
 
 export function LoginPage() {
@@ -11,13 +12,11 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [sandboxLoading, setSandboxLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const sandboxAvailable = isSandboxEnabled();
 
-  const destination = () => {
-    const next = getQueryParam("next");
-    if (next && next.startsWith("/") && !next.startsWith("//")) return next;
-    return "/dashboard";
-  };
+  const destination = () => sanitizeNextPath(getQueryParam("next"));
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -35,9 +34,14 @@ export function LoginPage() {
     }
   };
 
-  const handleSandboxPreview = () => {
-    enterDemoSandbox();
-    navigateTo(destination(), true);
+  const handleSandboxPreview = async () => {
+    setSandboxLoading(true);
+    try {
+      await enterDemoSandbox();
+      navigateTo(destination(), true);
+    } finally {
+      setSandboxLoading(false);
+    }
   };
 
   return (
@@ -140,7 +144,16 @@ export function LoginPage() {
             </label>
 
             <label className="grid gap-1 text-label text-[#9898A0]">
-              Password
+              <span className="flex items-center justify-between">
+                Password
+                <button
+                  type="button"
+                  onClick={() => navigateTo("/forgot-password")}
+                  className="font-medium text-[#9898A0] underline hover:text-[#F2542D]"
+                >
+                  Lupa password?
+                </button>
+              </span>
               <input
                 type="password"
                 required
@@ -172,14 +185,19 @@ export function LoginPage() {
                 <ArrowRight className="h-3.5 w-3.5" />
               </PrimaryButton>
 
-              <GhostButton
-                type="button"
-                onClick={handleSandboxPreview}
-                className="h-[38px] w-full justify-center"
-              >
-                <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
-                Enter UI Sandbox Mode (Offline Preview)
-              </GhostButton>
+              {sandboxAvailable ? (
+                <GhostButton
+                  type="button"
+                  disabled={sandboxLoading}
+                  onClick={() => void handleSandboxPreview()}
+                  className="h-[38px] w-full justify-center"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
+                  {sandboxLoading
+                    ? "Memuat Sandbox..."
+                    : "Enter UI Sandbox Mode (Offline Preview)"}
+                </GhostButton>
+              ) : null}
             </div>
 
             <div className="border-t border-[#242429] pt-4 text-center text-label text-[#9898A0]">
