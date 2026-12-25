@@ -34,7 +34,7 @@ export function TeamRbacGuestPage() {
   return (
     <div className="relative flex h-full flex-col overflow-y-auto bg-[#111113]">
       <div className="border-b border-[#242429] bg-[#161619] px-5 py-3">
-        <div className="font-telemetry text-[11px] text-[#5C5C64] uppercase">
+        <div className="font-telemetry text-label text-[#9898A0] uppercase">
           Screen 08 &bull; Access Governance
         </div>
         <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
@@ -46,12 +46,12 @@ export function TeamRbacGuestPage() {
       <div className="border-b border-[#242429] bg-[#161619]">
         <SectionHeader
           title="Workspace Members & Release Approval Authority"
-          right={<span className="font-telemetry text-[11px] text-[#5C5C64]">MFA enforced on approvers</span>}
+          right={<span className="font-telemetry text-label text-[#9898A0]">MFA enforced on approvers</span>}
         />
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left text-[12px]">
+          <table className="w-full border-collapse text-left text-label">
             <thead>
-              <tr className="border-b border-[#242429] text-[11px] text-[#5C5C64] uppercase">
+              <tr className="border-b border-[#242429] text-label text-[#9898A0] uppercase">
                 <th className="px-4 py-2 font-medium">Member</th>
                 <th className="px-4 py-2 font-medium">Org Role</th>
                 <th className="px-4 py-2 font-medium">Workspace Role</th>
@@ -64,16 +64,16 @@ export function TeamRbacGuestPage() {
                 <tr key={m.id} className="hover:bg-[#1E1E22]">
                   <td className="px-4 py-2.5">
                     <div className="text-[#EDEDEC]">{m.displayName}</div>
-                    <div className="font-telemetry text-[11px] text-[#5C5C64]">{m.email}</div>
+                    <div className="font-telemetry text-label text-[#9898A0]">{m.email}</div>
                   </td>
-                  <td className="px-4 py-2.5 font-telemetry text-[11px] text-[#9898A0]">
+                  <td className="px-4 py-2.5 font-telemetry text-label text-[#9898A0]">
                     {m.orgRole}
                   </td>
                   <td className="px-4 py-2.5">
                     <select
                       value={m.role}
                       onChange={(e) => updateMemberRole(m.id, e.target.value as WorkspaceRole)}
-                      className="rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 font-telemetry text-[11px] text-[#EDEDEC]"
+                      className="rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 font-telemetry text-label text-[#EDEDEC]"
                     >
                       <option value="ADMIN">ADMIN</option>
                       <option value="TECH_ARTIST">TECH_ARTIST</option>
@@ -85,10 +85,10 @@ export function TeamRbacGuestPage() {
                     <button
                       type="button"
                       onClick={() => toggleCanApproveRelease(m.id)}
-                      className={`inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-1 font-telemetry text-[11px] ${
+                      className={`inline-flex items-center gap-1.5 rounded-[4px] border px-2 py-1 font-telemetry text-label ${
                         m.can_approve_release
                           ? "border-[#34D399]/40 bg-[#1E1E22] text-[#34D399]"
-                          : "border-[#242429] bg-[#111113] text-[#5C5C64]"
+                          : "border-[#242429] bg-[#111113] text-[#9898A0]"
                       }`}
                     >
                       <Shield className="h-3 w-3" />
@@ -110,33 +110,33 @@ export function TeamRbacGuestPage() {
         <div className="bg-[#161619] p-4 lg:col-span-4">
           <SectionHeader title="Mint 256-Bit Guest Share Link" />
           <div className="mt-3 space-y-3">
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Client Label
               <input
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
-                className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 text-[12px] text-[#EDEDEC]"
+                className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 text-label text-[#EDEDEC]"
               />
             </label>
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Dynamic Diagonal Watermark
               <input
                 value={watermark}
                 onChange={(e) => setWatermark(e.target.value)}
-                className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-[11px] text-[#EDEDEC]"
+                className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
               />
             </label>
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Atomic max_views Quota
               <input
                 type="number"
                 min={1}
                 value={maxViews}
                 onChange={(e) => setMaxViews(Number(e.target.value))}
-                className="w-28 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-[12px] text-[#EDEDEC]"
+                className="w-28 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
               />
             </label>
-            <label className="flex items-center gap-2 text-[12px] text-[#9898A0]">
+            <label className="flex items-center gap-2 text-label text-[#9898A0]">
               <input
                 type="checkbox"
                 checked={allowComment}
@@ -165,8 +165,8 @@ export function TeamRbacGuestPage() {
                   className="flex flex-wrap items-center justify-between gap-2 px-4 py-3 hover:bg-[#1E1E22]"
                 >
                   <div>
-                    <div className="text-[13px] font-medium text-[#EDEDEC]">{g.label}</div>
-                    <div className="font-telemetry text-[11px] text-[#9898A0]">
+                    <div className="text-body font-medium text-[#EDEDEC]">{g.label}</div>
+                    <div className="font-telemetry text-label text-[#9898A0]">
                       views {g.view_count}/{g.max_views} &bull; watermark &ldquo;{g.watermark_text}&rdquo; &bull;{" "}
                       {g.allow_commenting ? "commenting enabled" : "read-only"}
                     </div>
@@ -195,7 +195,7 @@ export function TeamRbacGuestPage() {
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
           <div className="w-full max-w-lg rounded-[6px] border border-[#323238] bg-[#161619]">
             <div className="flex items-center justify-between border-b border-[#242429] px-4 py-3">
-              <span className="inline-flex items-center gap-2 text-[13px] font-semibold text-[#EDEDEC]">
+              <span className="inline-flex items-center gap-2 text-body font-semibold text-[#EDEDEC]">
                 <KeyRound className="h-4 w-4 text-[#F2542D]" />
                 One-Time 256-Bit Guest Secret Token
               </span>
@@ -208,10 +208,10 @@ export function TeamRbacGuestPage() {
               </button>
             </div>
             <div className="space-y-3 p-4">
-              <p className="text-[12px] text-[#9898A0]">
+              <p className="text-label text-[#9898A0]">
                 Copy this secret token now. TESSERA stores only its <span className="font-telemetry">SHA-256</span> digest in PostgreSQL — this raw token will never be displayed again.
               </p>
-              <div className="break-all rounded-[4px] border border-[#323238] bg-[#111113] p-3 font-telemetry text-[11px] text-[#34D399]">
+              <div className="break-all rounded-[4px] border border-[#323238] bg-[#111113] p-3 font-telemetry text-label text-[#34D399]">
                 {lastOneTimeGuestToken}
               </div>
               <div className="flex justify-end gap-2">

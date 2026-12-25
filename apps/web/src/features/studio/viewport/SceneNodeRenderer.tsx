@@ -46,13 +46,17 @@ function applyShadingToObject(root: THREE.Object3D, shadingMode: ShadingMode): v
       const matcapTex = getStudioMatcapTexture();
       obj.material = matcapTex
         ? new THREE.MeshMatcapMaterial({ matcap: matcapTex, color: "#ECEAE6" })
-        : new THREE.MeshStandardMaterial({ color: "#C8C4BE", metalness: 0.04, roughness: 0.85 });
+        : new THREE.MeshPhysicalMaterial({ color: "#C8C4BE", metalness: 0.04, roughness: 0.85 });
     } else if (isClay) {
       obj.userData.origMaterial ??= obj.material;
-      obj.material = new THREE.MeshStandardMaterial({
+      obj.material = new THREE.MeshPhysicalMaterial({
         color: "#C8C4BE",
-        metalness: 0.04,
-        roughness: 0.9,
+        metalness: 0,
+        roughness: 0.82,
+        sheen: 0.35,
+        sheenRoughness: 0.6,
+        sheenColor: "#E8E2DC",
+        envMapIntensity: 0.75,
       });
     } else {
       if (obj.userData.origMaterial) {
@@ -203,12 +207,22 @@ function NodeMaterial({
     return matcapTex ? (
       <meshMatcapMaterial matcap={matcapTex} color="#ECEAE6" />
     ) : (
-      <meshStandardMaterial color="#C8C4BE" metalness={0.04} roughness={0.85} />
+      <meshPhysicalMaterial color="#C8C4BE" metalness={0.04} roughness={0.85} />
     );
   }
 
   if (shadingMode === "Clay") {
-    return <meshStandardMaterial color="#C8C4BE" metalness={0.04} roughness={0.9} />;
+    return (
+      <meshPhysicalMaterial
+        color="#C8C4BE"
+        metalness={0}
+        roughness={0.82}
+        sheen={0.35}
+        sheenRoughness={0.6}
+        sheenColor="#E8E2DC"
+        envMapIntensity={0.75}
+      />
+    );
   }
 
   const isWire = shadingMode === "Wireframe";
@@ -216,19 +230,35 @@ function NodeMaterial({
   const transparent = opacity < 0.99;
   const texMaps = getMaterialTextures(material?.preset);
 
+  const transmission = material?.transmission ?? 0;
+  const physicalTransparent = transparent || transmission > 0;
+
   return (
     <meshPhysicalMaterial
       color={material?.color ?? "#B4B4BC"}
       metalness={material?.metalness ?? 0.15}
       roughness={material?.roughness ?? 0.55}
       roughnessMap={texMaps?.roughnessMap ?? null}
-      bumpMap={texMaps?.bumpMap ?? null}
-      bumpScale={texMaps?.bumpScale ?? 0}
-      envMapIntensity={1.2}
+      normalMap={texMaps?.normalMap ?? null}
+      normalScale={
+        texMaps ? new THREE.Vector2(texMaps.normalScale, texMaps.normalScale) : undefined
+      }
+      envMapIntensity={material?.envMapIntensity ?? 1.15}
       clearcoat={material?.clearcoat ?? 0}
-      clearcoatRoughness={0.08}
+      clearcoatRoughness={material?.clearcoatRoughness ?? 0.08}
+      ior={material?.ior ?? 1.5}
+      specularIntensity={material?.specularIntensity ?? 1}
+      transmission={transmission}
+      thickness={material?.thickness ?? 0}
+      attenuationColor={material?.attenuationColor ?? "#ffffff"}
+      attenuationDistance={material?.attenuationDistance ?? Infinity}
+      sheen={material?.sheen ?? 0}
+      sheenRoughness={material?.sheenRoughness ?? 0.5}
+      sheenColor={material?.sheenColor ?? "#ffffff"}
+      anisotropy={material?.anisotropy ?? 0}
+      iridescence={material?.iridescence ?? 0}
       opacity={opacity}
-      transparent={transparent}
+      transparent={physicalTransparent}
       emissive={material?.emissive ?? "#000000"}
       emissiveIntensity={material?.emissiveIntensity ?? 0}
       wireframe={isWire}

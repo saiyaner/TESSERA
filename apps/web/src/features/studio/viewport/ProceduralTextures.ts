@@ -3,8 +3,12 @@ import * as THREE from "three";
 export interface ProceduralMaterialMaps {
   bumpMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
+  normalMap: THREE.CanvasTexture;
   bumpScale: number;
+  normalScale: number;
 }
+
+const TEXTURE_SIZE = 512;
 
 const textureCache = new Map<string, ProceduralMaterialMaps>();
 let matcapCache: THREE.CanvasTexture | null = null;
@@ -23,12 +27,12 @@ function configureRepeatTexture(
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
   tex.repeat.set(repeatX, repeatY);
-  tex.anisotropy = 4;
+  tex.anisotropy = 8;
   tex.needsUpdate = true;
   return tex;
 }
 
-function makeCanvas(size = 256): {
+function makeCanvas(size = TEXTURE_SIZE): {
   canvas: HTMLCanvasElement;
   ctx: CanvasRenderingContext2D;
 } {
@@ -42,15 +46,63 @@ function makeCanvas(size = 256): {
   return { canvas, ctx };
 }
 
+/**
+ * Derives a tangent-space normal map from a grayscale height ImageData via
+ * wrapped central differences (Sobel-lite). Produces crisp specular breakup on
+ * brushed metal / carbon weave / painted surfaces under the studio HDRI, much
+ * closer to Blender's bump→normal workflow.
+ *
+ * UV handedness: CanvasTexture flipY maps canvas +y to -v, so
+ *   nx = -dH/du = -dH/dx_canvas
+ *   ny = -dH/dv = +dH/dy_canvas
+ */
+function buildNormalCanvasFromHeight(
+  heightImg: ImageData,
+  size: number,
+  strength: number
+): HTMLCanvasElement {
+  const { canvas, ctx } = makeCanvas(size);
+  const out = ctx.createImageData(size, size);
+  const h = heightImg.data;
+  const heightAt = (x: number, y: number): number => (h[(y * size + x) * 4] ?? 0) / 255;
+
+  for (let y = 0; y < size; y += 1) {
+    const ym = (y - 1 + size) % size;
+    const yp = (y + 1) % size;
+    for (let x = 0; x < size; x += 1) {
+      const xm = (x - 1 + size) % size;
+      const xp = (x + 1) % size;
+      const dx = (heightAt(xp, y) - heightAt(xm, y)) * strength;
+      const dy = (heightAt(x, yp) - heightAt(x, ym)) * strength;
+
+      let nx = -dx;
+      const ny = dy;
+      let nz = 1;
+      const len = Math.hypot(nx, ny, nz) || 1;
+      nx /= len;
+      const nyN = ny / len;
+      nz /= len;
+
+      const idx = (y * size + x) * 4;
+      out.data[idx] = Math.round((nx * 0.5 + 0.5) * 255);
+      out.data[idx + 1] = Math.round((nyN * 0.5 + 0.5) * 255);
+      out.data[idx + 2] = Math.round((nz * 0.5 + 0.5) * 255);
+      out.data[idx + 3] = 255;
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+  return canvas;
+}
+
 function generateCarbonWeave(): ProceduralMaterialMaps {
-  const size = 256;
+  const size = TEXTURE_SIZE;
   const bump = makeCanvas(size);
   const rough = makeCanvas(size);
   const bumpImg = bump.ctx.createImageData(size, size);
   const roughImg = rough.ctx.createImageData(size, size);
 
-  // 2x2 diagonal twill carbon weave tile (8x8 repeats inside 256px)
-  const cell = 16;
+  // 2x2 diagonal twill carbon weave tile (cell scales with texture resolution)
+  const cell = (16 * size) / 256;
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
       const gx = Math.floor(x / cell);
@@ -94,16 +146,19 @@ function generateCarbonWeave(): ProceduralMaterialMaps {
 
   bump.ctx.putImageData(bumpImg, 0, 0);
   rough.ctx.putImageData(roughImg, 0, 0);
+  const normalCanvas = buildNormalCanvasFromHeight(bumpImg, size, 2.4);
 
   return {
     bumpMap: configureRepeatTexture(bump.canvas, 6, 6),
     roughnessMap: configureRepeatTexture(rough.canvas, 6, 6),
+    normalMap: configureRepeatTexture(normalCanvas, 6, 6),
     bumpScale: 0.018,
+    normalScale: 0.85,
   };
 }
 
 function generateBrushedAluminum(): ProceduralMaterialMaps {
-  const size = 256;
+  const size = TEXTURE_SIZE;
   const bump = makeCanvas(size);
   const rough = makeCanvas(size);
   const bumpImg = bump.ctx.createImageData(size, size);
@@ -136,11 +191,14 @@ function generateBrushedAluminum(): ProceduralMaterialMaps {
 
   bump.ctx.putImageData(bumpImg, 0, 0);
   rough.ctx.putImageData(roughImg, 0, 0);
+  const normalCanvas = buildNormalCanvasFromHeight(bumpImg, size, 1.5);
 
   return {
     bumpMap: configureRepeatTexture(bump.canvas, 4, 4),
     roughnessMap: configureRepeatTexture(rough.canvas, 4, 4),
+    normalMap: configureRepeatTexture(normalCanvas, 4, 4),
     bumpScale: 0.008,
+    normalScale: 0.75,
   };
 }
 
@@ -150,27 +208,32 @@ function generateGrainMap(
   roughMax: number,
   repeat: number,
   bumpScale: number,
-  coarseBlend = 0
+  coarseBlend = 0,
+  normalStrength = 1.4
 ): ProceduralMaterialMaps {
-  const size = 256;
+  const size = TEXTURE_SIZE;
   const bump = makeCanvas(size);
   const rough = makeCanvas(size);
   const bumpImg = bump.ctx.createImageData(size, size);
   const roughImg = rough.ctx.createImageData(size, size);
+
+  // Coarse-cell grid scales with texture resolution to preserve tile structure.
+  const coarseCell = (4 * size) / 256;
+  const coarseCount = size / coarseCell;
 
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
       const fine = hash2D(x, y, seed);
       let val = fine;
       if (coarseBlend > 0) {
-        const cx = Math.floor(x / 4);
-        const cy = Math.floor(y / 4);
+        const cx = Math.floor(x / coarseCell);
+        const cy = Math.floor(y / coarseCell);
         const n00 = hash2D(cx, cy, seed + 17);
-        const n10 = hash2D((cx + 1) % 64, cy, seed + 17);
-        const n01 = hash2D(cx, (cy + 1) % 64, seed + 17);
-        const n11 = hash2D((cx + 1) % 64, (cy + 1) % 64, seed + 17);
-        const tx = (x % 4) / 4;
-        const ty = (y % 4) / 4;
+        const n10 = hash2D((cx + 1) % coarseCount, cy, seed + 17);
+        const n01 = hash2D(cx, (cy + 1) % coarseCount, seed + 17);
+        const n11 = hash2D((cx + 1) % coarseCount, (cy + 1) % coarseCount, seed + 17);
+        const tx = (x % coarseCell) / coarseCell;
+        const ty = (y % coarseCell) / coarseCell;
         const top = n00 * (1 - tx) + n10 * tx;
         const bot = n01 * (1 - tx) + n11 * tx;
         const coarse = top * (1 - ty) + bot * ty;
@@ -195,11 +258,14 @@ function generateGrainMap(
 
   bump.ctx.putImageData(bumpImg, 0, 0);
   rough.ctx.putImageData(roughImg, 0, 0);
+  const normalCanvas = buildNormalCanvasFromHeight(bumpImg, size, normalStrength);
 
   return {
     bumpMap: configureRepeatTexture(bump.canvas, repeat, repeat),
     roughnessMap: configureRepeatTexture(rough.canvas, repeat, repeat),
+    normalMap: configureRepeatTexture(normalCanvas, repeat, repeat),
     bumpScale,
+    normalScale: 0.8,
   };
 }
 
@@ -219,16 +285,16 @@ export function getMaterialTextures(
       created = generateBrushedAluminum();
       break;
     case "anodized_aluminum":
-      created = generateGrainMap(21, 0.84, 1.0, 4, 0.005, 0.25);
+      created = generateGrainMap(21, 0.84, 1.0, 4, 0.005, 0.25, 1.1);
       break;
     case "matte_rubber":
-      created = generateGrainMap(43, 0.82, 1.0, 5, 0.012, 0.6);
+      created = generateGrainMap(43, 0.82, 1.0, 5, 0.012, 0.6, 1.9);
       break;
     case "car_paint":
-      created = generateGrainMap(71, 0.88, 1.0, 8, 0.0025, 0.15);
+      created = generateGrainMap(71, 0.88, 1.0, 8, 0.0025, 0.15, 0.55);
       break;
     case "matte_clay":
-      created = generateGrainMap(97, 0.86, 1.0, 4, 0.006, 0.45);
+      created = generateGrainMap(97, 0.86, 1.0, 4, 0.006, 0.45, 1.3);
       break;
     default:
       return null;
@@ -314,6 +380,7 @@ export function disposeAllProceduralTextures(): void {
   for (const entry of textureCache.values()) {
     entry.bumpMap.dispose();
     entry.roughnessMap.dispose();
+    entry.normalMap.dispose();
   }
   textureCache.clear();
   if (matcapCache) {

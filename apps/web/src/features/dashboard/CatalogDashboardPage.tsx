@@ -68,10 +68,10 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
       {/* Account Greeting & Quick Actions Strip */}
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#242429] bg-[#161619] px-5 py-4">
         <div>
-          <div className="font-telemetry text-[11px] text-[#5C5C64] uppercase">
+          <div className="font-telemetry text-label text-[#9898A0] uppercase">
             {activeOrg?.name ?? "TESSERA Studio"} &bull; {mode === "recents" ? "Recents Dashboard" : "All 3D Scenes"}
           </div>
-          <h1 className="mt-0.5 text-[20px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
+          <h1 className="mt-0.5 text-heading font-semibold tracking-[-0.02em] text-[#EDEDEC]">
             {mode === "recents"
               ? `Welcome back, ${currentUser?.displayName.split(" ")[0] ?? "Director"}`
               : "3D Scene Catalog"}
@@ -96,13 +96,13 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
       {/* Quick Telemetry Summary Row */}
       <div className="grid grid-cols-2 divide-x divide-[#242429] border-b border-[#242429] bg-[#161619] lg:grid-cols-4">
         <div className="px-5 py-3">
-          <div className="font-telemetry text-[10px] text-[#5C5C64] uppercase">Production Scenes</div>
+          <div className="font-telemetry text-caption text-[#9898A0] uppercase">Production Scenes</div>
           <div className="mt-1 font-telemetry text-[16px] font-semibold text-[#EDEDEC]">
             {scenes.length}
           </div>
         </div>
         <div className="px-5 py-3">
-          <div className="font-telemetry text-[10px] text-[#5C5C64] uppercase">Active Branches</div>
+          <div className="font-telemetry text-caption text-[#9898A0] uppercase">Active Branches</div>
           <div className="mt-1 font-telemetry text-[16px] font-semibold text-[#EDEDEC]">
             {branches.length}
           </div>
@@ -112,21 +112,21 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
           onClick={() => navigateTo("/dashboard/releases")}
           className="px-5 py-3 text-left transition-colors hover:bg-[#1E1E22]"
         >
-          <div className="font-telemetry text-[10px] text-[#5C5C64] uppercase">Release Readiness</div>
+          <div className="font-telemetry text-caption text-[#9898A0] uppercase">Release Readiness</div>
           <div className="mt-1 flex items-center gap-2 font-telemetry text-[16px] font-semibold text-[#EDEDEC]">
             <span>{passedGates}/6 Gates</span>
             <ArrowUpRight className="h-3.5 w-3.5 text-[#F2542D]" />
           </div>
         </button>
         <div className="px-5 py-3">
-          <div className="flex items-center justify-between font-telemetry text-[10px] text-[#5C5C64] uppercase">
+          <div className="flex items-center justify-between font-telemetry text-caption text-[#9898A0] uppercase">
             <span className="inline-flex items-center gap-1">
               <HardDrive className="h-3 w-3" />
               S3 Quota
             </span>
             <span>{quotaPct}%</span>
           </div>
-          <div className="mt-1 font-telemetry text-[13px] font-semibold text-[#EDEDEC]">
+          <div className="mt-1 font-telemetry text-body font-semibold text-[#EDEDEC]">
             {usedGb} / {quotaGb} GB
           </div>
         </div>
@@ -135,12 +135,12 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
       {/* Search, Filter & View Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#242429] bg-[#161619] px-5 py-2.5">
         <div className="relative min-w-[220px] flex-1 max-w-sm">
-          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#5C5C64]" />
+          <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[#9898A0]" />
           <input
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
             placeholder="Search 3D scenes, slugs, or notes..."
-            className="h-[32px] w-full rounded-[4px] border border-[#242429] bg-[#111113] pr-3 pl-8 text-[12px] text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+            className="h-[32px] w-full rounded-[4px] border border-[#242429] bg-[#111113] pr-3 pl-8 text-label text-[#EDEDEC] outline-none focus:border-[#F2542D]"
           />
         </div>
 
@@ -157,7 +157,7 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
               type="button"
               onClick={() => setViewMode("grid")}
               aria-label="Grid View"
-              className={`p-1.5 ${viewMode === "grid" ? "bg-[#1E1E22] text-[#EDEDEC]" : "text-[#5C5C64]"}`}
+              className={`p-1.5 ${viewMode === "grid" ? "bg-[#1E1E22] text-[#EDEDEC]" : "text-[#9898A0]"}`}
             >
               <LayoutGrid className="h-3.5 w-3.5" />
             </button>
@@ -165,7 +165,7 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
               type="button"
               onClick={() => setViewMode("list")}
               aria-label="List View"
-              className={`p-1.5 ${viewMode === "list" ? "bg-[#1E1E22] text-[#EDEDEC]" : "text-[#5C5C64]"}`}
+              className={`p-1.5 ${viewMode === "list" ? "bg-[#1E1E22] text-[#EDEDEC]" : "text-[#9898A0]"}`}
             >
               <List className="h-3.5 w-3.5" />
             </button>
@@ -178,7 +178,7 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
         <SectionHeader
           title={`3D Studio Files (${filteredScenes.length} of ${scenes.length})`}
           right={
-            <span className="font-telemetry text-[10px] text-[#5C5C64]">
+            <span className="font-telemetry text-caption text-[#9898A0]">
               Click any file to open in 3D Studio IDE
             </span>
           }
@@ -186,11 +186,11 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
 
         {filteredScenes.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
-            <Box className="h-8 w-8 text-[#5C5C64]" />
+            <Box className="h-8 w-8 text-[#9898A0]" />
             <div className="mt-3 text-[14px] font-medium text-[#EDEDEC]">
               Tidak ada scene yang cocok dengan filter Anda
             </div>
-            <p className="mt-1 text-[12px] text-[#9898A0]">
+            <p className="mt-1 text-label text-[#9898A0]">
               Coba ubah kata kunci pencarian atau buat scene 3D baru.
             </p>
             <div className="mt-4 flex items-center gap-2">
@@ -234,7 +234,7 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
                       }}
                     />
                     <div className="relative z-10 flex items-center justify-between">
-                      <span className="rounded-[4px] border border-[#242429] bg-[#161619]/90 px-2 py-0.5 font-telemetry text-[10px] text-[#9898A0]">
+                      <span className="rounded-[4px] border border-[#242429] bg-[#161619]/90 px-2 py-0.5 font-telemetry text-caption text-[#9898A0]">
                         {scene.slug}
                       </span>
                       <StatusDot tone={statusTone(status)} label={status} />
@@ -245,12 +245,12 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
                         <span className="flex h-8 w-8 items-center justify-center rounded-[4px] border border-[#323238] bg-[#161619] text-[#F2542D]">
                           <Box className="h-4 w-4" />
                         </span>
-                        <div className="font-telemetry text-[10px] text-[#9898A0]">
+                        <div className="font-telemetry text-caption text-[#9898A0]">
                           <div>{scene.budget.max_poly_budget.toLocaleString()} tris max</div>
                           <div>{scene.budget.max_vram_mb} MB VRAM</div>
                         </div>
                       </div>
-                      <span className="inline-flex items-center gap-1 rounded-[4px] bg-[#F2542D] px-2 py-1 font-telemetry text-[10px] font-medium text-[#111113] opacity-90 transition-opacity group-hover:opacity-100">
+                      <span className="inline-flex items-center gap-1 rounded-[4px] bg-[#F2542D] px-2 py-1 font-telemetry text-caption font-medium text-[#111113] opacity-90 transition-opacity group-hover:opacity-100">
                         Open Studio
                         <ArrowUpRight className="h-3 w-3" />
                       </span>
@@ -273,7 +273,7 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
                             type="button"
                             onClick={() => duplicateScene(scene.id)}
                             title="Duplicate Scene"
-                            className="rounded-[4px] p-1 text-[#5C5C64] hover:bg-[#111113] hover:text-[#EDEDEC]"
+                            className="rounded-[4px] p-1 text-[#9898A0] hover:bg-[#111113] hover:text-[#EDEDEC]"
                           >
                             <Copy className="h-3.5 w-3.5" />
                           </button>
@@ -281,17 +281,17 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
                             type="button"
                             onClick={() => deleteScene(scene.id)}
                             title="Delete Scene"
-                            className="rounded-[4px] p-1 text-[#5C5C64] hover:bg-[#111113] hover:text-[#F87171]"
+                            className="rounded-[4px] p-1 text-[#9898A0] hover:bg-[#111113] hover:text-[#F87171]"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
                         </div>
                       </div>
-                      <p className="mt-1 text-[12px] text-[#9898A0]">{scene.description}</p>
+                      <p className="mt-1 text-label text-[#9898A0]">{scene.description}</p>
                     </div>
 
                     <div className="mt-4 border-t border-[#242429] pt-3">
-                      <div className="flex items-center justify-between font-telemetry text-[10px] text-[#9898A0]">
+                      <div className="flex items-center justify-between font-telemetry text-caption text-[#9898A0]">
                         <span>Draws &le; {scene.budget.max_draw_calls}</span>
                         <span>Tex &le; {scene.budget.max_texture_res}px</span>
                       </div>
@@ -343,10 +343,10 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
                   >
                     <Box className="h-4 w-4 shrink-0 text-[#F2542D]" />
                     <div className="min-w-0">
-                      <div className="truncate text-[13px] font-semibold text-[#EDEDEC]">
+                      <div className="truncate text-body font-semibold text-[#EDEDEC]">
                         {scene.name}
                       </div>
-                      <div className="truncate font-telemetry text-[11px] text-[#5C5C64]">
+                      <div className="truncate font-telemetry text-label text-[#9898A0]">
                         {scene.slug} &bull; {scene.budget.max_poly_budget.toLocaleString()} tris &bull;{" "}
                         {scene.budget.max_vram_mb} MB VRAM
                       </div>

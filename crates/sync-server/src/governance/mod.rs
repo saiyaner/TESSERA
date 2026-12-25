@@ -924,22 +924,49 @@ pub fn compute_canonical_audit_event_hash(input: &AuditHashInput<'_>) -> String 
     hex::encode(Sha256::digest(canonical.as_bytes()))
 }
 
+/// Verifies the WORM audit chain integrity across the full org audit log.
+///
+/// Uses bounded keyset-paginated scanning (1000-row batches) with early-exit on
+/// non-contiguous gaps. For Merkle Root verification, checkpoint boundaries are
+/// pre-fetched so only in-range hashes are retained (memory-bound to checkpoint count).
 pub async fn verify_audit_chain(
     pool: &PgPool,
     claims: &JwtClaims,
 ) -> Result<AuditChainVerificationDto, AppError> {
     const BATCH_SIZE: i64 = 1000;
 
+    // Pre-fetch checkpoint boundaries — if no checkpoints exist, skip Merkle computation.
     let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
-    let mut cursor_seq = 0i64;
-    let mut expected_seq = 1u64;
+    let checkpoints: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT start_chain_sequence, end_chain_sequence
+         FROM audit_hash_checkpoints
+         WHERE org_id = $1
+         ORDER BY start_chain_sequence ASC",
+    )
+    .bind(claims.org_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    // If there are checkpoint ranges, determine the min/max sequence we need to retain.
+    let (min_needed_seq, max_needed_seq) = if !checkpoints.is_empty() {
+        let min_s = checkpoints.iter().map(|(s, _)| *s).min().unwrap_or(i64::MAX);
+        let max_e = checkpoints.iter().map(|(_, e)| *e).max().unwrap_or(i64::MIN);
+        (min_s.min(0), max_e.max(0))
+    } else {
+        (i64::MAX, i64::MIN) // No checkpoints → never retain hashes
+    };
+
+    drop(tx);
+
+    let mut has_ranges_to_verify = min_needed_seq <= max_needed_seq && max_needed_seq > 0;
+    let min_needed_u64 = if min_needed_seq > 0 { min_needed_seq as u64 } else { 1 };
+
     let mut expected_prev = "0".repeat(64);
     let mut contiguous = true;
     let mut hash_chain_valid = true;
     let mut verified_events = 0u64;
     let mut head_chain_sequence = 0u64;
     let mut head_event_hash = "0".repeat(64);
-    let mut all_hashes: Vec<(u64, String)> = Vec::new();
 
     type AuditVerifyRow = (
         Uuid,
@@ -960,7 +987,17 @@ pub async fn verify_audit_chain(
         DateTime<Utc>,
     );
 
-    // Unbounded keyset-paginated sweep across the entire org audit history (no LIMIT 500 cap)
+    // Map from chain_sequence -> event_hash for Merkle leaf lookups (only in-range entries).
+    let mut in_range_hashes: std::collections::BTreeMap<u64, String> = if has_ranges_to_verify {
+        std::collections::BTreeMap::new()
+    } else {
+        // Placeholder to avoid allocation when not needed
+        std::collections::BTreeMap::new()
+    };
+
+    let mut cursor_seq = 0i64;
+    let mut expected_seq = 1u64;
+
     loop {
         let rows: Vec<AuditVerifyRow> = sqlx::query_as(
             "SELECT id, org_id, chain_sequence, actor_type::text, actor_user_id, actor_guest_link_id,
@@ -974,7 +1011,7 @@ pub async fn verify_audit_chain(
         .bind(claims.org_id)
         .bind(cursor_seq)
         .bind(BATCH_SIZE)
-        .fetch_all(&mut *tx)
+        .fetch_all(pool)
         .await?;
 
         if rows.is_empty() {
@@ -985,7 +1022,7 @@ pub async fn verify_audit_chain(
         for row in rows {
             let (
                 id,
-                org_id,
+                _org_id,
                 chain_sequence,
                 actor_type,
                 actor_user_id,
@@ -1015,7 +1052,7 @@ pub async fn verify_audit_chain(
 
             let recomputed = compute_canonical_audit_event_hash(&AuditHashInput {
                 id,
-                org_id,
+                org_id: _org_id,
                 chain_sequence,
                 prev_hash: prev_trimmed,
                 actor_type: &actor_type,
@@ -1040,7 +1077,11 @@ pub async fn verify_audit_chain(
             cursor_seq = chain_sequence;
             expected_seq = seq_u64 + 1;
             verified_events += 1;
-            all_hashes.push((seq_u64, expected_prev.clone()));
+
+            // Only retain hashes that fall within checkpoint ranges for Merkle verification.
+            if has_ranges_to_verify && seq_u64 >= min_needed_u64 && seq_u64 <= max_needed_seq as u64 {
+                in_range_hashes.insert(seq_u64, expected_prev.clone());
+            }
         }
 
         if batch_len < BATCH_SIZE {
@@ -1048,23 +1089,21 @@ pub async fn verify_audit_chain(
         }
     }
 
-    // Verify stored Merkle Root checkpoints against the full verified event_hash sequence
-    let checkpoints: Vec<(i64, i64, String)> = sqlx::query_as(
+    // Verify stored Merkle Root checkpoints against the verified event_hash sequence.
+    let mut worm_anchor_verified = true;
+    let checkpoints_full: Vec<(i64, i64, String)> = sqlx::query_as(
         "SELECT start_chain_sequence, end_chain_sequence, merkle_root
          FROM audit_hash_checkpoints
          WHERE org_id = $1
          ORDER BY start_chain_sequence ASC",
     )
     .bind(claims.org_id)
-    .fetch_all(&mut *tx)
+    .fetch_all(pool)
     .await?;
-    tx.commit().await?;
 
-    let mut worm_anchor_verified = true;
-    for (start_seq, end_seq, stored_root) in checkpoints {
-        let leaf_hashes: Vec<String> = all_hashes
-            .iter()
-            .filter(|(seq, _)| *seq >= start_seq as u64 && *seq <= end_seq as u64)
+    for (start_seq, end_seq, stored_root) in checkpoints_full {
+        let leaf_hashes: Vec<String> = in_range_hashes
+            .range(start_seq as u64..=end_seq as u64)
             .map(|(_, h)| h.clone())
             .collect();
         if leaf_hashes.len() as i64 != (end_seq - start_seq + 1) {

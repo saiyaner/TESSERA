@@ -48,18 +48,18 @@ export function AuthTenantPage() {
       {/* Left Architectural Wireframe Split */}
       <div className="flex flex-col justify-between bg-[#161619] p-6 lg:col-span-5">
         <div>
-          <div className="font-telemetry text-[11px] tracking-[0.06em] text-[#5C5C64] uppercase">
+          <div className="font-telemetry text-label tracking-[0.06em] text-[#9898A0] uppercase">
             Screen 06 &bull; Identity &amp; Multi-Tenancy
           </div>
-          <h1 className="mt-2 text-[20px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
+          <h1 className="mt-2 text-heading font-semibold tracking-[-0.02em] text-[#EDEDEC]">
             TESSERA Studio Authentication
           </h1>
-          <p className="mt-2 text-[13px] text-[#9898A0]">
+          <p className="mt-2 text-body text-[#9898A0]">
             Argon2id (64 MiB, 3 iter, 4 par) + Ed25519 Access JWT (15m) + AES-256-GCM encrypted TOTP MFA enforced for ORG_OWNER, ORG_ADMIN, and release approvers.
           </p>
         </div>
 
-        <div className="my-6 border border-[#242429] bg-[#111113] p-4 font-telemetry text-[11px] text-[#9898A0]">
+        <div className="my-6 border border-[#242429] bg-[#111113] p-4 font-telemetry text-label text-[#9898A0]">
           <div className="flex items-center justify-between border-b border-[#242429] pb-2">
             <span>RLS ISOLATION GUARD</span>
             <StatusDot tone="sage" label="FORCE RLS (22 TABLES)" />
@@ -71,7 +71,7 @@ export function AuthTenantPage() {
           </div>
         </div>
 
-        <div className="text-[11px] text-[#5C5C64]">
+        <div className="text-label text-[#9898A0]">
           Zero cross-tenant visibility guaranteed by PostgreSQL non-superuser role `tessera_app_role`.
         </div>
       </div>
@@ -81,26 +81,26 @@ export function AuthTenantPage() {
         <div className="p-6">
           <SectionHeader title="Credentials & 6-Digit TOTP MFA" />
           <div className="mt-4 grid max-w-lg gap-3">
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Studio Email
               <input
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="name@studio.com"
-                className="rounded-[4px] border border-[#242429] bg-[#161619] px-3 py-2 text-[13px] text-[#EDEDEC] outline-none focus:border-[#323238]"
+                className="rounded-[4px] border border-[#242429] bg-[#161619] px-3 py-2 text-body text-[#EDEDEC] outline-none focus:border-[#323238]"
               />
             </label>
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Password (Argon2id — enter only when re-authenticating)
               <input
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Leave blank to verify active session TOTP"
-                className="rounded-[4px] border border-[#242429] bg-[#161619] px-3 py-2 text-[13px] text-[#EDEDEC] outline-none focus:border-[#323238]"
+                className="rounded-[4px] border border-[#242429] bg-[#161619] px-3 py-2 text-body text-[#EDEDEC] outline-none focus:border-[#323238]"
               />
             </label>
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               <span className="inline-flex items-center gap-1.5">
                 <KeyRound className="h-3.5 w-3.5 text-[#F2542D]" />
                 6-Digit TOTP MFA Code
@@ -123,7 +123,7 @@ export function AuthTenantPage() {
               </GhostButton>
             </div>
             {statusMsg ? (
-              <div className={`font-telemetry text-[11px] ${isError ? "text-[#F87171]" : "text-[#34D399]"}`}>
+              <div className={`font-telemetry text-label ${isError ? "text-[#F87171]" : "text-[#34D399]"}`}>
                 {statusMsg}
               </div>
             ) : null}
@@ -150,14 +150,14 @@ export function AuthTenantPage() {
                   <div className="flex items-center gap-2.5">
                     <Building2 className="h-4 w-4 text-[#9898A0]" />
                     <div>
-                      <div className="text-[13px] font-medium text-[#EDEDEC]">{org.name}</div>
-                      <div className="font-telemetry text-[11px] text-[#5C5C64]">
+                      <div className="text-body font-medium text-[#EDEDEC]">{org.name}</div>
+                      <div className="font-telemetry text-label text-[#9898A0]">
                         {org.slug} &bull; {org.tier}
                       </div>
                     </div>
                   </div>
                   <div className="text-right">
-                    <div className="font-telemetry text-[12px] text-[#EDEDEC]">
+                    <div className="font-telemetry text-label text-[#EDEDEC]">
                       {usedGb} / {quotaGb} GB ({pct}%)
                     </div>
                     <StatusDot tone={selected ? "sage" : "muted"} label={selected ? "ACTIVE TENANT" : "SWITCH"} />

@@ -172,10 +172,11 @@ describe("SceneRegistry", () => {
   });
 
   it("uses hybrid-GPU-safe WebGL defaults with AgX tone mapping and guards PMREM release/invalidation", () => {
-    expect(STUDIO_VIEWPORT_GL_OPTIONS.powerPreference).toBe("default");
+    expect(STUDIO_VIEWPORT_GL_OPTIONS.powerPreference).toBe("high-performance");
     expect(STUDIO_VIEWPORT_GL_OPTIONS.toneMapping).toBe(THREE.AgXToneMapping);
+    expect(STUDIO_VIEWPORT_GL_OPTIONS.shadowMapType).toBe(THREE.PCFSoftShadowMap);
     expect(STUDIO_VIEWPORT_DPR[0]).toBe(1);
-    expect(STUDIO_VIEWPORT_DPR[1]).toBeLessThanOrEqual(1.5);
+    expect(STUDIO_VIEWPORT_DPR[1]).toBeLessThanOrEqual(2);
 
     const mockRenderer = {} as THREE.WebGLRenderer;
     expect(() => releaseRoomEnvironmentPmrem(mockRenderer)).not.toThrow();

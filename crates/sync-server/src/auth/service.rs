@@ -1,0 +1,587 @@
+//! Core cryptographic and authentication services for TESSERA.
+//!
+//! Contains `AuthService` with JWT signing/verification, Argon2id password hashing,
+//! AES-256-GCM TOTP encryption, Redis-backed token rotation, WebSocket tickets,
+//! and rate limiting.
+
+use crate::error::AppError;
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Params, Version};
+use base64::Engine as _;
+use chrono::{DateTime, Utc};
+use data_encoding::BASE32_NOPAD;
+use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use ed25519_dalek::SigningKey;
+use hmac::{Hmac, Mac};
+use jsonwebtoken::{Algorithm as JwtAlg, DecodingKey, EncodingKey, Header, Validation};
+use rand::rngs::OsRng;
+use rand::RngCore;
+use redis::aio::ConnectionManager;
+use redis::AsyncCommands;
+use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use sha2::{Digest, Sha256};
+use shared_protocol::rest::{
+    IssueWsTicketRequest, IssueWsTicketResponse, LoginRequest, LoginResponse, MfaEnrollResponse,
+    MfaVerifyRequest, OrgRole, RefreshTokenResponse, RegisterRequest, SessionDto, UserProfileDto, UserStatus};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+use uuid::Uuid;
+
+// =============================================================================
+// TTL & Configuration Constants
+// =============================================================================
+
+/// Access token TTL = 15 minutes (900 seconds).
+pub const ACCESS_TOKEN_TTL_SECS: i64 = 900;
+/// Refresh token TTL = 14 days.
+pub const REFRESH_TOKEN_TTL_SECS: u64 = 14 * 24 * 3600;
+/// One-time WebSocket ticket TTL = 30 seconds.
+pub const WS_TICKET_TTL_SECS: u64 = 30;
+/// Refresh cookie name.
+pub const REFRESH_COOKIE_NAME: &str = "tessera_refresh_token";
+/// Password reset token TTL = 15 minutes (900 seconds).
+pub const PASSWORD_RESET_TOKEN_TTL_SECS: u64 = 900;
+
+/// Minimum password length for registration (upgraded to 8 per OWASP).
+pub(super) const MIN_PASSWORD_LENGTH_REGISTRATION: usize = 8;
+/// Minimum password length for password reset.
+pub(super) const MIN_PASSWORD_LENGTH_RESET: usize = 8;
+
+// =============================================================================
+// Environment Helpers
+// =============================================================================
+
+/// Returns `true` when running in a production environment (`TESSERA_ENV`, `APP_ENV`, or `RUST_ENV`).
+pub fn is_production_env() -> bool {
+    for var in ["TESSERA_ENV", "APP_ENV", "RUST_ENV"] {
+        if let Ok(val) = std::env::var(var) {
+            let norm = val.trim().to_ascii_lowercase();
+            if norm == "production" || norm == "prod" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Resolves persistent Ed25519 JWT and AES-256-GCM TOTP keys.
+///
+/// Fails fast when missing/empty in production (`is_prod = true`), and derives
+/// deterministic dev keys when omitted in local development.
+pub fn load_auth_keys_from_values(
+    is_prod: bool,
+    jwt_key_raw: Option<&str>,
+    totp_key_raw: Option<&str>,
+) -> Result<(SigningKey, [u8; 32]), AppError> {
+    let signing_key = match jwt_key_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => parse_ed25519_private_key(raw)?,
+        None if is_prod => {
+            return Err(AppError::Internal(
+                "JWT_ED25519_PRIVATE_KEY_PEM must be set in production".into(),
+            ));
+        }
+        None => {
+            tracing::warn!(
+                "JWT_ED25519_PRIVATE_KEY_PEM not set; using deterministic dev Ed25519 key (set env var in production)"
+            );
+            let seed: [u8; 32] =
+                Sha256::digest(b"tessera-v3.1-dev-ed25519-jwt-signing-key").into();
+            SigningKey::from_bytes(&seed)
+        }
+    };
+
+    let totp_aes_key: [u8; 32] = match totp_key_raw.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(raw) => {
+            let decoded = hex::decode(raw)
+                .map_err(|e| AppError::Internal(format!("invalid TOTP_AES_256_KEY_HEX: {e}")))?;
+            decoded.try_into().map_err(|_| {
+                AppError::Internal(
+                    "TOTP_AES_256_KEY_HEX must decode to exactly 32 bytes (64 hex chars)".into(),
+                )
+            })?
+        }
+        None if is_prod => {
+            return Err(AppError::Internal(
+                "TOTP_AES_256_KEY_HEX must be set in production".into(),
+            ));
+        }
+        None => {
+            tracing::warn!(
+                "TOTP_AES_256_KEY_HEX not set; using deterministic dev AES-256-GCM key (set env var in production)"
+            );
+            Sha256::digest(b"tessera-v3.1-dev-aes256-totp-encryption-key").into()
+        }
+    };
+
+    Ok((signing_key, totp_aes_key))
+}
+
+pub(super) fn parse_ed25519_private_key(raw: &str) -> Result<SigningKey, AppError> {
+    let normalized = raw.trim().replace("\\n", "\n");
+    if normalized.contains("BEGIN") {
+        let b64: String = normalized
+            .lines()
+            .filter(|line| {
+                let l = line.trim();
+                !l.is_empty() && !l.starts_with("-----")
+            })
+            .map(str::trim)
+            .collect();
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| AppError::Internal(format!("invalid Ed25519 PEM base64: {e}")))?;
+        return SigningKey::from_pkcs8_der(&der)
+            .map_err(|e| AppError::Internal(format!("invalid Ed25519 PKCS#8 DER: {e}")));
+    }
+
+    let seed = hex::decode(normalized)
+        .map_err(|e| AppError::Internal(format!("invalid JWT_ED25519_PRIVATE_KEY_PEM: {e}")))?;
+    let arr: [u8; 32] = seed.try_into().map_err(|_| {
+        AppError::Internal(
+            "JWT_ED25519_PRIVATE_KEY_PEM must be PKCS#8 PEM or 64-char hex seed".into(),
+        )
+    })?;
+    Ok(SigningKey::from_bytes(&arr))
+}
+
+/// Verified JWT claims extracted from EdDSA access tokens.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JwtClaims {
+    pub sub: Uuid,
+    pub org_id: Uuid,
+    pub session_id: Uuid,
+    pub org_role: OrgRole,
+    pub can_approve_release: bool,
+    pub mfa_verified: bool,
+    pub mfa_verified_at: Option<DateTime<Utc>>,
+    pub iat: usize,
+    pub exp: usize,
+}
+
+/// Payload stored inside Redis for a one-time 30-second WS ticket.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsTicketPayload {
+    pub user_id: Uuid,
+    pub org_id: Uuid,
+    pub session_id: Uuid,
+    pub branch_id: Uuid,
+    pub display_name: String,
+}
+
+// =============================================================================
+// AuthService
+// =============================================================================
+
+/// Cryptographic material & Redis services powering Auth/MFA/Tickets/Rate-Limit.
+#[derive(Clone)]
+pub struct AuthService {
+    pub(super) encoding_key: Arc<EncodingKey>,
+    pub(super) decoding_key: Arc<DecodingKey>,
+    pub(super) totp_aes_key: [u8; 32],
+    pub(super) redis: ConnectionManager,
+}
+
+impl AuthService {
+    /// Constructs an `AuthService` with an Ed25519 signing keypair and a 32-byte
+    /// AES-256-GCM key for encrypting TOTP secrets at rest.
+    pub fn new(
+        signing_key: &SigningKey,
+        totp_aes_key: [u8; 32],
+        redis: ConnectionManager,
+    ) -> Result<Self, AppError> {
+        let priv_der = signing_key
+            .to_pkcs8_der()
+            .map_err(|e| AppError::Internal(format!("ed25519 pkcs8 private encode: {e}")))?;
+        let pub_raw = signing_key.verifying_key().to_bytes();
+
+        Ok(Self {
+            encoding_key: Arc::new(EncodingKey::from_ed_der(priv_der.as_bytes())),
+            decoding_key: Arc::new(DecodingKey::from_ed_der(&pub_raw)),
+            totp_aes_key,
+            redis,
+        })
+    }
+
+    /// Generates an ephemeral Ed25519 keypair + random AES-256 key (useful for isolated unit tests).
+    pub fn new_ephemeral(redis: ConnectionManager) -> Result<Self, AppError> {
+        let signing_key = SigningKey::generate(&mut OsRng);
+        let mut aes_key = [0u8; 32];
+        OsRng.fill_bytes(&mut aes_key);
+        Self::new(&signing_key, aes_key, redis)
+    }
+
+    /// Loads persistent cryptographic keys from environment variables.
+    pub fn from_env(redis: ConnectionManager) -> Result<Self, AppError> {
+        let jwt_raw = std::env::var("JWT_ED25519_PRIVATE_KEY_PEM").ok();
+        let totp_raw = std::env::var("TOTP_AES_256_KEY_HEX").ok();
+        let (signing_key, totp_aes_key) = load_auth_keys_from_values(
+            is_production_env(),
+            jwt_raw.as_deref(),
+            totp_raw.as_deref(),
+        )?;
+        Self::new(&signing_key, totp_aes_key, redis)
+    }
+
+    /// Argon2id password hash: 64 MiB memory, 3 iterations, 4 lanes parallelism.
+    pub fn hash_password(password: &str) -> Result<String, AppError> {
+        let params = Params::new(65_536, 3, 4, None)
+            .map_err(|e| AppError::Internal(format!("argon2 params: {e}")))?;
+        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+        let salt = SaltString::generate(&mut OsRng);
+        let hash = argon2
+            .hash_password(password.as_bytes(), &salt)
+            .map_err(|e| AppError::Internal(format!("argon2 hash: {e}")))?;
+        Ok(hash.to_string())
+    }
+
+    /// Verifies a plaintext password against a stored Argon2id PHC string.
+    pub fn verify_password(password: &str, phc_hash: &str) -> Result<bool, AppError> {
+        let parsed = PasswordHash::new(phc_hash)
+            .map_err(|_| AppError::Unauthorized("invalid password hash".into()))?;
+        Ok(Argon2::default()
+            .verify_password(password.as_bytes(), &parsed)
+            .is_ok())
+    }
+
+    /// Signs a 15-minute EdDSA (Ed25519) access JWT.
+    pub fn issue_access_token(
+        &self,
+        user_id: Uuid,
+        org_id: Uuid,
+        session_id: Uuid,
+        org_role: OrgRole,
+        can_approve_release: bool,
+        mfa_verified: bool,
+        mfa_verified_at: Option<DateTime<Utc>>,
+    ) -> Result<String, AppError> {
+        let now = Utc::now().timestamp();
+        let claims = JwtClaims {
+            sub: user_id,
+            org_id,
+            session_id,
+            org_role,
+            can_approve_release,
+            mfa_verified,
+            mfa_verified_at,
+            iat: now as usize,
+            exp: (now + ACCESS_TOKEN_TTL_SECS) as usize,
+        };
+        let header = Header::new(JwtAlg::EdDSA);
+        jsonwebtoken::encode(&header, &claims, &self.encoding_key)
+            .map_err(|e| AppError::Internal(format!("jwt encode: {e}")))
+    }
+
+    /// Verifies an EdDSA (Ed25519) access JWT and returns trusted claims.
+    pub fn verify_access_token(&self, token: &str) -> Result<JwtClaims, AppError> {
+        let mut validation = Validation::new(JwtAlg::EdDSA);
+        validation.validate_exp = true;
+        let data = jsonwebtoken::decode::<JwtClaims>(token, &self.decoding_key, &validation)
+            .map_err(|e| AppError::Unauthorized(format!("invalid JWT: {e}")))?;
+        Ok(data.claims)
+    }
+
+    /// Enforces mandatory TOTP MFA policy for `ORG_OWNER`, `ORG_ADMIN`, or reviewers with `can_approve_release`.
+    pub fn is_mfa_mandatory(org_role: OrgRole, can_approve_release: bool) -> bool {
+        matches!(org_role, OrgRole::OrgOwner | OrgRole::OrgAdmin) || can_approve_release
+    }
+
+    /// Generates a new 160-bit TOTP secret, encrypts it with AES-256-GCM, and returns `(encrypted_blob, otpauth_uri)`.
+    pub fn generate_totp_enrollment(
+        &self,
+        account_email: &str,
+    ) -> Result<(Vec<u8>, String, Vec<u8>), AppError> {
+        let mut raw_secret = vec![0u8; 20];
+        OsRng.fill_bytes(&mut raw_secret);
+        let encrypted = self.encrypt_totp_secret(&raw_secret)?;
+        let b32 = BASE32_NOPAD.encode(&raw_secret);
+        let uri = format!(
+            "otpauth://totp/TESSERA:{}?secret={}&issuer=TESSERA&algorithm=SHA1&digits=6&period=30",
+            account_email, b32
+        );
+        Ok((encrypted, uri, raw_secret))
+    }
+
+    /// Encrypts raw TOTP secret bytes with AES-256-GCM (`nonce || ct`).
+    pub fn encrypt_totp_secret(&self, plaintext: &[u8]) -> Result<Vec<u8>, AppError> {
+        let cipher = Aes256Gcm::new_from_slice(&self.totp_aes_key)
+            .map_err(|e| AppError::Internal(format!("aes-gcm init: {e}")))?;
+        let mut nonce_bytes = [0u8; 12];
+        OsRng.fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let ct = cipher
+            .encrypt(nonce, plaintext)
+            .map_err(|e| AppError::Internal(format!("aes-gcm encrypt: {e}")))?;
+        let mut out = Vec::with_capacity(12 + ct.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&ct);
+        Ok(out)
+    }
+
+    /// Decrypts AES-256-GCM encrypted TOTP secret bytes (`nonce || ciphertext`).
+    pub fn decrypt_totp_secret(&self, blob: &[u8]) -> Result<Vec<u8>, AppError> {
+        if blob.len() <= 12 {
+            return Err(AppError::Internal("corrupt totp_secret_enc blob".into()));
+        }
+        let cipher = Aes256Gcm::new_from_slice(&self.totp_aes_key)
+            .map_err(|e| AppError::Internal(format!("aes-gcm init: {e}")))?;
+        let nonce = Nonce::from_slice(&blob[..12]);
+        cipher
+            .decrypt(nonce, &blob[12..])
+            .map_err(|_| AppError::Unauthorized("failed to decrypt TOTP secret".into()))
+    }
+
+    /// Computes an RFC 6238 6-digit TOTP code for a given Unix timestamp (30s step).
+    pub fn compute_totp_code(secret: &[u8], unix_secs: u64) -> String {
+        type HmacSha1 = Hmac<Sha1>;
+        let counter = unix_secs / 30;
+        let mut mac = <HmacSha1 as Mac>::new_from_slice(secret).expect("HMAC accepts any key size");
+        mac.update(&counter.to_be_bytes());
+        let digest = mac.finalize().into_bytes();
+        let offset = (digest[19] & 0x0F) as usize;
+        let bin_code = (((digest[offset] & 0x7F) as u32) << 24)
+            | ((digest[offset + 1] as u32) << 16)
+            | ((digest[offset + 2] as u32) << 8)
+            | (digest[offset + 3] as u32);
+        format!("{:06}", bin_code % 1_000_000)
+    }
+
+    /// Verifies a 6-digit TOTP code with ±1 time-step (30s) clock-skew tolerance.
+    pub fn verify_totp_code(&self, encrypted_secret: &[u8], code: &str) -> Result<bool, AppError> {
+        let trimmed = code.trim();
+        if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(false);
+        }
+        let secret = self.decrypt_totp_secret(encrypted_secret)?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+
+        for delta in [-30i64, 0, 30] {
+            let ts = (now as i64 + delta).max(0) as u64;
+            if Self::compute_totp_code(&secret, ts) == trimmed {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Redis Token Bucket rate limiter using an atomic Lua script.
+    pub async fn check_rate_limit(
+        &self,
+        bucket_key: &str,
+        capacity: u32,
+        refill_per_sec: f64,
+    ) -> Result<(), AppError> {
+        let script = redis::Script::new(
+            r#"
+            local key = KEYS[1]
+            local capacity = tonumber(ARGV[1])
+            local refill_rate = tonumber(ARGV[2])
+            local now_ms = tonumber(ARGV[3])
+
+            local data = redis.call('HMGET', key, 'tokens', 'ts')
+            local tokens = tonumber(data[1])
+            local last_ts = tonumber(data[2])
+
+            if tokens == nil then
+                tokens = capacity
+                last_ts = now_ms
+            else
+                local elapsed = math.max(0, (now_ms - last_ts) / 1000.0)
+                tokens = math.min(capacity, tokens + elapsed * refill_rate)
+                last_ts = now_ms
+            end
+
+            if tokens < 1.0 then
+                redis.call('HMSET', key, 'tokens', tokens, 'ts', last_ts)
+                redis.call('EXPIRE', key, 120)
+                return 0
+            end
+
+            tokens = tokens - 1.0
+            redis.call('HMSET', key, 'tokens', tokens, 'ts', last_ts)
+            redis.call('EXPIRE', key, 120)
+            return 1
+            "#,
+        );
+
+        let now_ms = Utc::now().timestamp_millis();
+        let mut conn = self.redis.clone();
+        let allowed: i32 = script
+            .key(format!("tessera:rl:{bucket_key}"))
+            .arg(capacity)
+            .arg(refill_per_sec)
+            .arg(now_ms)
+            .invoke_async(&mut conn)
+            .await?;
+
+        if allowed == 0 {
+            return Err(AppError::TooManyRequests(format!(
+                "rate limit exceeded for bucket '{bucket_key}'"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Issues a 256-bit rotating refresh token stored hashed (`SHA-256`) in Redis.
+    pub async fn issue_refresh_token(
+        &self,
+        claims_payload: &JwtClaims,
+    ) -> Result<String, AppError> {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let token = hex::encode(raw);
+        let hash = hex::encode(Sha256::digest(token.as_bytes()));
+        let key = format!("tessera:refresh:{hash}");
+        let serialized = serde_json::to_string(claims_payload)
+            .map_err(|e| AppError::Internal(format!("serialize refresh session: {e}")))?;
+
+        let mut conn = self.redis.clone();
+        let _: () = conn
+            .set_ex(&key, serialized, REFRESH_TOKEN_TTL_SECS)
+            .await?;
+        Ok(token)
+    }
+
+    /// Atomically rotates a refresh token via `GETDEL` (replay detection).
+    pub async fn rotate_refresh_token(
+        &self,
+        old_token: &str,
+    ) -> Result<(String, JwtClaims), AppError> {
+        let hash = hex::encode(Sha256::digest(old_token.as_bytes()));
+        let key = format!("tessera:refresh:{hash}");
+        let mut conn = self.redis.clone();
+
+        let existing: Option<String> = redis::cmd("GETDEL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await?;
+
+        let raw_json = existing
+            .ok_or_else(|| AppError::Unauthorized("refresh token invalid or already rotated".into()))?;
+        let claims: JwtClaims = serde_json::from_str(&raw_json)
+            .map_err(|e| AppError::Internal(format!("deserialize refresh session: {e}")))?;
+
+        // Track this token hash under the user's session index for enumeration/revocation.
+        let user_key = format!("tessera:sessions:{}", claims.sub);
+        let _ = redis::AsyncCommands::sadd::<_, _, i64>(&mut conn, &user_key, &hash).await;
+
+        let new_token = self.issue_refresh_token(&claims).await?;
+        Ok((new_token, claims))
+    }
+    
+    /// List all active sessions (refresh tokens) for a given user_id.
+    /// Returns Vec of session info (sub, org_role, iat, exp) stored in Redis.
+    pub async fn list_user_sessions(&self, user_id: Uuid) -> Result<Vec<SessionDto>, AppError> {
+        let user_key = format!("tessera:sessions:{}", user_id);
+        let mut conn = self.redis.clone();
+        
+        // Get all token hashes indexed under this user
+        let hashes: Vec<String> = redis::AsyncCommands::smembers(&mut conn, &user_key).await?;
+        
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        
+        let mut sessions = Vec::new();
+        for hash in hashes {
+            let token_key = format!("tessera:refresh:{hash}");
+            let raw: Option<String> = redis::cmd("GET")
+                .arg(&token_key)
+                .query_async(&mut conn)
+                .await?;
+            
+            if let Some(json_str) = raw {
+                match serde_json::from_str::<JwtClaims>(&json_str) {
+                    Ok(claims) => {
+                        sessions.push(SessionDto {
+                            session_id: claims.session_id,
+                            user_id: claims.sub,
+                            org_id: claims.org_id,
+                            org_role: claims.org_role,
+                            issued_at: chrono::DateTime::from_timestamp(claims.iat as i64, 0).unwrap_or_default(),
+                            expires_at: chrono::DateTime::from_timestamp(claims.exp as i64, 0).unwrap_or_default(),
+                            mfa_verified: claims.mfa_verified,
+                        });
+                    }
+                    Err(e) => tracing::warn!(%e, hash = %hash, "failed to deserialize session JWT claims"),
+                }
+            }
+        }
+        
+        Ok(sessions)
+    }
+    
+    /// Revoke all sessions (refresh tokens) for a user. Called on logout / password change.
+    pub async fn revoke_all_sessions(&self, user_id: Uuid) -> Result<usize, AppError> {
+        let user_key = format!("tessera:sessions:{}", user_id);
+        let mut conn = self.redis.clone();
+        
+        // Get all token hashes
+        let hashes: Vec<String> = redis::AsyncCommands::smembers(&mut conn, &user_key).await?;
+        
+        let revoked = hashes.len();
+        // Delete each refresh token
+        for hash in &hashes {
+            let key = format!("tessera:refresh:{hash}");
+            let _: () = conn.del(&key).await.unwrap_or(());
+        }
+        
+        // Clear the session index
+        let _: () = conn.del(&user_key).await?;
+        
+        tracing::info!(%user_id, revoked_count = revoked, "revoked all sessions");
+        Ok(revoked)
+    }
+    
+    /// Revoke a single session by user_id and token hash (alias for revoke_session_by_hash).
+    pub async fn revoke_session(&self, user_id: Uuid, token_hash: String) -> Result<(), AppError> {
+        self.revoke_session_by_hash(user_id, token_hash).await
+    }
+    
+    /// Revoke a specific refresh token by its SHA-256 hex hash.
+    pub async fn revoke_session_by_hash(&self, user_id: Uuid, token_hash: String) -> Result<(), AppError> {
+        let key = format!("tessera:refresh:{token_hash}");
+        let mut conn = self.redis.clone();
+        
+        // Atomic delete from both places
+        let _: () = conn.del(&key).await?;
+        let user_key = format!("tessera:sessions:{}", user_id);
+        let _: () = conn.srem(&user_key, &token_hash).await?;
+        
+        Ok(())
+    }
+    
+    /// Issues a single-use 30-second WebSocket upgrade ticket stored in Redis.
+    pub async fn issue_ws_ticket(&self, payload: &WsTicketPayload) -> Result<String, AppError> {
+        let mut raw = [0u8; 32];
+        OsRng.fill_bytes(&mut raw);
+        let ticket = hex::encode(raw);
+        let key = format!("tessera:ws_ticket:{ticket}");
+        let serialized = serde_json::to_string(payload)
+            .map_err(|e| AppError::Internal(format!("serialize ws ticket: {e}")))?;
+
+        let mut conn = self.redis.clone();
+        let _: () = conn.set_ex(&key, serialized, WS_TICKET_TTL_SECS).await?;
+        Ok(ticket)
+    }
+
+    /// Atomically consumes a single-use 30-second WebSocket ticket via `GETDEL`.
+    pub async fn consume_ws_ticket(&self, ticket: &str) -> Result<WsTicketPayload, AppError> {
+        let key = format!("tessera:ws_ticket:{ticket}");
+        let mut conn = self.redis.clone();
+        let raw: Option<String> = redis::cmd("GETDEL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await?;
+
+        let json = raw
+            .ok_or_else(|| AppError::Unauthorized("WebSocket ticket expired, unknown, or already consumed".into()))?;
+        serde_json::from_str(&json)
+            .map_err(|e| AppError::Internal(format!("deserialize ws ticket: {e}")))
+    }
+}

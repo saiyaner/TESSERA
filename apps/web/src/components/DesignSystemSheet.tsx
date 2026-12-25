@@ -16,13 +16,13 @@ export function DesignSystemSheet() {
   return (
     <div className="h-full overflow-y-auto bg-[#111113] text-[#EDEDEC]">
       <div className="border-b border-[#242429] bg-[#161619] px-6 py-4">
-        <div className="text-[11px] font-medium tracking-[0.04em] text-[#5C5C64] uppercase">
+        <div className="text-label font-medium tracking-[0.04em] text-[#9898A0] uppercase">
           Screen 01 &bull; Design System Spec Sheet
         </div>
         <h1 className="mt-1 text-[18px] font-semibold tracking-[-0.02em]">
           Warm Tactile Graphite &amp; Industrial Signal Studio
         </h1>
-        <p className="mt-1 text-[13px] text-[#9898A0]">
+        <p className="mt-1 text-body text-[#9898A0]">
           Edge-to-edge flush panes, 1px hairlines, 4px mechanical corners, restrained 6px status dots, and tabular monospace telemetry.
         </p>
       </div>
@@ -39,11 +39,11 @@ export function DesignSystemSheet() {
                     style={{ backgroundColor: s.hex }}
                   />
                   <div>
-                    <div className="font-telemetry text-[12px] text-[#EDEDEC]">{s.token}</div>
-                    <div className="text-[11px] text-[#9898A0]">{s.role}</div>
+                    <div className="font-telemetry text-label text-[#EDEDEC]">{s.token}</div>
+                    <div className="text-label text-[#9898A0]">{s.role}</div>
                   </div>
                 </div>
-                <span className="font-telemetry text-[11px] text-[#5C5C64]">{s.hex}</span>
+                <span className="font-telemetry text-label text-[#9898A0]">{s.hex}</span>
               </div>
             ))}
           </div>
@@ -60,19 +60,19 @@ export function DesignSystemSheet() {
             </div>
             <div className="divide-y divide-[#242429] border-t border-b border-[#242429]">
               <div className="flex items-center justify-between py-2">
-                <span className="text-[12px] text-[#9898A0]">Validated / WORM</span>
+                <span className="text-label text-[#9898A0]">Validated / WORM</span>
                 <StatusDot tone="sage" label="VALIDATED" />
               </div>
               <div className="flex items-center justify-between py-2">
-                <span className="text-[12px] text-[#9898A0]">Override / Offline Queue</span>
+                <span className="text-label text-[#9898A0]">Override / Offline Queue</span>
                 <StatusDot tone="ochre" label="BOUNDED_OVERRIDE" />
               </div>
               <div className="flex items-center justify-between py-2">
-                <span className="text-[12px] text-[#9898A0]">Blocker / Stale Token</span>
+                <span className="text-label text-[#9898A0]">Blocker / Stale Token</span>
                 <StatusDot tone="crimson" label="ERR_STALE_FENCING_TOKEN" />
               </div>
               <div className="flex items-center justify-between py-2">
-                <span className="text-[12px] text-[#9898A0]">Active Node Lock</span>
+                <span className="text-label text-[#9898A0]">Active Node Lock</span>
                 <StatusDot tone="cyan" label="Raka • #42" />
               </div>
             </div>

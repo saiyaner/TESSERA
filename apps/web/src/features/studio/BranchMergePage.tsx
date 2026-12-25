@@ -22,7 +22,7 @@ export function BranchMergePage() {
     <div className="flex h-full flex-col overflow-hidden bg-[#111113]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242429] bg-[#161619] px-5 py-3">
         <div>
-          <div className="font-telemetry text-[11px] text-[#5C5C64] uppercase">
+          <div className="font-telemetry text-label text-[#9898A0] uppercase">
             Screen 05 &bull; Off-Transaction 3-Way Semantic Diff + `ERR_MERGE_HEAD_DRIFT` Guard
           </div>
           <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
@@ -58,7 +58,7 @@ export function BranchMergePage() {
       {/* Split 3D Viewport Comparison (`main` OURS vs `feat/active-diffuser-v2` THEIRS) */}
       <div className="grid h-[44%] min-h-[220px] grid-cols-1 divide-y divide-[#242429] border-b border-[#242429] md:grid-cols-2 md:divide-x md:divide-y-0">
         <div className="relative">
-          <div className="absolute top-2.5 left-2.5 z-10 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-2 py-1 font-telemetry text-[11px] text-[#EDEDEC]">
+          <div className="absolute top-2.5 left-2.5 z-10 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-2 py-1 font-telemetry text-label text-[#EDEDEC]">
             OURS &bull; target: main (snap-004)
           </div>
           <ViewportCanvas
@@ -70,7 +70,7 @@ export function BranchMergePage() {
           />
         </div>
         <div className="relative">
-          <div className="absolute top-2.5 left-2.5 z-10 rounded-[4px] border border-[#22D3EE]/40 bg-[#161619]/90 px-2 py-1 font-telemetry text-[11px] text-[#22D3EE]">
+          <div className="absolute top-2.5 left-2.5 z-10 rounded-[4px] border border-[#22D3EE]/40 bg-[#161619]/90 px-2 py-1 font-telemetry text-label text-[#22D3EE]">
             THEIRS &bull; source: feat/active-diffuser-v2 (snap-005)
           </div>
           <ViewportCanvas
@@ -95,16 +95,16 @@ export function BranchMergePage() {
                 className="grid grid-cols-1 items-center gap-3 px-4 py-3 hover:bg-[#1E1E22] lg:grid-cols-12"
               >
                 <div className="lg:col-span-4">
-                  <div className="font-telemetry text-[12px] text-[#EDEDEC]">{c.node_uuid_path}</div>
-                  <div className="font-telemetry text-[11px] text-[#FBBF24]">{c.property_kind}</div>
+                  <div className="font-telemetry text-label text-[#EDEDEC]">{c.node_uuid_path}</div>
+                  <div className="font-telemetry text-label text-[#FBBF24]">{c.property_kind}</div>
                 </div>
-                <div className="grid grid-cols-2 gap-2 font-telemetry text-[11px] lg:col-span-5">
+                <div className="grid grid-cols-2 gap-2 font-telemetry text-label lg:col-span-5">
                   <div className="rounded-[4px] border border-[#242429] bg-[#111113] p-2">
-                    <div className="text-[10px] text-[#5C5C64]">OURS (main)</div>
+                    <div className="text-caption text-[#9898A0]">OURS (main)</div>
                     <div className="truncate text-[#EDEDEC]">{JSON.stringify(c.target_value)}</div>
                   </div>
                   <div className="rounded-[4px] border border-[#242429] bg-[#111113] p-2">
-                    <div className="text-[10px] text-[#22D3EE]">THEIRS (source)</div>
+                    <div className="text-caption text-[#22D3EE]">THEIRS (source)</div>
                     <div className="truncate text-[#EDEDEC]">{JSON.stringify(c.source_value)}</div>
                   </div>
                 </div>

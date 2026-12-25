@@ -7,6 +7,7 @@ use crate::collab::locks::{
 };
 use crate::db::begin_tenant_tx;
 use crate::error::AppError;
+use crate::resilience::{BroadcastBackpressure, RetryConfig};
 use crate::AppState;
 use axum::extract::ws::{Message, WebSocket};
 use axum::extract::{Path, Query, State, WebSocketUpgrade};
@@ -81,6 +82,8 @@ pub struct BranchRoom {
     pub tx: broadcast::Sender<Vec<u8>>,
     pub rehydrated: OnceCell<()>,
     pub pubsub_started: OnceCell<()>,
+    /// Tracks broadcast channel backpressure (dropped frames due to full buffer).
+    pub backpressure: BroadcastBackpressure,
 }
 
 impl BranchRoom {
@@ -91,6 +94,7 @@ impl BranchRoom {
             tx,
             rehydrated: OnceCell::new(),
             pubsub_started: OnceCell::new(),
+            backpressure: BroadcastBackpressure::default(),
         }
     }
 
@@ -298,12 +302,24 @@ impl WsHub {
         })?;
 
         let room = self.get_or_create_room(branch_id);
-        let _ = room.tx.send(encoded.clone());
+        room.backpressure.record_attempt();
+        if room.tx.send(encoded.clone()).is_err() {
+            room.backpressure.record_dropped();
+            tracing::warn!(branch_id = %branch_id, "ephemeral frame dropped — broadcast buffer full");
+        }
 
-        let mut conn = self.redis.clone();
+        // Fan-out via Redis Pub/Sub with retry logic.
         let channel = format!("tessera:branch:{branch_id}:ephemeral");
         let enveloped = wrap_pubsub_envelope(self.instance_id, &encoded);
-        let _: i64 = conn.publish(channel, enveloped).await?;
+        let retry_config = RetryConfig::default();
+        let _: Result<i64, _> = retry_config
+            .execute_async(|| async {
+                let mut conn = self.redis.clone();
+                let n = redis::AsyncCommands::publish(&mut conn, &channel, &enveloped).await
+                    .map_err(|e| format!("redis publish failed: {e}"))?;
+                Ok::<i64, String>(n)
+            })
+            .await;
         Ok(())
     }
 
@@ -524,11 +540,24 @@ impl WsHub {
             false,
         ) {
             if let Ok(wire_bytes) = encode_frame(&broadcast_frame) {
-                let _ = room.tx.send(wire_bytes.clone());
-                let mut conn = self.redis.clone();
+                room.backpressure.record_attempt();
+                if room.tx.send(wire_bytes.clone()).is_err() {
+                    room.backpressure.record_dropped();
+                    tracing::warn!(branch_id = %branch_id, "durable frame dropped — broadcast buffer full");
+                }
+
+                // Fan-out via Redis Pub/Sub with retry.
                 let channel = format!("tessera:branch:{branch_id}:durable");
                 let enveloped = wrap_pubsub_envelope(self.instance_id, &wire_bytes);
-                let _: Result<i64, _> = conn.publish(channel, enveloped).await;
+                let retry_config = RetryConfig::default();
+                let _: Result<i64, _> = retry_config
+                    .execute_async(|| async {
+                        let mut conn = self.redis.clone();
+                        let n = redis::AsyncCommands::publish(&mut conn, &channel, &enveloped).await
+                            .map_err(|e| format!("redis publish failed: {e}"))?;
+                        Ok::<i64, String>(n)
+                    })
+                    .await;
             }
         }
 
@@ -659,6 +688,22 @@ impl WsHub {
                 update_bytes: bytes,
             })
             .collect())
+    }
+
+    /// Gracefully shuts down the WebSocket hub.
+    /// Logs all active branch rooms before dropping them.
+    pub async fn shutdown(&self) {
+        let room_count = self.rooms.len();
+        if room_count > 0 {
+            tracing::info!(room_count, "draining branch rooms");
+            for entry in self.rooms.iter() {
+                let branch_id = *entry.key();
+                tracing::info!(%branch_id, "branch room drained");
+            }
+        }
+        // DashMap entries are automatically dropped when Arc drops.
+        // Broadcast channels will be closed once all receivers drop.
+        tracing::info!("WsHub shutdown complete");
     }
 }
 

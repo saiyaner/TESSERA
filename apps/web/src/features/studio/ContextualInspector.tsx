@@ -114,7 +114,7 @@ function NumericScrubInput({
       <span
         onPointerDown={handlePointerDown}
         title={`Drag to scrub ${label}`}
-        className="w-5 shrink-0 cursor-ew-resize select-none text-center font-telemetry text-[10px] font-semibold"
+        className="w-6 shrink-0 cursor-ew-resize select-none py-2 text-center font-telemetry text-caption font-semibold"
         style={{ color: accent ?? "#9898A0" }}
       >
         {label}
@@ -128,7 +128,7 @@ function NumericScrubInput({
           if (Number.isFinite(parsed)) onChange(parsed);
         }}
         onBlur={() => onCommitEnd?.()}
-        className="w-full min-w-0 bg-transparent px-1 py-1 font-telemetry text-[11px] text-[#EDEDEC] outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+        className="w-full min-w-0 bg-transparent px-1.5 py-2 font-telemetry text-label text-[#EDEDEC] outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
       />
     </div>
   );
@@ -253,12 +253,12 @@ export function ContextualInspector({
   return (
     <div className="flex h-full flex-col bg-[#161619]">
       {/* Tab Bar */}
-      <div className="flex h-[34px] shrink-0 items-center justify-between border-b border-[#242429] px-1.5">
-        <div className="flex items-center gap-1">
+      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[#242429] px-3">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => setTab("design")}
-            className={`rounded-[4px] px-2.5 py-1 text-[11px] font-medium transition-colors ${
+            className={`rounded-[4px] px-3 py-1.5 text-label font-medium transition-colors ${
               tab === "design"
                 ? "bg-[#1E1E22] text-[#EDEDEC]"
                 : "text-[#9898A0] hover:text-[#EDEDEC]"
@@ -269,7 +269,7 @@ export function ContextualInspector({
           <button
             type="button"
             onClick={() => setTab("pins")}
-            className={`inline-flex items-center gap-1.5 rounded-[4px] px-2.5 py-1 text-[11px] font-medium transition-colors ${
+            className={`inline-flex items-center gap-2 rounded-[4px] px-3 py-1.5 text-label font-medium transition-colors ${
               tab === "pins"
                 ? "bg-[#1E1E22] text-[#EDEDEC]"
                 : "text-[#9898A0] hover:text-[#EDEDEC]"
@@ -277,7 +277,7 @@ export function ContextualInspector({
           >
             Pins &amp; Budget
             {openBlockers > 0 ? (
-              <span className="rounded-full bg-[#F87171]/20 px-1.5 py-0.2 font-telemetry text-[9px] text-[#F87171]">
+              <span className="rounded-full bg-[#F87171]/20 px-1.5 py-0.5 font-telemetry text-caption text-[#F87171]">
                 {openBlockers}
               </span>
             ) : null}
@@ -288,10 +288,11 @@ export function ContextualInspector({
           <button
             type="button"
             title="Collapse Inspector (])"
+            aria-label="Collapse inspector"
             onClick={toggleRightPanel}
-            className="flex h-5 w-5 items-center justify-center rounded-[3px] text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
+            className="flex h-8 w-8 items-center justify-center rounded-[4px] text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
           >
-            <PanelRightClose className="h-3.5 w-3.5" />
+            <PanelRightClose className="h-4 w-4" />
           </button>
         ) : null}
       </div>
@@ -303,45 +304,48 @@ export function ContextualInspector({
             {selectedNode ? (
               <>
                 {/* Node Header Actions */}
-                <div className="border-b border-[#242429] p-3">
-                  <div className="flex items-center justify-between gap-2">
+                <div className="border-b border-[#242429] p-4">
+                  <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="truncate font-telemetry text-[12px] font-medium text-[#EDEDEC]">
+                      <div className="truncate font-telemetry text-title font-medium text-[#EDEDEC]">
                         {selectedNode.name}
                       </div>
-                      <div className="font-telemetry text-[10px] uppercase text-[#5C5C64]">
+                      <div className="font-telemetry text-caption uppercase text-[#9898A0]">
                         {selectedNode.kind}
                       </div>
                     </div>
 
-                    <div className="flex shrink-0 items-center gap-1">
+                    <div className="flex shrink-0 items-center gap-1.5">
                       <button
                         type="button"
                         title={selectedNode.visible ? "Hide" : "Show"}
+                        aria-label={selectedNode.visible ? "Hide node" : "Show node"}
                         onClick={() => toggleNodeVisibility(selectedNode.id)}
-                        className="flex h-6 w-6 items-center justify-center rounded-[4px] border border-[#242429] bg-[#111113] text-[#9898A0] hover:text-[#EDEDEC]"
+                        className="flex h-8 w-8 items-center justify-center rounded-[4px] border border-[#242429] bg-[#111113] text-[#9898A0] hover:text-[#EDEDEC]"
                       >
                         {selectedNode.visible ? (
-                          <Eye className="h-3 w-3" />
+                          <Eye className="h-4 w-4" />
                         ) : (
-                          <EyeOff className="h-3 w-3" />
+                          <EyeOff className="h-4 w-4" />
                         )}
                       </button>
                       <button
                         type="button"
                         title="Duplicate (Shift+D)"
+                        aria-label="Duplicate selected node"
                         onClick={duplicateSelected}
-                        className="flex h-6 w-6 items-center justify-center rounded-[4px] border border-[#242429] bg-[#111113] text-[#9898A0] hover:text-[#EDEDEC]"
+                        className="flex h-8 w-8 items-center justify-center rounded-[4px] border border-[#242429] bg-[#111113] text-[#9898A0] hover:text-[#EDEDEC]"
                       >
-                        <Copy className="h-3 w-3" />
+                        <Copy className="h-4 w-4" />
                       </button>
                       <button
                         type="button"
                         title="Delete (Del)"
+                        aria-label="Delete selected node"
                         onClick={deleteSelected}
-                        className="flex h-6 w-6 items-center justify-center rounded-[4px] border border-[#242429] bg-[#111113] text-[#9898A0] hover:border-[#F87171] hover:text-[#F87171]"
+                        className="flex h-8 w-8 items-center justify-center rounded-[4px] border border-[#242429] bg-[#111113] text-[#9898A0] hover:border-[#F87171] hover:text-[#F87171]"
                       >
-                        <Trash2 className="h-3 w-3" />
+                        <Trash2 className="h-4 w-4" />
                       </button>
                     </div>
                   </div>
@@ -349,20 +353,20 @@ export function ContextualInspector({
                   <button
                     type="button"
                     onClick={() => toggleNodeLock(selectedNode.id)}
-                    className="mt-2 inline-flex w-full items-center justify-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 font-telemetry text-[10px] text-[#EDEDEC] transition-colors hover:border-[#F2542D]"
+                    className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-1.5 font-telemetry text-caption text-[#EDEDEC] transition-colors hover:border-[#F2542D]"
                   >
-                    <Lock className="h-2.5 w-2.5 text-[#F2542D]" />
+                    <Lock className="h-3 w-3 text-[#F2542D]" />
                     {selectedNode.lockedBy
                       ? `Locked (${selectedNode.lockedBy.displayName} • #${selectedNode.lockedBy.fencingToken})`
-                      : "Acquire Lock"}
+                      : "Acquire lock"}
                   </button>
                 </div>
 
                 {/* Transform Controls */}
                 <SectionHeader title="Transform" />
-                <div className="space-y-2 border-b border-[#242429] p-3">
+                <div className="space-y-3 border-b border-[#242429] p-4">
                   <div>
-                    <div className="mb-1 font-telemetry text-[10px] text-[#5C5C64]">Position (m)</div>
+                    <div className="mb-1 font-telemetry text-caption text-[#9898A0]">Position (m)</div>
                     <div className="grid grid-cols-3 gap-1.5">
                       <NumericScrubInput
                         label="X"
@@ -389,7 +393,7 @@ export function ContextualInspector({
                   </div>
 
                   <div>
-                    <div className="mb-1 font-telemetry text-[10px] text-[#5C5C64]">Rotation (°)</div>
+                    <div className="mb-1 font-telemetry text-caption text-[#9898A0]">Rotation (°)</div>
                     <div className="grid grid-cols-3 gap-1.5">
                       <NumericScrubInput
                         label="X"
@@ -422,7 +426,7 @@ export function ContextualInspector({
                   </div>
 
                   <div>
-                    <div className="mb-1 flex items-center justify-between font-telemetry text-[10px] text-[#5C5C64]">
+                    <div className="mb-1 flex items-center justify-between font-telemetry text-caption text-[#9898A0]">
                       <span>Scale</span>
                       <div className="flex items-center gap-1">
                         <button
@@ -430,7 +434,7 @@ export function ContextualInspector({
                           title={scaleLocked ? "Unlock uniform scale" : "Lock uniform scale"}
                           onClick={() => setScaleLocked((v) => !v)}
                           className={`rounded-[3px] p-0.5 ${
-                            scaleLocked ? "text-[#F2542D]" : "text-[#5C5C64] hover:text-[#EDEDEC]"
+                            scaleLocked ? "text-[#F2542D]" : "text-[#9898A0] hover:text-[#EDEDEC]"
                           }`}
                         >
                           {scaleLocked ? (
@@ -449,7 +453,7 @@ export function ContextualInspector({
                             next[8] = 1;
                             setNodeTransform(selectedNode.id, next);
                           }}
-                          className="rounded-[3px] p-0.5 text-[#5C5C64] hover:text-[#EDEDEC]"
+                          className="rounded-[3px] p-0.5 text-[#9898A0] hover:text-[#EDEDEC]"
                         >
                           <RotateCcw className="h-3 w-3" />
                         </button>
@@ -487,12 +491,12 @@ export function ContextualInspector({
                     <SectionHeader
                       title={`Geometry (${selectedNode.primitive.type})`}
                     />
-                    <div className="space-y-2 border-b border-[#242429] p-3">
+                    <div className="space-y-3 border-b border-[#242429] p-4">
                       {PRIMITIVE_PARAM_DEFS[selectedNode.primitive.type].map((def) => {
                         const val = selectedNode.primitive?.params[def.key] ?? def.min;
                         return (
                           <div key={def.key} className="space-y-1">
-                            <div className="flex items-center justify-between font-telemetry text-[10px]">
+                            <div className="flex items-center justify-between font-telemetry text-caption">
                               <span className="text-[#9898A0]">{def.label}</span>
                               <span className="text-[#EDEDEC]">{val.toFixed(2)}</span>
                             </div>
@@ -507,7 +511,7 @@ export function ContextualInspector({
                                   [def.key]: Number.parseFloat(e.target.value),
                                 })
                               }
-                              className="h-1 w-full cursor-pointer appearance-none rounded bg-[#242429] accent-[#F2542D]"
+                              className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-[#242429] accent-[#F2542D]"
                             />
                           </div>
                         );
@@ -520,28 +524,28 @@ export function ContextualInspector({
                 {selectedNode.kind === "primitive" || selectedNode.kind === "editable_mesh" ? (
                   <>
                     <SectionHeader
-                      title="Mesh Edit Mode"
-                      right={<Hexagon className="h-3.5 w-3.5 text-[#22D3EE]" />}
+                      title="Mesh Edit"
+                      right={<Hexagon className="h-4 w-4 text-[#22D3EE]" />}
                     />
-                    <div className="space-y-2.5 border-b border-[#242429] p-3">
+                    <div className="space-y-3 border-b border-[#242429] p-4">
                       <button
                         type="button"
                         onClick={onToggleEditMode}
-                        className={`w-full rounded-[4px] border px-2 py-1.5 font-telemetry text-[11px] font-medium transition-colors ${
+                        className={`w-full rounded-[4px] border px-3 py-2 font-telemetry text-label font-medium transition-colors ${
                           editorMode === "edit"
                             ? "border-[#F2542D] bg-[#F2542D] text-[#111113]"
                             : "border-[#242429] bg-[#111113] text-[#EDEDEC] hover:border-[#F2542D]"
                         }`}
                       >
                         {editorMode === "edit"
-                          ? "Exit Edit Mode (Tab)"
-                          : "Enter Edit Mode (Tab)"}
+                          ? "Exit edit mode (Tab)"
+                          : "Enter edit mode (Tab)"}
                       </button>
 
-                      <div className="grid grid-cols-3 gap-1">
+                      <div className="grid grid-cols-3 gap-1.5">
                         {(
                           [
-                            { id: "vertex", label: `Vert (${selectedVertexIds.length})` },
+                            { id: "vertex", label: `Vertex (${selectedVertexIds.length})` },
                             { id: "edge", label: `Edge (${selectedEdgeIds.length})` },
                             { id: "face", label: `Face (${selectedFaceIds.length})` },
                           ] as Array<{ id: EditSubMode; label: string }>
@@ -550,7 +554,7 @@ export function ContextualInspector({
                             key={m.id}
                             type="button"
                             onClick={() => setEditSubMode(m.id)}
-                            className={`rounded-[4px] border py-1 font-telemetry text-[10px] ${
+                            className={`rounded-[4px] border py-2 font-telemetry text-caption ${
                               editSubMode === m.id
                                 ? "border-[#22D3EE] bg-[#1E1E22] text-[#22D3EE]"
                                 : "border-[#242429] bg-[#111113] text-[#9898A0]"
@@ -561,9 +565,9 @@ export function ContextualInspector({
                         ))}
                       </div>
 
-                      <div className="space-y-1.5">
-                        <div className="flex items-center justify-between font-telemetry text-[10px]">
-                          <span className="text-[#9898A0]">Op Distance / Offset</span>
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between font-telemetry text-caption">
+                          <span className="text-[#9898A0]">Amount</span>
                           <span className="text-[#EDEDEC]">{editToolParam.toFixed(2)}</span>
                         </div>
                         <input
@@ -573,36 +577,36 @@ export function ContextualInspector({
                           step={0.02}
                           value={editToolParam}
                           onChange={(e) => setEditToolParam(Number.parseFloat(e.target.value))}
-                          className="h-1 w-full cursor-pointer appearance-none rounded bg-[#242429] accent-[#22D3EE]"
+                          className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-[#242429] accent-[#22D3EE]"
                         />
-                        <div className="grid grid-cols-3 gap-1">
+                        <div className="grid grid-cols-3 gap-1.5">
                           <button
                             type="button"
                             onClick={() => onExtrude?.(editToolParam)}
-                            className="rounded-[4px] border border-[#242429] bg-[#111113] py-1 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
+                            className="rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-2 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D]"
                           >
                             Extrude
                           </button>
                           <button
                             type="button"
                             onClick={() => onInset?.(Math.min(0.9, editToolParam), insetDepth)}
-                            className="rounded-[4px] border border-[#242429] bg-[#111113] py-1 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
+                            className="rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-2 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D]"
                           >
                             Inset
                           </button>
                           <button
                             type="button"
                             onClick={() => onBevel?.(Math.min(0.45, editToolParam))}
-                            className="rounded-[4px] border border-[#242429] bg-[#111113] py-1 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
+                            className="rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-2 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D]"
                           >
                             Bevel
                           </button>
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="font-telemetry text-[10px] text-[#9898A0]">
-                          Inset Depth
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="font-telemetry text-caption text-[#9898A0]">
+                          Inset depth
                         </span>
                         <input
                           type="number"
@@ -612,22 +616,22 @@ export function ContextualInspector({
                             const v = Number.parseFloat(e.target.value);
                             if (Number.isFinite(v)) setInsetDepth(v);
                           }}
-                          className="w-16 rounded-[3px] border border-[#242429] bg-[#111113] px-1.5 py-0.5 font-telemetry text-[10px] text-[#EDEDEC] outline-none"
+                          className="w-20 rounded-[3px] border border-[#242429] bg-[#111113] px-2 py-1.5 font-telemetry text-label text-[#EDEDEC] outline-none"
                         />
                       </div>
 
-                      <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center justify-between gap-2">
                         <select
                           aria-label="Subdivide Levels"
                           value={subdivLevels}
                           onChange={(e) => setSubdivLevels(Number(e.target.value))}
-                          className="rounded-[3px] border border-[#242429] bg-[#111113] px-1.5 py-1 font-telemetry text-[10px] text-[#EDEDEC]"
+                          className="rounded-[3px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
                         >
-                          <option value={1}>Lv 1</option>
-                          <option value={2}>Lv 2</option>
-                          <option value={3}>Lv 3</option>
+                          <option value={1}>Level 1</option>
+                          <option value={2}>Level 2</option>
+                          <option value={3}>Level 3</option>
                         </select>
-                        <label className="flex items-center gap-1 font-telemetry text-[10px] text-[#9898A0]">
+                        <label className="flex items-center gap-2 font-telemetry text-caption text-[#9898A0]">
                           <input
                             type="checkbox"
                             checked={subdivSmooth}
@@ -639,14 +643,14 @@ export function ContextualInspector({
                         <button
                           type="button"
                           onClick={() => onSubdivide?.(subdivLevels, subdivSmooth)}
-                          className="rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 font-telemetry text-[10px] text-[#22D3EE] hover:border-[#22D3EE]"
+                          className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-1.5 font-telemetry text-label text-[#22D3EE] hover:border-[#22D3EE]"
                         >
                           Subdivide
                         </button>
                       </div>
 
-                      <div className="space-y-1">
-                        <div className="grid grid-cols-3 gap-1">
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-3 gap-1.5">
                           {(["X", "Y", "Z"] as const).map((axis, idx) => (
                             <NumericScrubInput
                               key={axis}
@@ -664,18 +668,18 @@ export function ContextualInspector({
                         <button
                           type="button"
                           onClick={() => onMoveSelection?.(moveDelta)}
-                          className="w-full rounded-[4px] border border-[#242429] bg-[#111113] py-1 font-telemetry text-[10px] text-[#EDEDEC] hover:border-[#F2542D]"
+                          className="w-full rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D]"
                         >
-                          Move Selection
+                          Move selected
                         </button>
                       </div>
 
                       {selectedNode.meshOps && selectedNode.meshOps.length > 0 ? (
-                        <div className="space-y-1 rounded-[4px] border border-[#242429] bg-[#111113] p-2">
-                          <div className="font-telemetry text-[9px] uppercase text-[#5C5C64]">
-                            Mesh Ops ({selectedNode.meshOps.length})
+                        <div className="space-y-2 rounded-[4px] border border-[#242429] bg-[#111113] p-3">
+                          <div className="font-telemetry text-caption uppercase text-[#9898A0]">
+                            Mesh ops ({selectedNode.meshOps.length})
                           </div>
-                          <div className="max-h-24 space-y-0.5 overflow-y-auto font-telemetry text-[10px] text-[#9898A0]">
+                          <div className="max-h-28 space-y-1 overflow-y-auto font-telemetry text-caption text-[#9898A0]">
                             {selectedNode.meshOps.map((op, i) => (
                               <div key={i} className="truncate">
                                 #{i + 1} {op.op}
@@ -686,9 +690,9 @@ export function ContextualInspector({
                             <button
                               type="button"
                               onClick={() => resetNodeToPrimitive(selectedNode.id)}
-                              className="mt-1 w-full rounded-[3px] border border-[#F87171]/40 py-0.5 font-telemetry text-[10px] text-[#F87171] hover:bg-[#F87171]/10"
+                              className="mt-1 w-full rounded-[3px] border border-[#F87171]/40 py-1.5 font-telemetry text-caption text-[#F87171] hover:bg-[#F87171]/10"
                             >
-                              Reset to Primitive
+                              Reset to primitive
                             </button>
                           ) : null}
                         </div>
@@ -701,23 +705,23 @@ export function ContextualInspector({
                 {selectedNode.kind === "csg" && selectedNode.csg ? (
                   <>
                     <SectionHeader title="Boolean CSG" />
-                    <div className="border-b border-[#242429] p-3">
-                      <div className="grid grid-cols-3 gap-1">
+                    <div className="border-b border-[#242429] p-4">
+                      <div className="grid grid-cols-3 gap-1.5">
                         {(["union", "subtract", "intersect"] as CsgSpec["op"][]).map((op) => (
                           <div
                             key={op}
-                            className={`rounded-[4px] border px-2 py-1 text-center font-telemetry text-[10px] capitalize ${
+                            className={`rounded-[4px] border px-2 py-1.5 text-center font-telemetry text-caption capitalize ${
                               selectedNode.csg?.op === op
                                 ? "border-[#22D3EE] bg-[#1E1E22] text-[#22D3EE]"
-                                : "border-[#242429] bg-[#111113] text-[#5C5C64]"
+                                : "border-[#242429] bg-[#111113] text-[#9898A0]"
                             }`}
                           >
                             {op}
                           </div>
                         ))}
                       </div>
-                      <p className="mt-2 text-[10px] text-[#5C5C64]">
-                        Operands: {selectedNode.csg.childOrder.length} child meshes (select to show wireframe ghosts).
+                      <p className="mt-2.5 text-caption text-[#9898A0]">
+                        {selectedNode.csg.childOrder.length} operands
                       </p>
                     </div>
                   </>
@@ -728,9 +732,9 @@ export function ContextualInspector({
                   selectedNode.kind === "csg" ||
                   selectedNode.material !== null) ? (
                   <>
-                    <SectionHeader title="PBR Material" />
-                    <div className="space-y-2.5 border-b border-[#242429] p-3">
-                      <div className="grid grid-cols-4 gap-1.5">
+                    <SectionHeader title="Material" />
+                    <div className="space-y-3 border-b border-[#242429] p-4">
+                      <div className="grid grid-cols-4 gap-2">
                         {MATERIAL_PRESETS.map((preset) => {
                           const active = selectedNode.material?.preset === preset.id;
                           return (
@@ -739,18 +743,18 @@ export function ContextualInspector({
                               type="button"
                               title={preset.label}
                               onClick={() => updateNodeMaterial(selectedNode.id, preset.spec)}
-                              className={`flex flex-col items-center gap-1 rounded-[4px] border p-1 transition-colors ${
+                              className={`flex flex-col items-center gap-1.5 rounded-[4px] border p-1.5 transition-colors ${
                                 active
                                   ? "border-[#F2542D] bg-[#1E1E22]"
                                   : "border-[#242429] bg-[#111113] hover:border-[#5C5C64]"
                               }`}
                             >
                               <span
-                                className="h-4 w-full rounded-[2px] border border-white/10"
+                                className="h-6 w-full rounded-[2px] border border-white/10"
                                 style={{ backgroundColor: preset.swatch }}
                               />
-                              <span className="w-full truncate text-center font-telemetry text-[8px] text-[#9898A0]">
-                                {preset.label.split(" ")[0]}
+                              <span className="w-full truncate text-center font-telemetry text-caption text-[#9898A0]">
+                                {preset.label}
                               </span>
                             </button>
                           );
@@ -758,7 +762,7 @@ export function ContextualInspector({
                       </div>
 
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-telemetry text-[10px] text-[#9898A0]">Base Color</span>
+                        <span className="font-telemetry text-label text-[#9898A0]">Base Color</span>
                         <input
                           type="color"
                           value={selectedNode.material?.color ?? "#B4B4BC"}
@@ -768,7 +772,7 @@ export function ContextualInspector({
                               preset: "custom",
                             })
                           }
-                          className="h-6 w-12 cursor-pointer rounded-[3px] border border-[#242429] bg-transparent"
+                          className="h-7 w-14 cursor-pointer rounded-[3px] border border-[#242429] bg-transparent"
                         />
                       </div>
 
@@ -790,8 +794,8 @@ export function ContextualInspector({
                                 ? (selectedNode.material?.emissiveIntensity ?? 0)
                                 : (selectedNode.material?.[slider.key] ?? 0.5);
                         return (
-                          <div key={slider.key} className="space-y-0.5">
-                            <div className="flex justify-between font-telemetry text-[10px]">
+                          <div key={slider.key} className="space-y-1.5">
+                            <div className="flex justify-between font-telemetry text-caption">
                               <span className="text-[#9898A0]">{slider.label}</span>
                               <span className="text-[#EDEDEC]">{val.toFixed(2)}</span>
                             </div>
@@ -806,7 +810,7 @@ export function ContextualInspector({
                                   [slider.key]: Number.parseFloat(e.target.value),
                                 })
                               }
-                              className="h-1 w-full cursor-pointer appearance-none rounded bg-[#242429] accent-[#F2542D]"
+                              className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-[#242429] accent-[#F2542D]"
                             />
                           </div>
                         );
@@ -818,9 +822,9 @@ export function ContextualInspector({
                 {/* Light Node Controls */}
                 {selectedNode.kind === "light" && selectedNode.lighting ? (
                   <>
-                    <SectionHeader title="Light Properties" />
-                    <div className="space-y-2 border-b border-[#242429] p-3">
-                      <div className="grid grid-cols-3 gap-1">
+                    <SectionHeader title="Light" />
+                    <div className="space-y-3 border-b border-[#242429] p-4">
+                      <div className="grid grid-cols-3 gap-1.5">
                         {(["point", "spot", "directional"] as LightSpec["lightType"][]).map(
                           (lt) => (
                             <button
@@ -829,7 +833,7 @@ export function ContextualInspector({
                               onClick={() =>
                                 updateNodeLighting(selectedNode.id, { lightType: lt })
                               }
-                              className={`rounded-[4px] border px-2 py-1 font-telemetry text-[10px] capitalize ${
+                              className={`rounded-[4px] border px-3 py-1.5 font-telemetry text-label capitalize ${
                                 selectedNode.lighting?.lightType === lt
                                   ? "border-[#F2542D] bg-[#1E1E22] text-[#EDEDEC]"
                                   : "border-[#242429] bg-[#111113] text-[#9898A0]"
@@ -842,19 +846,19 @@ export function ContextualInspector({
                       </div>
 
                       <div className="flex items-center justify-between">
-                        <span className="font-telemetry text-[10px] text-[#9898A0]">Color</span>
+                        <span className="font-telemetry text-label text-[#9898A0]">Color</span>
                         <input
                           type="color"
                           value={selectedNode.lighting.color}
                           onChange={(e) =>
                             updateNodeLighting(selectedNode.id, { color: e.target.value })
                           }
-                          className="h-6 w-12 cursor-pointer rounded-[3px] border border-[#242429] bg-transparent"
+                          className="h-7 w-14 cursor-pointer rounded-[3px] border border-[#242429] bg-transparent"
                         />
                       </div>
 
-                      <div className="space-y-0.5">
-                        <div className="flex justify-between font-telemetry text-[10px]">
+                      <div className="space-y-1.5">
+                        <div className="flex justify-between font-telemetry text-caption">
                           <span className="text-[#9898A0]">Intensity</span>
                           <span className="text-[#EDEDEC]">
                             {selectedNode.lighting.intensity.toFixed(1)}
@@ -871,12 +875,12 @@ export function ContextualInspector({
                               intensity: Number.parseFloat(e.target.value),
                             })
                           }
-                          className="h-1 w-full cursor-pointer appearance-none rounded bg-[#242429] accent-[#FBBF24]"
+                          className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-[#242429] accent-[#FBBF24]"
                         />
                       </div>
 
-                      <label className="flex cursor-pointer items-center justify-between font-telemetry text-[10px] text-[#9898A0]">
-                        <span>Cast Shadow</span>
+                      <label className="flex cursor-pointer items-center justify-between font-telemetry text-caption text-[#9898A0]">
+                        <span>Cast shadow</span>
                         <input
                           type="checkbox"
                           checked={Boolean(selectedNode.lighting.castShadow)}
@@ -891,15 +895,15 @@ export function ContextualInspector({
                 ) : null}
               </>
             ) : (
-              <div className="border-b border-[#242429] px-3 py-6 text-center text-[11px] text-[#5C5C64]">
-                Pilih objek di viewport atau outliner untuk mengedit properti.
+              <div className="border-b border-[#242429] px-4 py-10 text-center text-label text-[#9898A0]">
+                Pilih objek untuk mengedit properti.
               </div>
             )}
 
             {/* Studio Environment & Snap */}
-            <SectionHeader title="Studio Environment" />
-            <div className="space-y-2.5 p-3">
-              <div className="grid grid-cols-2 gap-1.5">
+            <SectionHeader title="Environment" />
+            <div className="space-y-3 p-4">
+              <div className="grid grid-cols-2 gap-2">
                 {(
                   [
                     { id: "studio_softbox", label: "Softbox" },
@@ -912,7 +916,7 @@ export function ContextualInspector({
                     key={preset.id}
                     type="button"
                     onClick={() => setEnvironment({ preset: preset.id })}
-                    className={`rounded-[4px] border px-2 py-1 font-telemetry text-[10px] transition-colors ${
+                    className={`rounded-[4px] border px-3 py-1.5 font-telemetry text-label transition-colors ${
                       environment.preset === preset.id
                         ? "border-[#F2542D] bg-[#1E1E22] text-[#EDEDEC]"
                         : "border-[#242429] bg-[#111113] text-[#9898A0] hover:text-[#EDEDEC]"
@@ -923,8 +927,8 @@ export function ContextualInspector({
                 ))}
               </div>
 
-              <div className="space-y-0.5">
-                <div className="flex justify-between font-telemetry text-[10px]">
+              <div className="space-y-1.5">
+                <div className="flex justify-between font-telemetry text-caption">
                   <span className="text-[#9898A0]">Exposure</span>
                   <span className="text-[#EDEDEC]">{environment.exposure.toFixed(2)}</span>
                 </div>
@@ -937,12 +941,12 @@ export function ContextualInspector({
                   onChange={(e) =>
                     setEnvironment({ exposure: Number.parseFloat(e.target.value) })
                   }
-                  className="h-1 w-full cursor-pointer appearance-none rounded bg-[#242429] accent-[#F2542D]"
+                  className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-[#242429] accent-[#F2542D]"
                 />
               </div>
 
-              <label className="flex cursor-pointer items-center justify-between font-telemetry text-[10px] text-[#9898A0]">
-                <span>Show Ground Grid</span>
+              <label className="flex cursor-pointer items-center justify-between font-telemetry text-caption text-[#9898A0]">
+                <span>Ground grid</span>
                 <input
                   type="checkbox"
                   checked={environment.gridVisible}
@@ -953,7 +957,7 @@ export function ContextualInspector({
 
               <div className="grid grid-cols-2 gap-1.5 pt-1">
                 <div>
-                  <div className="mb-1 font-telemetry text-[9px] text-[#5C5C64]">Grid Snap (m)</div>
+                  <div className="mb-1 font-telemetry text-caption text-[#9898A0]">Grid snap</div>
                   <NumericScrubInput
                     label="m"
                     step={0.05}
@@ -963,7 +967,7 @@ export function ContextualInspector({
                   />
                 </div>
                 <div>
-                  <div className="mb-1 font-telemetry text-[9px] text-[#5C5C64]">Angle Snap (°)</div>
+                  <div className="mb-1 font-telemetry text-caption text-[#9898A0]">Angle snap</div>
                   <NumericScrubInput
                     label="°"
                     step={1}
@@ -978,12 +982,12 @@ export function ContextualInspector({
         ) : (
           <div>
             <SectionHeader
-              title="Technical Budget"
+              title="Budget"
               right={
                 <button
                   type="button"
                   onClick={triggerHotSwap}
-                  className="font-telemetry text-[10px] text-[#34D399] hover:underline"
+                  className="font-telemetry text-caption text-[#34D399] hover:underline"
                 >
                   {assetStreamStage === "MESHOPT_KTX2_HOTSWAPPED" ? "MESHOPT/KTX2" : "Hot-Swap"}
                 </button>
@@ -1024,7 +1028,7 @@ export function ContextualInspector({
                 <button
                   type="button"
                   onClick={() => dropPin("Surface normal inspection", "MINOR")}
-                  className="font-telemetry text-[10px] text-[#F2542D] hover:underline"
+                  className="font-telemetry text-caption text-[#F2542D] hover:underline"
                 >
                   + Drop Pin
                 </button>
@@ -1037,12 +1041,12 @@ export function ContextualInspector({
                   <div
                     key={pin.id}
                     onClick={() => setActivePinId(pin.id)}
-                    className={`cursor-pointer px-3 py-2.5 transition-colors ${
+                    className={`cursor-pointer px-4 py-3.5 transition-colors ${
                       active ? "bg-[#1E1E22]" : "hover:bg-[#1E1E22]"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-telemetry text-[11px] text-[#EDEDEC]">
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="font-telemetry text-label text-[#EDEDEC]">
                         #{String(pin.pin_number).padStart(2, "0")} {pin.title}
                       </span>
                       <StatusDot
@@ -1056,7 +1060,7 @@ export function ContextualInspector({
                         label={pin.status === "RESOLVED" ? "RESOLVED" : pin.severity}
                       />
                     </div>
-                    <p className="mt-1 text-[11px] text-[#9898A0]">{pin.body}</p>
+                    <p className="mt-2 text-label text-[#9898A0]">{pin.body}</p>
                     {pin.status !== "RESOLVED" ? (
                       <button
                         type="button"
@@ -1064,7 +1068,7 @@ export function ContextualInspector({
                           e.stopPropagation();
                           resolvePin(pin.id, "RESOLVED");
                         }}
-                        className="mt-1.5 font-telemetry text-[10px] text-[#34D399] hover:underline"
+                        className="mt-2 font-telemetry text-caption text-[#34D399] hover:underline"
                       >
                         Mark Resolved
                       </button>

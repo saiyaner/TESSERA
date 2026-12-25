@@ -60,7 +60,7 @@ export function ReleaseSignOffPage() {
       <div className="lg:col-span-7">
         <div className="flex items-center justify-between border-b border-[#242429] bg-[#161619] px-5 py-3">
           <div>
-            <div className="font-telemetry text-[11px] text-[#5C5C64] uppercase">
+            <div className="font-telemetry text-label text-[#9898A0] uppercase">
               Screen 13 &bull; Production Governance
             </div>
             <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
@@ -78,12 +78,12 @@ export function ReleaseSignOffPage() {
             <div key={g.gate_number} className="flex items-start justify-between gap-4 px-5 py-3.5 hover:bg-[#1E1E22]">
               <div>
                 <div className="flex items-center gap-2">
-                  <span className="font-telemetry text-[11px] text-[#5C5C64]">
+                  <span className="font-telemetry text-label text-[#9898A0]">
                     GATE 0{g.gate_number}
                   </span>
-                  <span className="text-[13px] font-medium text-[#EDEDEC]">{g.gate_key}</span>
+                  <span className="text-body font-medium text-[#EDEDEC]">{g.gate_key}</span>
                 </div>
-                <div className="mt-1 font-telemetry text-[11px] text-[#9898A0]">{g.detail}</div>
+                <div className="mt-1 font-telemetry text-label text-[#9898A0]">{g.detail}</div>
               </div>
               <StatusDot tone={g.passed ? "sage" : "crimson"} label={g.passed ? "PASSED" : "BLOCKED"} />
             </div>
@@ -108,7 +108,7 @@ export function ReleaseSignOffPage() {
             right={<ShieldAlert className="h-3.5 w-3.5 text-[#FBBF24]" />}
           />
           <div className="mt-3 space-y-3">
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Override Tolerance (% above max_poly_budget, max 25%)
               <input
                 type="number"
@@ -116,23 +116,23 @@ export function ReleaseSignOffPage() {
                 max={35}
                 value={overridePct}
                 onChange={(e) => setOverridePct(Number(e.target.value))}
-                className="w-32 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-[12px] text-[#EDEDEC]"
+                className="w-32 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
               />
             </label>
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Written Audit Justification (&gt;= 20 characters required)
               <textarea
                 rows={3}
                 value={overrideReason}
                 onChange={(e) => setOverrideReason(e.target.value)}
-                className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 text-[12px] text-[#EDEDEC]"
+                className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 text-label text-[#EDEDEC]"
               />
             </label>
             <GhostButton onClick={handleOverride}>Apply Bounded Override</GhostButton>
             {overrideErr ? (
-              <div className="font-telemetry text-[11px] text-[#F87171]">{overrideErr}</div>
+              <div className="font-telemetry text-label text-[#F87171]">{overrideErr}</div>
             ) : budgetOverridePct ? (
-              <div className="font-telemetry text-[11px] text-[#FBBF24]">
+              <div className="font-telemetry text-label text-[#FBBF24]">
                 Active Override: +{budgetOverridePct}% — &ldquo;{budgetOverrideReason}&rdquo;
               </div>
             ) : null}
@@ -144,11 +144,11 @@ export function ReleaseSignOffPage() {
             title="10-Step Atomic Release Lock"
             right={<Lock className="h-3.5 w-3.5 text-[#F2542D]" />}
           />
-          <p className="mt-3 text-[12px] text-[#9898A0]">
+          <p className="mt-3 text-label text-[#9898A0]">
             Signing locks <span className="font-telemetry text-[#EDEDEC]">{branchName}</span> (`is_release_locked = TRUE`), sealing all 8 write paths and writing `RELEASE_LOCK` snapshot + cryptographic audit log in one transaction.
           </p>
           <div className="mt-3 space-y-3">
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Live 6-Digit TOTP MFA Code
               <input
                 maxLength={6}
@@ -174,7 +174,7 @@ export function ReleaseSignOffPage() {
             </PrimaryButton>
             {signoffMsg ? (
               <div
-                className={`font-telemetry text-[11px] ${
+                className={`font-telemetry text-label ${
                   isLocked ? "text-[#34D399]" : "text-[#F87171]"
                 }`}
               >

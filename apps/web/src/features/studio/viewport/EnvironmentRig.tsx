@@ -2,6 +2,7 @@ import { useThree } from "@react-three/fiber";
 import { useEffect, useMemo } from "react";
 import * as THREE from "three";
 import type { SceneEnvironmentData } from "../../../sync/yjsSceneBinding";
+import { FloorReflection } from "./FloorReflection";
 
 interface EnvPresetConfig {
   bg: string;
@@ -132,7 +133,111 @@ const ENV_PRESETS: Record<SceneEnvironmentData["preset"], EnvPresetConfig> = {
   },
 };
 
-function buildStudioLightformerScene(preset: SceneEnvironmentData["preset"]): {
+/**
+ * Cached soft radial falloff luminance map for studio softbox lightformers.
+ * Real photographic softboxes have a bright core that fades smoothly to their
+ * housing edges — flat colored quads produce hard-edged "sticker" reflections
+ * on metal and clearcoat. This texture is multiplied by the HDR panel color.
+ */
+let softboxGradientTex: THREE.CanvasTexture | null = null;
+let softboxGradientAttempted = false;
+
+function getSoftboxGradientTexture(): THREE.CanvasTexture | null {
+  if (softboxGradientTex) return softboxGradientTex;
+  if (softboxGradientAttempted || typeof document === "undefined") {
+    softboxGradientAttempted = true;
+    return null;
+  }
+  softboxGradientAttempted = true;
+  const size = 128;
+  const canvas = document.createElement("canvas");
+  canvas.width = size;
+  canvas.height = size;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const g = ctx.createRadialGradient(size / 2, size / 2, 0, size / 2, size / 2, size / 2);
+  g.addColorStop(0, "rgb(255,255,255)");
+  g.addColorStop(0.42, "rgb(214,214,214)");
+  g.addColorStop(0.72, "rgb(104,104,104)");
+  g.addColorStop(0.9, "rgb(28,28,28)");
+  g.addColorStop(1, "rgb(0,0,0)");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, size, size);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  // Luminance falloff is linear data, not sRGB-encoded.
+  tex.colorSpace = THREE.NoColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.needsUpdate = true;
+  softboxGradientTex = tex;
+  return tex;
+}
+
+/** Tests can clear the cached gradient texture between environments. */
+export function disposeEnvironmentGradientTextures(): void {
+  if (softboxGradientTex) {
+    softboxGradientTex.dispose();
+    softboxGradientTex = null;
+  }
+  softboxGradientAttempted = false;
+}
+
+function hexToRgbTuple(hex: string): [number, number, number] {
+  const c = new THREE.Color(hex);
+  return [c.r, c.g, c.b];
+}
+
+function mixRgbTuple(
+  a: [number, number, number],
+  b: [number, number, number],
+  t: number
+): [number, number, number] {
+  return [
+    a[0] + (b[0] - a[0]) * t,
+    a[1] + (b[1] - a[1]) * t,
+    a[2] + (b[2] - a[2]) * t,
+  ];
+}
+
+/**
+ * Vertical gradient studio wall dome: brighter bounce near the horizon,
+ * dim at zenith, slightly lifted floor bounce below. Approximates the smooth
+ * continuous gradient of a real photo-studio HDRI rather than a flat color.
+ */
+function buildDomeGradientTexture(cfg: EnvPresetConfig): THREE.CanvasTexture | null {
+  if (typeof document === "undefined") return null;
+  const w = 4;
+  const h = 256;
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return null;
+
+  const zenith = hexToRgbTuple(cfg.domeBg);
+  const horizon = hexToRgbTuple(cfg.gridMajor);
+  const bounce = hexToRgbTuple(cfg.floorInner);
+  // Canvas top row maps to UV.y=1 (north pole / zenith) with flipY=true.
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0.0, `rgb(${zenith.map((x) => Math.round(x * 255)).join(",")})`);
+  grad.addColorStop(0.42, `rgb(${mixRgbTuple(zenith, horizon, 0.35).map((x) => Math.round(x * 255)).join(",")})`);
+  grad.addColorStop(0.56, `rgb(${mixRgbTuple(zenith, horizon, 0.85).map((x) => Math.round(x * 255)).join(",")})`);
+  grad.addColorStop(0.68, `rgb(${mixRgbTuple(horizon, bounce, 0.55).map((x) => Math.round(x * 255)).join(",")})`);
+  grad.addColorStop(1.0, `rgb(${bounce.map((x) => Math.round(x * 255)).join(",")})`);
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+export function buildStudioLightformerScene(preset: SceneEnvironmentData["preset"]): {
   scene: THREE.Scene;
   dispose: () => void;
 } {
@@ -145,6 +250,8 @@ function buildStudioLightformerScene(preset: SceneEnvironmentData["preset"]): {
     return item;
   };
 
+  const softboxTex = getSoftboxGradientTexture();
+
   const makePanel = (
     w: number,
     h: number,
@@ -152,7 +259,13 @@ function buildStudioLightformerScene(preset: SceneEnvironmentData["preset"]): {
     rgb: [number, number, number]
   ) => {
     const geom = track(new THREE.PlaneGeometry(w, h));
-    const mat = track(new THREE.MeshBasicMaterial({ side: THREE.DoubleSide }));
+    // Soft gradient falloff + HDR (values > 1) panel color → photographic softbox.
+    const mat = track(
+      new THREE.MeshBasicMaterial({
+        side: THREE.DoubleSide,
+        map: softboxTex ?? undefined,
+      })
+    );
     mat.color.setRGB(rgb[0], rgb[1], rgb[2]);
     const mesh = new THREE.Mesh(geom, mat);
     mesh.position.set(pos[0], pos[1], pos[2]);
@@ -160,14 +273,20 @@ function buildStudioLightformerScene(preset: SceneEnvironmentData["preset"]): {
     envScene.add(mesh);
   };
 
-  // Matte dark studio dome creates strong dark/bright reflection contrast on metals & clearcoat
-  const domeGeom = track(new THREE.SphereGeometry(24, 24, 16));
+  // Matte dark studio dome with soft vertical studio-wall gradient
+  const domeGeom = track(new THREE.SphereGeometry(24, 32, 24));
+  const domeTex = buildDomeGradientTexture(cfg);
   const domeMat = track(
-    new THREE.MeshBasicMaterial({ color: cfg.domeBg, side: THREE.BackSide })
+    new THREE.MeshBasicMaterial({
+      color: domeTex ? "#ffffff" : cfg.domeBg,
+      map: domeTex ?? undefined,
+      side: THREE.BackSide,
+    })
   );
+  if (domeTex) track(domeTex);
   envScene.add(new THREE.Mesh(domeGeom, domeMat));
 
-  // Overhead automotive linear softbox
+  // Overhead automotive linear softbox + secondary fill strip
   makePanel(15, 2.8, [0, 9.5, -0.5], cfg.softboxTop);
   makePanel(12, 1.2, [0, 9.0, 3.8], [
     cfg.softboxTop[0] * 0.65,
@@ -185,6 +304,18 @@ function buildStudioLightformerScene(preset: SceneEnvironmentData["preset"]): {
     cfg.softboxHorizon[0] * 0.45,
     cfg.softboxHorizon[1] * 0.45,
     cfg.softboxHorizon[2] * 0.45,
+  ]);
+
+  // Subtle kicker cards: break up flat reflections with low-intensity bounce cards.
+  makePanel(5.0, 3.4, [8.4, 5.2, 6.6], [
+    cfg.softboxLeft[0] * 0.3,
+    cfg.softboxLeft[1] * 0.3,
+    cfg.softboxLeft[2] * 0.3,
+  ]);
+  makePanel(4.2, 5.0, [-4.6, 1.8, -8.2], [
+    cfg.softboxRight[0] * 0.28,
+    cfg.softboxRight[1] * 0.28,
+    cfg.softboxRight[2] * 0.28,
   ]);
 
   return {
@@ -227,7 +358,9 @@ export function acquireRoomEnvironmentPmrem(
 
   const pmrem = new THREE.PMREMGenerator(gl);
   const { scene: lightformerScene, dispose } = buildStudioLightformerScene(preset);
-  const target = pmrem.fromScene(lightformerScene, 0.03);
+  // Softboxes now carry gradient falloff, so only minimal PMREM blur is needed
+  // for crisp yet smooth photographic reflections.
+  const target = pmrem.fromScene(lightformerScene, 0.025);
   dispose();
   pmrem.dispose();
 
@@ -363,11 +496,14 @@ export function EnvironmentRig({
     const renderTarget = acquireRoomEnvironmentPmrem(gl, environment.preset);
     const prevEnv = scene.environment;
     scene.environment = renderTarget.texture;
+    // Rotate env so the key softbox sits camera-left like a real studio shot.
+    scene.environmentRotation = new THREE.Euler(0, 0.65, 0);
     invalidate();
 
     return () => {
       if (scene.environment === renderTarget.texture) {
         scene.environment = prevEnv;
+        scene.environmentRotation = new THREE.Euler();
       }
       releaseRoomEnvironmentPmrem(gl, environment.preset);
     };
@@ -447,7 +583,7 @@ export function EnvironmentRig({
         intensity={cfg.keyIntensity}
         color={cfg.keyColor}
         castShadow
-        shadow-mapSize={[1024, 1024]}
+        shadow-mapSize={[2048, 2048]}
         shadow-camera-near={0.5}
         shadow-camera-far={28}
         shadow-camera-left={-6}
@@ -474,10 +610,13 @@ export function EnvironmentRig({
         rotation={[-Math.PI / 2, 0, 0]}
         position={[0, -0.722, 0]}
         material={backdropMaterial}
-        userData={{ isStudioHelper: true }}
+        userData={{ isStudioHelper: true, keepInProbe: true }}
       >
         <circleGeometry args={[20, 48]} />
       </mesh>
+
+      {/* Blurred planar floor reflection (polished studio floor, Blender-like contact reflection) */}
+      <FloorReflection opacity={Math.min(0.42, cfg.shadowOpacity * 0.65)} />
 
       {/* Real ground shadow catcher anchoring objects to the studio floor */}
       <mesh

@@ -261,6 +261,9 @@ export interface CompletedPartEtag {
     etag: string;
 }
 
+/**
+ * Completes a multipart upload session (all part etags submitted).
+ */
 export interface CompleteUploadRequest {
     parts: CompletedPartEtag[];
 }

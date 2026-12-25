@@ -95,7 +95,7 @@ export function DashboardShell({
 
   const renderNavGroup = (title: string, items: NavItem[]) => (
     <div className="border-b border-[#242429] py-2">
-      <div className="px-3 py-1 font-telemetry text-[10px] tracking-[0.06em] text-[#5C5C64] uppercase">
+      <div className="px-4 py-2 font-telemetry text-caption tracking-[0.06em] text-[#9898A0] uppercase">
         {title}
       </div>
       {items.map((item) => {
@@ -109,13 +109,13 @@ export function DashboardShell({
               navigateTo(item.path);
               setSidebarOpen(false);
             }}
-            className={`flex h-[34px] w-full items-center gap-2.5 px-3 text-left text-[12px] transition-colors ${
+            className={`flex h-10 w-full items-center gap-3 px-4 text-left text-label transition-colors ${
               active
                 ? "border-l-2 border-l-[#F2542D] bg-[#1E1E22] font-medium text-[#EDEDEC]"
                 : "text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
             }`}
           >
-            <Icon className={`h-3.5 w-3.5 shrink-0 ${active ? "text-[#F2542D]" : "text-[#5C5C64]"}`} />
+            <Icon className={`h-4 w-4 shrink-0 ${active ? "text-[#F2542D]" : "text-[#9898A0]"}`} />
             <span className="truncate">{item.label}</span>
           </button>
         );
@@ -135,24 +135,24 @@ export function DashboardShell({
 
       {/* Figma-Style Left Workspace Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 flex w-[248px] shrink-0 flex-col border-r border-[#242429] bg-[#161619] transition-transform md:static md:translate-x-0 ${
+        className={`fixed inset-y-0 left-0 z-40 flex w-[268px] shrink-0 flex-col border-r border-[#242429] bg-[#161619] transition-transform md:static md:translate-x-0 ${
           sidebarOpen ? "translate-x-0" : "-translate-x-full"
         }`}
       >
         {/* User Account Header */}
-        <div className="flex items-center justify-between border-b border-[#242429] px-3 py-3">
+        <div className="flex items-center justify-between border-b border-[#242429] px-4 py-3.5">
           <div className="flex min-w-0 items-center gap-2.5">
             <span
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[4px] font-telemetry text-[11px] font-semibold text-[#111113]"
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[4px] font-telemetry text-caption font-semibold text-[#111113]"
               style={{ backgroundColor: currentUser?.avatarColor ?? "#F2542D" }}
             >
               {currentUser?.initials ?? "TS"}
             </span>
             <div className="min-w-0">
-              <div className="truncate text-[13px] font-semibold text-[#EDEDEC]">
+              <div className="truncate text-label font-semibold text-[#EDEDEC]">
                 {currentUser?.displayName ?? "Studio User"}
               </div>
-              <div className="truncate font-telemetry text-[10px] text-[#5C5C64]">
+              <div className="truncate font-telemetry text-caption text-[#9898A0]">
                 {currentUser?.email ?? "user@tessera.studio"}
               </div>
             </div>
@@ -168,15 +168,15 @@ export function DashboardShell({
         </div>
 
         {/* Organization Tenant Switcher */}
-        <div className="border-b border-[#242429] px-3 py-2.5">
-          <label className="block font-telemetry text-[10px] tracking-[0.06em] text-[#5C5C64] uppercase">
+        <div className="border-b border-[#242429] px-4 py-3">
+          <label className="block font-telemetry text-caption tracking-[0.06em] text-[#9898A0] uppercase">
             Active Organization
           </label>
           <select
             aria-label="Active Organization"
             value={activeOrgId}
             onChange={(e) => setActiveOrg(e.target.value)}
-            className="mt-1 w-full rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1.5 text-[12px] text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+            className="mt-1.5 w-full rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-2 text-label text-[#EDEDEC] outline-none focus:border-[#F2542D]"
           >
             {organizations.map((org) => (
               <option key={org.id} value={org.id}>
@@ -194,25 +194,25 @@ export function DashboardShell({
         </nav>
 
         {/* Bottom Storage Quota & Sign Out */}
-        <div className="border-t border-[#242429] p-3">
-          <div className="flex items-center justify-between font-telemetry text-[10px] text-[#9898A0]">
+        <div className="border-t border-[#242429] p-4">
+          <div className="flex items-center justify-between font-telemetry text-caption text-[#9898A0]">
             <span className="inline-flex items-center gap-1">
-              <HardDrive className="h-3 w-3 text-[#5C5C64]" />
+              <HardDrive className="h-3 w-3 text-[#9898A0]" />
               S3 Quota
             </span>
             <span className="text-[#EDEDEC]">
               {usedGb}/{quotaGb} GB ({quotaPct}%)
             </span>
           </div>
-          <div className="mt-1.5 h-[2px] w-full bg-[#242429]">
-            <div className="h-full bg-[#34D399]" style={{ width: `${quotaPct}%` }} />
+          <div className="mt-2 h-[3px] w-full rounded-full bg-[#242429]">
+            <div className="h-full rounded-full bg-[#34D399]" style={{ width: `${quotaPct}%` }} />
           </div>
 
           <div className="mt-3 flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => navigateTo("/welcome")}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1.5 text-[11px] text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-2 text-label text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
             >
               <Home className="h-3 w-3" />
               Welcome
@@ -220,7 +220,7 @@ export function DashboardShell({
             <button
               type="button"
               onClick={logoutAccount}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1.5 text-[11px] text-[#F87171] hover:bg-[#1E1E22]"
+              className="flex flex-1 items-center justify-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-2 text-label text-[#F87171] hover:bg-[#1E1E22]"
             >
               <LogOut className="h-3 w-3" />
               Sign Out
@@ -232,7 +232,7 @@ export function DashboardShell({
       {/* Main Dashboard Content Area */}
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
         {/* Top Dashboard Command Bar */}
-        <header className="flex h-[48px] shrink-0 items-center justify-between gap-3 border-b border-[#242429] bg-[#161619] px-4">
+        <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[#242429] bg-[#161619] px-4">
           <div className="flex min-w-0 items-center gap-2.5">
             <button
               type="button"
@@ -250,15 +250,15 @@ export function DashboardShell({
               <span className="flex h-5 w-5 items-center justify-center rounded-[4px] bg-[#F2542D] text-[#111113]">
                 <Box className="h-3 w-3" />
               </span>
-              <span className="text-[12px] font-semibold tracking-[-0.02em]">TESSERA</span>
+              <span className="text-label font-semibold tracking-[-0.02em]">TESSERA</span>
             </button>
-            <span className="text-[#5C5C64]">/</span>
-            <span className="truncate text-[12px] text-[#9898A0]">{SECTION_TITLES[section]}</span>
+            <span className="text-[#9898A0]">/</span>
+            <span className="truncate text-label text-[#9898A0]">{SECTION_TITLES[section]}</span>
           </div>
 
           <div className="flex items-center gap-2">
-            <div className="hidden items-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 font-telemetry text-[10px] text-[#9898A0] lg:flex">
-              <Activity className="h-3 w-3 text-[#34D399]" />
+            <div className="hidden items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-1.5 font-telemetry text-caption text-[#9898A0] lg:flex">
+              <Activity className="h-4 w-4 text-[#34D399]" />
               <StatusDot tone="sage" label={`Gates ${passedGates}/6`} />
             </div>
             <GhostButton onClick={() => navigateTo("/guest-preview")} className="hidden sm:inline-flex">

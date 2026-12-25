@@ -24,7 +24,7 @@ export function WorkerArtifactsPage() {
     <div className="flex h-full flex-col overflow-y-auto bg-[#111113]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242429] bg-[#161619] px-5 py-3">
         <div>
-          <div className="font-telemetry text-[11px] text-[#5C5C64] uppercase">
+          <div className="font-telemetry text-label text-[#9898A0] uppercase">
             Screen 14 &bull; Out-of-Process Asset Worker
           </div>
           <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
@@ -43,7 +43,7 @@ export function WorkerArtifactsPage() {
       <div className="grid grid-cols-1 divide-y divide-[#242429] border-b border-[#242429] bg-[#161619] lg:grid-cols-12 lg:divide-x lg:divide-y-0">
         <div className="p-4 lg:col-span-4">
           <SectionHeader title="Immutable Source (`asset_versions`)" />
-          <div className="mt-3 space-y-2 font-telemetry text-[11px]">
+          <div className="mt-3 space-y-2 font-telemetry text-label">
             <div className="flex justify-between">
               <span className="text-[#9898A0]">raw_storage_key</span>
               <span className="text-[#EDEDEC]">kinetix/ev09/v3/raw.glb</span>
@@ -71,15 +71,15 @@ export function WorkerArtifactsPage() {
                 className="flex flex-wrap items-center justify-between gap-2 px-4 py-2.5 hover:bg-[#1E1E22]"
               >
                 <div>
-                  <div className="font-telemetry text-[12px] text-[#EDEDEC]">
+                  <div className="font-telemetry text-label text-[#EDEDEC]">
                     {art.artifact_type}{" "}
-                    <span className="text-[#5C5C64]">• {art.compression_codec ?? "raw"}</span>
+                    <span className="text-[#9898A0]">• {art.compression_codec ?? "raw"}</span>
                   </div>
-                  <div className="font-telemetry text-[11px] text-[#9898A0]">
+                  <div className="font-telemetry text-label text-[#9898A0]">
                     {art.storage_key} &bull; SHA-256 {art.sha256_hash.slice(0, 12)}...
                   </div>
                 </div>
-                <div className="font-telemetry text-[12px] text-[#34D399]">
+                <div className="font-telemetry text-label text-[#34D399]">
                   {(art.size_bytes / (1024 * 1024)).toFixed(2)} MB
                 </div>
               </div>
@@ -95,9 +95,9 @@ export function WorkerArtifactsPage() {
           right={<Cpu className="h-3.5 w-3.5 text-[#9898A0]" />}
         />
         <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left font-telemetry text-[11px]">
+          <table className="w-full border-collapse text-left font-telemetry text-label">
             <thead>
-              <tr className="border-b border-[#242429] bg-[#161619] text-[#5C5C64] uppercase">
+              <tr className="border-b border-[#242429] bg-[#161619] text-[#9898A0] uppercase">
                 <th className="px-4 py-2">Job Type</th>
                 <th className="px-4 py-2">Status</th>
                 <th className="px-4 py-2">Attempts</th>

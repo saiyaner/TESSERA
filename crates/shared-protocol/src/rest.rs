@@ -114,6 +114,45 @@ pub struct RefreshTokenResponse {
 }
 
 // =============================================================================
+// Domain 1a: Session Management (`/api/v1/auth/sessions`)
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct SessionDto {
+    #[tsify(type = "string")]
+    pub session_id: Uuid,
+    #[tsify(type = "string")]
+    pub user_id: Uuid,
+    #[tsify(type = "string")]
+    pub org_id: Uuid,
+    pub org_role: OrgRole,
+    #[tsify(type = "string")]
+    pub issued_at: DateTime<Utc>,
+    #[tsify(type = "string")]
+    pub expires_at: DateTime<Utc>,
+    pub mfa_verified: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct SessionListResponse {
+    pub sessions: Vec<SessionDto>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct SessionRevokeRequest {
+    /// SHA-256 hex hash of the refresh token to revoke (or "all" to revoke all).
+    #[tsify(type = "string")]
+    pub token_hash: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct SessionRevokeResponse {
+    pub revoked: bool,
+    pub message: String,
+}
+
+// =============================================================================
 // Domain 2: Organizations (`/api/v1/orgs`)
 // =============================================================================
 
@@ -419,9 +458,50 @@ pub struct CompletedPartEtag {
     pub etag: String,
 }
 
+/// Completes a multipart upload session (all part etags submitted).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct CompleteUploadRequest {
     pub parts: Vec<CompletedPartEtag>,
+}
+
+// =============================================================================
+// Domain 1b: Password Reset (`/api/v1/auth/password-reset`)
+// =============================================================================
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct PasswordResetRequest {
+    pub email: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct PasswordResetResponse {
+    /// Always returns success to prevent email enumeration
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct PasswordResetVerifyRequest {
+    /// The single-use token returned by the reset request endpoint
+    pub token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct PasswordResetTokenValidatedResponse {
+    /// Valid until the token TTL expires
+    pub valid_for_seconds: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct PasswordResetCompleteRequest {
+    /// The single-use token from reset request
+    pub token: String,
+    /// New plaintext password (min 8 chars, complexity enforced)
+    pub new_password: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+pub struct PasswordResetCompleteResponse {
+    pub success: bool,
 }
 
 // =============================================================================

@@ -14,7 +14,7 @@ export function AuditLedgerPage() {
     <div className="flex h-full flex-col overflow-hidden bg-[#111113]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242429] bg-[#161619] px-5 py-3">
         <div>
-          <div className="font-telemetry text-[11px] text-[#5C5C64] uppercase">
+          <div className="font-telemetry text-label text-[#9898A0] uppercase">
             Screen 15 &bull; Cryptographic Ledger (`audit_logs` + `audit_chain_heads`)
           </div>
           <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
@@ -50,15 +50,15 @@ export function AuditLedgerPage() {
                   }`}
                 >
                   <div className="flex items-center justify-between">
-                    <span className="font-telemetry text-[12px] text-[#EDEDEC]">
+                    <span className="font-telemetry text-label text-[#EDEDEC]">
                       Seq #{log.chain_sequence} &bull; {log.action}
                     </span>
                     <StatusDot tone="sage" />
                   </div>
-                  <div className="font-telemetry text-[11px] text-[#9898A0]">
+                  <div className="font-telemetry text-label text-[#9898A0]">
                     hash {log.event_hash.slice(0, 10)}...{log.event_hash.slice(-6)}
                   </div>
-                  <div className="font-telemetry text-[10px] text-[#5C5C64]">
+                  <div className="font-telemetry text-caption text-[#9898A0]">
                     prev {log.prev_hash.slice(0, 10)}... &bull; {log.created_at}
                   </div>
                 </button>
@@ -74,29 +74,29 @@ export function AuditLedgerPage() {
               <SectionHeader
                 title={`Seq #${selected.chain_sequence} • ${selected.resource_type} (${selected.action})`}
                 right={
-                  <span className="font-telemetry text-[11px] text-[#34D399]">
+                  <span className="font-telemetry text-label text-[#34D399]">
                     SHA-256 15-Attr Canonical Match
                   </span>
                 }
               />
-              <div className="border-b border-[#242429] bg-[#161619] px-4 py-2.5 font-telemetry text-[11px] text-[#9898A0]">
+              <div className="border-b border-[#242429] bg-[#161619] px-4 py-2.5 font-telemetry text-label text-[#9898A0]">
                 <div>event_hash: {selected.event_hash}</div>
                 <div>prev_hash : {selected.prev_hash}</div>
               </div>
               <div className="grid flex-1 grid-cols-1 divide-y divide-[#242429] md:grid-cols-2 md:divide-x md:divide-y-0">
                 <div className="p-4">
-                  <div className="mb-2 font-telemetry text-[11px] text-[#F87171] uppercase">
+                  <div className="mb-2 font-telemetry text-label text-[#F87171] uppercase">
                     before_state
                   </div>
-                  <pre className="overflow-x-auto rounded-[4px] border border-[#242429] bg-[#161619] p-3 font-telemetry text-[11px] text-[#9898A0]">
+                  <pre className="overflow-x-auto rounded-[4px] border border-[#242429] bg-[#161619] p-3 font-telemetry text-label text-[#9898A0]">
                     {JSON.stringify(selected.before_state, null, 2)}
                   </pre>
                 </div>
                 <div className="p-4">
-                  <div className="mb-2 font-telemetry text-[11px] text-[#34D399] uppercase">
+                  <div className="mb-2 font-telemetry text-label text-[#34D399] uppercase">
                     after_state
                   </div>
-                  <pre className="overflow-x-auto rounded-[4px] border border-[#242429] bg-[#161619] p-3 font-telemetry text-[11px] text-[#EDEDEC]">
+                  <pre className="overflow-x-auto rounded-[4px] border border-[#242429] bg-[#161619] p-3 font-telemetry text-label text-[#EDEDEC]">
                     {JSON.stringify(selected.after_state, null, 2)}
                   </pre>
                 </div>

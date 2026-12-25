@@ -36,7 +36,7 @@ const StudioWorkspacePage = lazy(() =>
 );
 
 const studioLoaderFallback = (
-  <div className="flex h-full w-full items-center justify-center bg-[#111113] font-telemetry text-[11px] text-[#9898A0]">
+  <div className="flex h-full w-full items-center justify-center bg-[#111113] font-telemetry text-label text-[#9898A0]">
     LOADING 3D STUDIO MODULE...
   </div>
 );
@@ -83,14 +83,14 @@ export default function App() {
 
   const renderSandboxBanner = () =>
     isDemoSandbox ? (
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#FBBF24]/40 bg-[#1E1E22] px-4 py-1.5 font-telemetry text-[11px] text-[#FBBF24]">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#FBBF24]/40 bg-[#1E1E22] px-4 py-1.5 font-telemetry text-label text-[#FBBF24]">
         <span>
           UI Sandbox Mode — Non-Production (Offline UI simulation only; server authentication and persistence disabled)
         </span>
         <button
           type="button"
           onClick={exitDemoSandbox}
-          className="rounded-[4px] border border-[#FBBF24]/50 bg-[#111113] px-2.5 py-0.5 text-[11px] text-[#EDEDEC] transition-colors hover:border-[#F2542D] hover:text-[#F2542D]"
+          className="rounded-[4px] border border-[#FBBF24]/50 bg-[#111113] px-2.5 py-0.5 text-label text-[#EDEDEC] transition-colors hover:border-[#F2542D] hover:text-[#F2542D]"
         >
           Exit Sandbox
         </button>
@@ -99,14 +99,14 @@ export default function App() {
 
   const renderToast = () =>
     toastMessage ? (
-      <div className="fixed right-4 bottom-4 z-50 flex max-w-md items-center gap-3 rounded-[6px] border border-[#323238] bg-[#161619] px-3.5 py-2.5 font-telemetry text-[11px] text-[#EDEDEC] shadow-2xl">
+      <div className="fixed right-4 bottom-4 z-50 flex max-w-md items-center gap-3 rounded-[6px] border border-[#323238] bg-[#161619] px-3.5 py-2.5 font-telemetry text-label text-[#EDEDEC] shadow-2xl">
         <span className="h-2 w-2 shrink-0 rounded-full bg-[#34D399]" />
         <span>{toastMessage}</span>
         <button
           type="button"
           onClick={clearToast}
           aria-label="Dismiss Notification"
-          className="text-[#5C5C64] hover:text-[#EDEDEC]"
+          className="text-[#9898A0] hover:text-[#EDEDEC]"
         >
           <X className="h-3.5 w-3.5" />
         </button>

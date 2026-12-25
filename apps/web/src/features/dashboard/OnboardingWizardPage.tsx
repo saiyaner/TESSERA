@@ -29,7 +29,7 @@ export function OnboardingWizardPage() {
   return (
     <div className="h-full overflow-y-auto bg-[#111113]">
       <div className="border-b border-[#242429] bg-[#161619] px-6 py-4">
-        <div className="font-telemetry text-[11px] text-[#5C5C64] uppercase">
+        <div className="font-telemetry text-label text-[#9898A0] uppercase">
           Screen 09 &bull; 2-Step Scene Provisioning Wizard
         </div>
         <h1 className="mt-1 text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
@@ -42,7 +42,7 @@ export function OnboardingWizardPage() {
           <button
             type="button"
             onClick={() => setStep(1)}
-            className={`px-4 py-2.5 text-left text-[12px] font-medium ${
+            className={`px-4 py-2.5 text-left text-label font-medium ${
               step === 1
                 ? "border-b-2 border-b-[#F2542D] text-[#EDEDEC]"
                 : "text-[#9898A0]"
@@ -53,7 +53,7 @@ export function OnboardingWizardPage() {
           <button
             type="button"
             onClick={() => setStep(2)}
-            className={`px-4 py-2.5 text-left text-[12px] font-medium ${
+            className={`px-4 py-2.5 text-left text-label font-medium ${
               step === 2
                 ? "border-b-2 border-b-[#F2542D] text-[#EDEDEC]"
                 : "text-[#9898A0]"
@@ -65,29 +65,29 @@ export function OnboardingWizardPage() {
 
         {step === 1 ? (
           <div className="space-y-4 p-5">
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Scene Name
               <input
                 value={sceneName}
                 onChange={(e) => setSceneName(e.target.value)}
-                className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 text-[13px] text-[#EDEDEC] outline-none focus:border-[#323238]"
+                className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 text-body text-[#EDEDEC] outline-none focus:border-[#323238]"
               />
             </label>
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Canonical Slug
               <input
                 value={sceneSlug}
                 onChange={(e) => setSceneSlug(e.target.value)}
-                className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-[12px] text-[#EDEDEC] outline-none focus:border-[#323238]"
+                className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-label text-[#EDEDEC] outline-none focus:border-[#323238]"
               />
             </label>
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Engineering Notes
               <textarea
                 rows={3}
                 value={description}
                 onChange={(e) => setDescription(e.target.value)}
-                className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 text-[13px] text-[#EDEDEC] outline-none focus:border-[#323238]"
+                className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 text-body text-[#EDEDEC] outline-none focus:border-[#323238]"
               />
             </label>
             <div className="flex justify-end">
@@ -101,39 +101,39 @@ export function OnboardingWizardPage() {
           <div>
             <SectionHeader title="Enforced on Client WASM Audit & Release Gate #3" />
             <div className="grid grid-cols-1 gap-4 p-5 sm:grid-cols-2">
-              <label className="grid gap-1 text-[12px] text-[#9898A0]">
+              <label className="grid gap-1 text-label text-[#9898A0]">
                 max_poly_budget (triangles)
                 <input
                   type="number"
                   value={maxPoly}
                   onChange={(e) => setMaxPoly(Number(e.target.value))}
-                  className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-[13px] text-[#EDEDEC]"
+                  className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-body text-[#EDEDEC]"
                 />
               </label>
-              <label className="grid gap-1 text-[12px] text-[#9898A0]">
+              <label className="grid gap-1 text-label text-[#9898A0]">
                 max_vram_mb (MB)
                 <input
                   type="number"
                   value={maxVram}
                   onChange={(e) => setMaxVram(Number(e.target.value))}
-                  className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-[13px] text-[#EDEDEC]"
+                  className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-body text-[#EDEDEC]"
                 />
               </label>
-              <label className="grid gap-1 text-[12px] text-[#9898A0]">
+              <label className="grid gap-1 text-label text-[#9898A0]">
                 max_draw_calls
                 <input
                   type="number"
                   value={maxDraws}
                   onChange={(e) => setMaxDraws(Number(e.target.value))}
-                  className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-[13px] text-[#EDEDEC]"
+                  className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-body text-[#EDEDEC]"
                 />
               </label>
-              <label className="grid gap-1 text-[12px] text-[#9898A0]">
+              <label className="grid gap-1 text-label text-[#9898A0]">
                 max_texture_res (px)
                 <select
                   value={maxTex}
                   onChange={(e) => setMaxTex(Number(e.target.value))}
-                  className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-[13px] text-[#EDEDEC]"
+                  className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-body text-[#EDEDEC]"
                 >
                   <option value={1024}>1024 px</option>
                   <option value={2048}>2048 px</option>

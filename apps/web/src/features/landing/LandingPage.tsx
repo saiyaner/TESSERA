@@ -119,7 +119,7 @@ export function LandingPage() {
               <span className="text-[14px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
                 TESSERA
               </span>
-              <span className="hidden rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 py-0.5 font-telemetry text-[10px] text-[#9898A0] sm:inline-block">
+              <span className="hidden rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 py-0.5 font-telemetry text-caption text-[#9898A0] sm:inline-block">
                 v3.1 STUDIO
               </span>
             </button>
@@ -135,7 +135,7 @@ export function LandingPage() {
                   key={item.id}
                   type="button"
                   onClick={() => scrollToSection(item.id)}
-                  className="rounded-[4px] px-3 py-1.5 text-[12px] text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
+                  className="rounded-[4px] px-3 py-1.5 text-label text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
                 >
                   {item.label}
                 </button>
@@ -143,7 +143,7 @@ export function LandingPage() {
               <button
                 type="button"
                 onClick={() => navigateTo("/guest-preview")}
-                className="rounded-[4px] px-3 py-1.5 text-[12px] text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
+                className="rounded-[4px] px-3 py-1.5 text-label text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
               >
                 Guest Preview
               </button>
@@ -153,7 +153,7 @@ export function LandingPage() {
           <div className="flex items-center gap-2">
             {currentUser ? (
               <>
-                <span className="hidden font-telemetry text-[11px] text-[#9898A0] sm:inline">
+                <span className="hidden font-telemetry text-label text-[#9898A0] sm:inline">
                   {currentUser.displayName}
                 </span>
                 <PrimaryButton onClick={() => navigateTo("/dashboard")}>
@@ -180,7 +180,7 @@ export function LandingPage() {
           {/* Hero Left Pitch */}
           <div className="flex flex-col justify-between px-6 py-12 sm:px-10 lg:col-span-6 lg:py-16">
             <div>
-              <div className="inline-flex items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619] px-2.5 py-1 font-telemetry text-[11px] text-[#9898A0]">
+              <div className="inline-flex items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619] px-2.5 py-1 font-telemetry text-label text-[#9898A0]">
                 <StatusDot tone="sage" />
                 <span>ENTERPRISE 3D PRODUCTION &amp; SPATIAL GOVERNANCE</span>
               </div>
@@ -201,7 +201,7 @@ export function LandingPage() {
                 {currentUser ? (
                   <PrimaryButton
                     onClick={() => navigateTo("/dashboard")}
-                    className="h-[40px] px-5 text-[13px]"
+                    className="h-[40px] px-5 text-body"
                   >
                     Masuk ke Dashboard Akun
                     <ArrowRight className="h-4 w-4" />
@@ -210,14 +210,14 @@ export function LandingPage() {
                   <>
                     <PrimaryButton
                       onClick={() => navigateTo("/register")}
-                      className="h-[40px] px-5 text-[13px]"
+                      className="h-[40px] px-5 text-body"
                     >
                       Daftar &amp; Buat Workspace
                       <ArrowRight className="h-4 w-4" />
                     </PrimaryButton>
                     <GhostButton
                       onClick={() => navigateTo("/login")}
-                      className="h-[40px] px-4 text-[13px]"
+                      className="h-[40px] px-4 text-body"
                     >
                       Masuk ke Akun
                     </GhostButton>
@@ -225,7 +225,7 @@ export function LandingPage() {
                 )}
                 <GhostButton
                   onClick={() => navigateTo("/guest-preview")}
-                  className="h-[40px] px-4 text-[13px]"
+                  className="h-[40px] px-4 text-body"
                 >
                   <Eye className="h-3.5 w-3.5" />
                   Lihat Guest 3D Preview
@@ -242,8 +242,8 @@ export function LandingPage() {
                 { k: "RELEASE", v: "6-Gate + MFA" },
               ].map((m) => (
                 <div key={m.k} className="border border-[#242429] bg-[#161619] p-2.5">
-                  <div className="font-telemetry text-[10px] text-[#5C5C64]">{m.k}</div>
-                  <div className="mt-1 font-telemetry text-[12px] font-medium text-[#EDEDEC]">
+                  <div className="font-telemetry text-caption text-[#9898A0]">{m.k}</div>
+                  <div className="mt-1 font-telemetry text-label font-medium text-[#EDEDEC]">
                     {m.v}
                   </div>
                 </div>
@@ -254,7 +254,7 @@ export function LandingPage() {
           {/* Hero Right: Live Interactive 3D Viewport Preview */}
           <div className="flex flex-col bg-[#161619] lg:col-span-6">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242429] px-4 py-2.5">
-              <div className="flex items-center gap-2 font-telemetry text-[11px] text-[#9898A0]">
+              <div className="flex items-center gap-2 font-telemetry text-label text-[#9898A0]">
                 <Layers className="h-3.5 w-3.5 text-[#F2542D]" />
                 <span>LIVE INTERACTIVE VIEWPORT • EV-09 CHASSIS</span>
               </div>
@@ -264,7 +264,7 @@ export function LandingPage() {
                     key={mode}
                     type="button"
                     onClick={() => setHeroShading(mode)}
-                    className={`rounded-[4px] px-2 py-1 font-telemetry text-[11px] transition-colors ${
+                    className={`rounded-[4px] px-2 py-1 font-telemetry text-label transition-colors ${
                       heroShading === mode
                         ? "border border-[#F2542D] bg-[#1E1E22] text-[#EDEDEC]"
                         : "border border-transparent text-[#9898A0] hover:text-[#EDEDEC]"
@@ -280,7 +280,7 @@ export function LandingPage() {
               <div className="absolute inset-0">
                 <Suspense
                   fallback={
-                    <div className="flex h-full w-full items-center justify-center bg-[#111113] font-telemetry text-[11px] text-[#9898A0]">
+                    <div className="flex h-full w-full items-center justify-center bg-[#111113] font-telemetry text-label text-[#9898A0]">
                       INITIALIZING WEBGL VIEWPORT...
                     </div>
                   }
@@ -297,7 +297,7 @@ export function LandingPage() {
                   />
                 </Suspense>
               </div>
-              <div className="pointer-events-none absolute right-3 bottom-3 left-3 flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-3 py-2 font-telemetry text-[11px] backdrop-blur-sm">
+              <div className="pointer-events-none absolute right-3 bottom-3 left-3 flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-3 py-2 font-telemetry text-label backdrop-blur-sm">
                 <span className="flex items-center gap-2 text-[#9898A0]">
                   <Lock className="h-3 w-3 text-[#22D3EE]" />
                   <span>wheel_assembly_fl locked by Raka • #42</span>
@@ -314,14 +314,14 @@ export function LandingPage() {
         <div className="mx-auto max-w-[1320px] px-6 py-14 sm:px-10">
           <div className="flex flex-wrap items-end justify-between gap-4 border-b border-[#242429] pb-6">
             <div>
-              <div className="font-telemetry text-[11px] tracking-[0.06em] text-[#F2542D] uppercase">
+              <div className="font-telemetry text-label tracking-[0.06em] text-[#F2542D] uppercase">
                 01 &bull; PLATFORM OVERVIEW
               </div>
               <h2 className="mt-1.5 text-[24px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
                 Dirancang untuk Tim 3D Engineering, Otomotif, &amp; Game Studio
               </h2>
             </div>
-            <p className="max-w-md text-[13px] text-[#9898A0]">
+            <p className="max-w-md text-body text-[#9898A0]">
               Tidak ada lagi file `.glb` tercecer di chat atau konflik overwrite. Setiap perubahan
               tercatat, terverifikasi, dan dapat di-audit.
             </p>
@@ -337,19 +337,19 @@ export function LandingPage() {
                 >
                   <div>
                     <div className="flex items-center justify-between">
-                      <span className="font-telemetry text-[10px] tracking-[0.06em] text-[#5C5C64]">
+                      <span className="font-telemetry text-caption tracking-[0.06em] text-[#9898A0]">
                         {cap.tag}
                       </span>
                       <Icon className="h-4 w-4 text-[#F2542D]" />
                     </div>
                     <h3 className="mt-4 text-[15px] font-semibold text-[#EDEDEC]">{cap.title}</h3>
-                    <p className="mt-2 text-[12px] leading-relaxed text-[#9898A0]">{cap.body}</p>
+                    <p className="mt-2 text-label leading-relaxed text-[#9898A0]">{cap.body}</p>
                   </div>
                   <div className="mt-6 border-t border-[#242429] pt-3">
                     <button
                       type="button"
                       onClick={() => navigateTo(currentUser ? "/dashboard" : "/register")}
-                      className="inline-flex items-center gap-1.5 font-telemetry text-[11px] text-[#EDEDEC] hover:text-[#F2542D]"
+                      className="inline-flex items-center gap-1.5 font-telemetry text-label text-[#EDEDEC] hover:text-[#F2542D]"
                     >
                       Explore module <ArrowRight className="h-3 w-3" />
                     </button>
@@ -366,14 +366,14 @@ export function LandingPage() {
         <div className="mx-auto max-w-[1320px] px-6 py-14 sm:px-10">
           <div className="flex flex-wrap items-end justify-between gap-4">
             <div>
-              <div className="font-telemetry text-[11px] tracking-[0.06em] text-[#F2542D] uppercase">
+              <div className="font-telemetry text-label tracking-[0.06em] text-[#F2542D] uppercase">
                 02 &bull; FIGMA-STYLE PRODUCTION WORKFLOW
               </div>
               <h2 className="mt-1.5 text-[24px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
                 Alur Kerja Terstruktur dari Upload hingga Release Lock
               </h2>
             </div>
-            <div className="flex items-center gap-2 font-telemetry text-[11px] text-[#9898A0]">
+            <div className="flex items-center gap-2 font-telemetry text-label text-[#9898A0]">
               <Workflow className="h-3.5 w-3.5 text-[#34D399]" />
               <span>Klik setiap tahap untuk melihat detail alur</span>
             </div>
@@ -395,10 +395,10 @@ export function LandingPage() {
                         : "bg-[#161619] hover:bg-[#1E1E22]"
                     }`}
                   >
-                    <span className="font-telemetry text-[12px] text-[#F2542D]">{step.id}</span>
+                    <span className="font-telemetry text-label text-[#F2542D]">{step.id}</span>
                     <div>
-                      <div className="text-[13px] font-semibold text-[#EDEDEC]">{step.title}</div>
-                      <div className="mt-0.5 font-telemetry text-[10px] text-[#5C5C64]">
+                      <div className="text-body font-semibold text-[#EDEDEC]">{step.title}</div>
+                      <div className="mt-0.5 font-telemetry text-caption text-[#9898A0]">
                         {step.badge}
                       </div>
                     </div>
@@ -410,14 +410,14 @@ export function LandingPage() {
             {/* Active Step Detail */}
             <div className="flex flex-col justify-between p-6 sm:p-8 lg:col-span-7">
               <div>
-                <div className="inline-flex items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619] px-2.5 py-1 font-telemetry text-[10px] text-[#34D399]">
+                <div className="inline-flex items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619] px-2.5 py-1 font-telemetry text-caption text-[#34D399]">
                   <Sparkles className="h-3 w-3" />
                   STAGE {activeStep.id} &bull; {activeStep.badge}
                 </div>
                 <h3 className="mt-4 text-[20px] font-semibold text-[#EDEDEC]">
                   {activeStep.title}
                 </h3>
-                <p className="mt-2.5 text-[13px] leading-relaxed text-[#9898A0]">
+                <p className="mt-2.5 text-body leading-relaxed text-[#9898A0]">
                   {activeStep.summary}
                 </p>
 
@@ -425,7 +425,7 @@ export function LandingPage() {
                   {activeStep.metrics.map((metric) => (
                     <div
                       key={metric}
-                      className="border border-[#242429] bg-[#161619] px-3 py-2.5 font-telemetry text-[11px] text-[#EDEDEC]"
+                      className="border border-[#242429] bg-[#161619] px-3 py-2.5 font-telemetry text-label text-[#EDEDEC]"
                     >
                       {metric}
                     </div>
@@ -459,13 +459,13 @@ export function LandingPage() {
         >
           <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
             <div className="lg:col-span-5">
-              <div className="font-telemetry text-[11px] tracking-[0.06em] text-[#F2542D] uppercase">
+              <div className="font-telemetry text-label tracking-[0.06em] text-[#F2542D] uppercase">
                 03 &bull; SECURITY &amp; ARCHITECTURE
               </div>
               <h2 className="mt-1.5 text-[24px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
                 Dibangun dengan Rust, PostgreSQL RLS, &amp; Zero-Trust Governance
               </h2>
-              <p className="mt-3 text-[13px] leading-relaxed text-[#9898A0]">
+              <p className="mt-3 text-body leading-relaxed text-[#9898A0]">
                 Backend Modular Monolith Rust (`sync-server`) dan out-of-process worker
                 (`asset-worker`) menjamin isolasi multi-tenant ketat serta audit hash chain tanpa
                 celah.
@@ -504,11 +504,11 @@ export function LandingPage() {
                 },
               ].map((spec) => (
                 <div key={spec.label} className="border-b border-[#242429] p-5">
-                  <div className="font-telemetry text-[10px] text-[#5C5C64]">{spec.label}</div>
-                  <div className="mt-1 font-telemetry text-[13px] font-semibold text-[#EDEDEC]">
+                  <div className="font-telemetry text-caption text-[#9898A0]">{spec.label}</div>
+                  <div className="mt-1 font-telemetry text-body font-semibold text-[#EDEDEC]">
                     {spec.value}
                   </div>
-                  <p className="mt-1.5 text-[12px] text-[#9898A0]">{spec.desc}</p>
+                  <p className="mt-1.5 text-label text-[#9898A0]">{spec.desc}</p>
                 </div>
               ))}
             </div>
@@ -523,8 +523,8 @@ export function LandingPage() {
             <span className="flex h-6 w-6 items-center justify-center rounded-[4px] bg-[#F2542D] text-[#111113]">
               <Box className="h-3.5 w-3.5" />
             </span>
-            <span className="text-[13px] font-semibold text-[#EDEDEC]">TESSERA v3.1</span>
-            <span className="font-telemetry text-[11px] text-[#5C5C64]">
+            <span className="text-body font-semibold text-[#EDEDEC]">TESSERA v3.1</span>
+            <span className="font-telemetry text-label text-[#9898A0]">
               Enterprise 3D Production &amp; Spatial Governance Studio
             </span>
           </div>

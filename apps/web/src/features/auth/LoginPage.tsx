@@ -47,7 +47,7 @@ export function LoginPage() {
         <button
           type="button"
           onClick={() => navigateTo("/")}
-          className="inline-flex items-center gap-2 text-[12px] text-[#9898A0] transition-colors hover:text-[#EDEDEC]"
+          className="inline-flex items-center gap-2 text-label text-[#9898A0] transition-colors hover:text-[#EDEDEC]"
         >
           <ArrowLeft className="h-3.5 w-3.5" />
           Back to TESSERA
@@ -61,7 +61,7 @@ export function LoginPage() {
           <span className="flex h-6 w-6 items-center justify-center rounded-[4px] bg-[#F2542D] text-[#111113]">
             <Box className="h-3.5 w-3.5" />
           </span>
-          <span className="text-[13px] font-semibold tracking-[-0.02em]">TESSERA</span>
+          <span className="text-body font-semibold tracking-[-0.02em]">TESSERA</span>
         </button>
 
         <GhostButton onClick={() => navigateTo("/register")}>Create Account</GhostButton>
@@ -72,19 +72,19 @@ export function LoginPage() {
         {/* Left Studio Security Info */}
         <div className="flex flex-col justify-between bg-[#161619] p-8 sm:p-12 lg:col-span-5">
           <div>
-            <div className="font-telemetry text-[11px] tracking-[0.06em] text-[#F2542D] uppercase">
+            <div className="font-telemetry text-label tracking-[0.06em] text-[#F2542D] uppercase">
               SIGN IN &bull; TESSERA STUDIO
             </div>
             <h1 className="mt-3 text-[26px] leading-tight font-semibold tracking-[-0.02em] text-[#EDEDEC]">
               Masuk ke Workspace 3D Anda
             </h1>
-            <p className="mt-3 text-[13px] leading-relaxed text-[#9898A0]">
+            <p className="mt-3 text-body leading-relaxed text-[#9898A0]">
               Akses katalog scene 3D, editor kolaboratif real-time, pipeline audit Rust WASM, dan
               persetujuan rilis 6-Gate milik organisasi Anda.
             </p>
           </div>
 
-          <div className="my-8 space-y-3 border border-[#242429] bg-[#111113] p-4 font-telemetry text-[11px]">
+          <div className="my-8 space-y-3 border border-[#242429] bg-[#111113] p-4 font-telemetry text-label">
             <div className="flex items-center justify-between border-b border-[#242429] pb-2">
               <span className="text-[#9898A0]">SESSION SECURITY</span>
               <StatusDot tone="sage" label="ED25519 + TOTP MFA" />
@@ -97,7 +97,7 @@ export function LoginPage() {
             </div>
           </div>
 
-          <div className="text-[12px] text-[#5C5C64]">
+          <div className="text-label text-[#9898A0]">
             Belum punya workspace?{" "}
             <button
               type="button"
@@ -113,21 +113,21 @@ export function LoginPage() {
         <div className="flex items-center justify-center p-6 sm:p-12 lg:col-span-7">
           <form onSubmit={handleSubmit} className="w-full max-w-md space-y-4">
             <div>
-              <h2 className="text-[20px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
+              <h2 className="text-heading font-semibold tracking-[-0.02em] text-[#EDEDEC]">
                 Sign In to TESSERA
               </h2>
-              <p className="mt-1 text-[12px] text-[#9898A0]">
+              <p className="mt-1 text-label text-[#9898A0]">
                 Masuk menggunakan akun terverifikasi server Anda atau buka pratinjau UI Sandbox terisolasi.
               </p>
             </div>
 
             {errorMsg ? (
-              <div className="rounded-[4px] border border-[#F87171]/40 bg-[#161619] px-3 py-2 font-telemetry text-[11px] text-[#F87171]">
+              <div className="rounded-[4px] border border-[#F87171]/40 bg-[#161619] px-3 py-2 font-telemetry text-label text-[#F87171]">
                 {errorMsg}
               </div>
             ) : null}
 
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Work Email
               <input
                 type="email"
@@ -135,11 +135,11 @@ export function LoginPage() {
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
                 placeholder="nama@studio.com"
-                className="h-[38px] rounded-[4px] border border-[#242429] bg-[#161619] px-3 text-[13px] text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+                className="h-[38px] rounded-[4px] border border-[#242429] bg-[#161619] px-3 text-body text-[#EDEDEC] outline-none focus:border-[#F2542D]"
               />
             </label>
 
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               Password
               <input
                 type="password"
@@ -147,11 +147,11 @@ export function LoginPage() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="••••••••"
-                className="h-[38px] rounded-[4px] border border-[#242429] bg-[#161619] px-3 text-[13px] text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+                className="h-[38px] rounded-[4px] border border-[#242429] bg-[#161619] px-3 text-body text-[#EDEDEC] outline-none focus:border-[#F2542D]"
               />
             </label>
 
-            <label className="grid gap-1 text-[12px] text-[#9898A0]">
+            <label className="grid gap-1 text-label text-[#9898A0]">
               <span className="inline-flex items-center gap-1.5">
                 <KeyRound className="h-3.5 w-3.5 text-[#F2542D]" />
                 6-Digit TOTP MFA Code (optional if MFA off)
@@ -166,7 +166,7 @@ export function LoginPage() {
             </label>
 
             <div className="flex flex-col gap-2.5 pt-2">
-              <PrimaryButton type="submit" disabled={submitting} className="h-[40px] w-full text-[13px]">
+              <PrimaryButton type="submit" disabled={submitting} className="h-[40px] w-full text-body">
                 <ShieldCheck className="h-4 w-4" />
                 {submitting ? "Signing In..." : "Sign In to Dashboard"}
                 <ArrowRight className="h-3.5 w-3.5" />
@@ -182,7 +182,7 @@ export function LoginPage() {
               </GhostButton>
             </div>
 
-            <div className="border-t border-[#242429] pt-4 text-center text-[12px] text-[#9898A0]">
+            <div className="border-t border-[#242429] pt-4 text-center text-label text-[#9898A0]">
               Belum punya akun TESSERA?{" "}
               <button
                 type="button"

@@ -221,7 +221,7 @@ export function AssetUploadPage() {
       {/* Left: Dropzone & Multipart S3 Progress */}
       <div className="flex flex-col divide-y divide-[#242429] bg-[#161619] lg:col-span-6">
         <div className="p-5">
-          <div className="flex items-center justify-between font-telemetry text-[11px] text-[#5C5C64] uppercase">
+          <div className="flex items-center justify-between font-telemetry text-label text-[#9898A0] uppercase">
             <span>Screen 10 &bull; Client-Side Rust WASM Pre-Flight (Web Worker)</span>
             <StatusDot
               tone={connectionMode === "LIVE_BACKEND" ? "sage" : "ochre"}
@@ -231,7 +231,7 @@ export function AssetUploadPage() {
           <h1 className="mt-1 text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
             Asset Upload &amp; Presigned Multipart S3
           </h1>
-          <p className="mt-1 text-[12px] text-[#9898A0]">
+          <p className="mt-1 text-label text-[#9898A0]">
             Executes `apps/web/src/wasm` off main thread, computes full-object SHA-256, uploads 5 MiB chunks via Presigned S3 URLs, and loads the real `.glb` directly into Three.js `GLTFLoader`.
           </p>
         </div>
@@ -239,10 +239,10 @@ export function AssetUploadPage() {
         <div className="p-5">
           <label className="flex cursor-pointer flex-col items-center justify-center rounded-[4px] border border-dashed border-[#323238] bg-[#111113] px-6 py-10 text-center transition-colors hover:border-[#F2542D]">
             <UploadCloud className="h-7 w-7 text-[#9898A0]" />
-            <span className="mt-2 text-[13px] font-medium text-[#EDEDEC]">
+            <span className="mt-2 text-body font-medium text-[#EDEDEC]">
               Drop `.glb` / `.gltf` binary or click to inspect in Web Worker
             </span>
-            <span className="mt-1 font-telemetry text-[11px] text-[#5C5C64]">
+            <span className="mt-1 font-telemetry text-label text-[#9898A0]">
               Current: {fileName}
             </span>
             <input type="file" accept=".glb,.gltf" onChange={onFileSelected} className="hidden" />
@@ -266,21 +266,21 @@ export function AssetUploadPage() {
           </div>
 
           {errorMsg ? (
-            <div className="mt-3 rounded-[4px] border border-[#F87171]/40 bg-[#111113] p-3 font-telemetry text-[11px] text-[#F87171]">
+            <div className="mt-3 rounded-[4px] border border-[#F87171]/40 bg-[#111113] p-3 font-telemetry text-label text-[#F87171]">
               {errorMsg}
             </div>
           ) : null}
 
           {uploadPartsProgress.length > 0 ? (
             <div className="mt-4 border-t border-[#242429] pt-3">
-              <div className="mb-2 flex items-center justify-between font-telemetry text-[11px]">
+              <div className="mb-2 flex items-center justify-between font-telemetry text-label">
                 <span className="text-[#9898A0]">MinIO Multipart Chunks (&gt;= 5 MiB)</span>
                 {uploadStatusBadge ? <StatusDot tone="sage" label={uploadStatusBadge} /> : null}
               </div>
               <div className="space-y-1.5">
                 {uploadPartsProgress.map((pct, i) => (
-                  <div key={i} className="flex items-center gap-2 font-telemetry text-[11px]">
-                    <span className="w-16 text-[#5C5C64]">Part #{i + 1}</span>
+                  <div key={i} className="flex items-center gap-2 font-telemetry text-label">
+                    <span className="w-16 text-[#9898A0]">Part #{i + 1}</span>
                     <div className="h-[2px] flex-1 bg-[#242429]">
                       <div className="h-full bg-[#34D399]" style={{ width: `${pct}%` }} />
                     </div>
@@ -304,7 +304,7 @@ export function AssetUploadPage() {
           title="Rust WASM Pre-Flight Audit Telemetry"
           right={
             elapsedMs !== null ? (
-              <span className="font-telemetry text-[11px] text-[#34D399]">{elapsedMs} ms</span>
+              <span className="font-telemetry text-label text-[#34D399]">{elapsedMs} ms</span>
             ) : null
           }
         />
@@ -349,14 +349,14 @@ export function AssetUploadPage() {
               tone="cyan"
             />
             <div className="border-b border-[#242429] px-3 py-2.5">
-              <div className="text-[11px] text-[#9898A0]">Full-Object SHA-256</div>
-              <div className="mt-1 break-all font-telemetry text-[11px] text-[#34D399]">
+              <div className="text-label text-[#9898A0]">Full-Object SHA-256</div>
+              <div className="mt-1 break-all font-telemetry text-label text-[#34D399]">
                 {lastAuditReport.sha256_hash}
               </div>
             </div>
           </div>
         ) : (
-          <div className="p-6 font-telemetry text-[12px] text-[#5C5C64]">
+          <div className="p-6 font-telemetry text-label text-[#9898A0]">
             Awaiting `.glb` drop or synthetic WASM worker audit...
           </div>
         )}

@@ -9,6 +9,7 @@ use asset_worker::worker::{
     JOB_REAPER_INTERVAL_SECONDS, WORKER_LEASE_SECONDS,
 };
 use std::time::Duration;
+use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
 use uuid::Uuid;
 
@@ -44,17 +45,30 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let kms_key_id = std::env::var("WORM_CHECKPOINT_KEY_ID")
         .unwrap_or_else(|_| "local-kms-ed25519".to_string());
 
+    // Shared shutdown signal — spawned tasks check this to stop cleanly.
+    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+
     tracing::info!(worker_id = %worker_id, kms_key_id = %kms_key_id, "tessera-asset-worker booted");
 
     // 1. Job Reaper (10s interval)
     let jr_pool = pool.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(JOB_REAPER_INTERVAL_SECONDS));
-        loop {
-            ticker.tick().await;
-            if let Ok(reaped) = run_job_reaper_once(&jr_pool, 10.0).await {
-                if !reaped.is_empty() {
-                    tracing::warn!(reaped_count = reaped.len(), "Job Reaper recovered expired leases");
+    let jr_handle = tokio::spawn({
+        let mut rx = shutdown_rx.clone();
+        async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(JOB_REAPER_INTERVAL_SECONDS));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        if let Ok(reaped) = run_job_reaper_once(&jr_pool, 10.0).await {
+                            if !reaped.is_empty() {
+                                tracing::warn!(reaped_count = reaped.len(), "Job Reaper recovered expired leases");
+                            }
+                        }
+                    }
+                    _ = rx.changed() => {
+                        tracing::info!("Job Reaper shutting down");
+                        return;
+                    }
                 }
             }
         }
@@ -63,22 +77,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 2. Lock Reaper (3s interval)
     let lr_pool = pool.clone();
     let lr_redis = redis.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(LOCK_REAPER_INTERVAL_SECONDS));
-        loop {
-            ticker.tick().await;
-            let _ = run_lock_reaper_once(&lr_pool, &lr_redis).await;
+    let lr_handle = tokio::spawn({
+        let mut rx = shutdown_rx.clone();
+        async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(LOCK_REAPER_INTERVAL_SECONDS));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let _ = run_lock_reaper_once(&lr_pool, &lr_redis).await;
+                    }
+                    _ = rx.changed() => {
+                        tracing::info!("Lock Reaper shutting down");
+                        return;
+                    }
+                }
+            }
         }
     });
 
     // 3. Outbox Relay (1s interval)
     let ob_pool = pool.clone();
     let ob_redis = redis.clone();
-    tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(OUTBOX_RELAY_INTERVAL_MS));
-        loop {
-            ticker.tick().await;
-            let _ = run_outbox_relay_once(&ob_pool, &ob_redis, 50).await;
+    let ob_handle = tokio::spawn({
+        let mut rx = shutdown_rx.clone();
+        async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(OUTBOX_RELAY_INTERVAL_MS));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let _ = run_outbox_relay_once(&ob_pool, &ob_redis, 50).await;
+                    }
+                    _ = rx.changed() => {
+                        tracing::info!("Outbox Relay shutting down");
+                        return;
+                    }
+                }
+            }
         }
     });
 
@@ -87,28 +121,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ac_s3 = s3.clone();
     let ac_key = signing_key.clone();
     let ac_key_id = kms_key_id.clone();
-    tokio::spawn(async move {
-        let mut ticker =
-            tokio::time::interval(Duration::from_secs(AUDIT_CHECKPOINT_INTERVAL_SECONDS));
-        loop {
-            ticker.tick().await;
-            let _ = run_audit_checkpointer_once(&ac_pool, &ac_s3, &ac_key, &ac_key_id).await;
+    let ac_handle = tokio::spawn({
+        let mut rx = shutdown_rx.clone();
+        async move {
+            let mut ticker =
+                tokio::time::interval(Duration::from_secs(AUDIT_CHECKPOINT_INTERVAL_SECONDS));
+            loop {
+                tokio::select! {
+                    _ = ticker.tick() => {
+                        let _ = run_audit_checkpointer_once(&ac_pool, &ac_s3, &ac_key, &ac_key_id).await;
+                    }
+                    _ = rx.changed() => {
+                        tracing::info!("Audit Checkpointer shutting down");
+                        return;
+                    }
+                }
+            }
         }
     });
 
-    // 5. Primary SKIP LOCKED Worker Loop
-    loop {
-        match claim_next_job(&pool, &worker_id, WORKER_LEASE_SECONDS).await {
-            Ok(Some(job)) => {
-                if let Err(err) = execute_claimed_job(&pool, &s3, &job).await {
-                    tracing::error!(job_id = %job.job_id, error = %err, "worker job failed");
-                }
-            }
-            Ok(None) => tokio::time::sleep(Duration::from_millis(250)).await,
-            Err(err) => {
-                tracing::error!(error = %err, "worker claim loop error");
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-        }
-    }
+    // Wait for SIGTERM or SIGINT
+    tokio::select! {
+        biased;
+        _ = async {
+            let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("failed to listen for SIGTERM");
+            sig.recv().await;
+            tracing::info!("received SIGTERM");
+            let _ = shutdown_tx.send(true);
+        } => {}
+        _ = async {
+            let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
+                .expect("failed to listen for SIGINT");
+            sig.recv().await;
+            tracing::info!("received SIGINT");
+            let _ = shutdown_tx.send(true);
+        } => {}
+    };
+
+    tracing::info!("shutdown signal received, waiting for background tasks...");
+
+    // Abort signal handlers since we've already triggered shutdown
+    // Drop pool and s3 references to allow graceful exit
+
+    // Join all background tasks — they'll complete their current iteration and exit
+    jr_handle.await.ok();
+    lr_handle.await.ok();
+    ob_handle.await.ok();
+    ac_handle.await.ok();
+
+    tracing::info!("all background tasks drained, exiting cleanly");
+    Ok(())
 }

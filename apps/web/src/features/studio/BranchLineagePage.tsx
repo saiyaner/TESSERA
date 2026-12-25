@@ -22,7 +22,7 @@ export function BranchLineagePage() {
     <div className="flex h-full flex-col overflow-y-auto bg-[#111113]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242429] bg-[#161619] px-5 py-3">
         <div>
-          <div className="font-telemetry text-[11px] text-[#5C5C64] uppercase">
+          <div className="font-telemetry text-label text-[#9898A0] uppercase">
             Screen 11 &bull; Scene Branching &amp; Snapshots
           </div>
           <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
@@ -34,7 +34,7 @@ export function BranchLineagePage() {
             value={newBranchName}
             onChange={(e) => setNewBranchName(e.target.value)}
             placeholder="feat/new-variant"
-            className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-[12px] text-[#EDEDEC]"
+            className="rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
           />
           <PrimaryButton onClick={handleFork}>
             <GitBranch className="h-3.5 w-3.5" />
@@ -59,12 +59,12 @@ export function BranchLineagePage() {
                   }`}
                 >
                   <div>
-                    <div className="flex items-center gap-2 font-telemetry text-[12px] text-[#EDEDEC]">
+                    <div className="flex items-center gap-2 font-telemetry text-label text-[#EDEDEC]">
                       <GitBranch className="h-3.5 w-3.5 text-[#F2542D]" />
                       {b.name}
                       {b.is_release_locked ? <Lock className="h-3 w-3 text-[#34D399]" /> : null}
                     </div>
-                    <div className="mt-0.5 font-telemetry text-[11px] text-[#5C5C64]">
+                    <div className="mt-0.5 font-telemetry text-label text-[#9898A0]">
                       base {b.base_snapshot_id ?? "—"} &rarr; head {b.head_snapshot_id ?? "—"}
                     </div>
                   </div>
@@ -126,7 +126,7 @@ export function BranchLineagePage() {
             onChange={(e) => setScrubIndex(Number(e.target.value))}
             className="w-full accent-[#F2542D]"
           />
-          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 font-telemetry text-[12px]">
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 font-telemetry text-label">
             <span className="text-[#EDEDEC]">
               {activeSnap?.id ?? "—"} &bull; {activeSnap?.branchName ?? "main"} &bull; Seq #
               {activeSnap?.sequence ?? 0}

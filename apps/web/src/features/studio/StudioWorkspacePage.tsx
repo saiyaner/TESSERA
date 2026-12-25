@@ -308,17 +308,18 @@ export function StudioWorkspacePage({
 
   const renderRollbackBanner = () =>
     rollbackBanner ? (
-      <div className="flex items-center justify-between gap-3 border-b border-[#F87171]/40 bg-[#1E1E22] px-3 py-2 font-telemetry text-[11px] text-[#F87171]">
+      <div className="flex items-center justify-between gap-3 border-b border-[#F87171]/40 bg-[#1E1E22] px-4 py-2.5 font-telemetry text-caption text-[#F87171]">
         <span className="inline-flex items-center gap-2">
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <AlertTriangle className="h-4 w-4 shrink-0" />
           <strong>{rollbackBanner.errorCode}:</strong> {rollbackBanner.message}
         </span>
         <button
           type="button"
           onClick={dismissRollbackBanner}
+          aria-label="Dismiss rollback notice"
           className="text-[#9898A0] hover:text-[#EDEDEC]"
         >
-          <X className="h-3.5 w-3.5" />
+          <X className="h-4 w-4" />
         </button>
       </div>
     ) : null;
@@ -380,8 +381,8 @@ export function StudioWorkspacePage({
         {renderCommandPalette()}
         <div className="flex h-full max-h-[844px] w-full max-w-[390px] flex-col overflow-hidden border border-[#242429] bg-[#111113]">
           {renderRollbackBanner()}
-          <div className="flex h-[44px] items-center justify-between border-b border-[#242429] bg-[#161619] px-3">
-            <span className="text-[12px] font-semibold text-[#EDEDEC]">
+          <div className="flex h-12 items-center justify-between border-b border-[#242429] bg-[#161619] px-3">
+            <span className="text-label font-semibold text-[#EDEDEC]">
               {activeScene?.name ?? "EV-09"} &bull; main
             </span>
             <StatusDot tone="sage" label="Screen 04 Mobile" />
@@ -402,45 +403,45 @@ export function StudioWorkspacePage({
           </div>
 
           <div className="flex min-h-0 flex-1 flex-col rounded-t-[12px] border-t border-[#323238] bg-[#161619]">
-            <button
-              type="button"
-              onClick={() => setMobileSheetExpanded((v) => !v)}
-              className="flex h-[24px] w-full items-center justify-center"
-            >
-              <span className="h-[3px] w-10 rounded-full bg-[#323238]" />
-            </button>
-            <div className="grid grid-cols-3 border-b border-[#242429]">
-              {(["Pins", "Budget", "Release"] as const).map((tab) => (
-                <button
-                  key={tab}
-                  type="button"
-                  onClick={() => setMobileTab(tab)}
-                  className={`h-[44px] text-[12px] font-medium ${
-                    mobileTab === tab
-                      ? "border-b-2 border-[#F2542D] text-[#EDEDEC]"
-                      : "text-[#9898A0]"
-                  }`}
-                >
-                  {tab}
-                </button>
-              ))}
-            </div>
-            <div className="flex-1 overflow-y-auto">
-              {mobileTab === "Pins" ? (
-                <div className="divide-y divide-[#242429]">
-                  {annotations.map((p) => (
-                    <div key={p.id} className="px-3 py-3">
-                      <div className="flex items-center justify-between">
-                        <span className="font-telemetry text-[12px] text-[#EDEDEC]">
-                          #{String(p.pin_number).padStart(2, "0")} {p.title}
-                        </span>
-                        <StatusDot tone={p.severity === "BLOCKER" ? "crimson" : "ochre"} />
-                      </div>
-                      <p className="mt-1 text-[12px] text-[#9898A0]">{p.body}</p>
+          <button
+            type="button"
+            onClick={() => setMobileSheetExpanded((v) => !v)}
+            className="flex h-7 w-full items-center justify-center"
+          >
+            <span className="h-[3px] w-10 rounded-full bg-[#323238]" />
+          </button>
+          <div className="grid grid-cols-3 border-b border-[#242429]">
+            {(["Pins", "Budget", "Release"] as const).map((tab) => (
+              <button
+                key={tab}
+                type="button"
+                onClick={() => setMobileTab(tab)}
+                className={`h-12 text-label font-medium ${
+                  mobileTab === tab
+                    ? "border-b-2 border-[#F2542D] text-[#EDEDEC]"
+                    : "text-[#9898A0]"
+                }`}
+              >
+                {tab}
+              </button>
+            ))}
+          </div>
+          <div className="flex-1 overflow-y-auto">
+            {mobileTab === "Pins" ? (
+              <div className="divide-y divide-[#242429]">
+                {annotations.map((p) => (
+                  <div key={p.id} className="px-3 py-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-telemetry text-label text-[#EDEDEC]">
+                        #{String(p.pin_number).padStart(2, "0")} {p.title}
+                      </span>
+                      <StatusDot tone={p.severity === "BLOCKER" ? "crimson" : "ochre"} />
                     </div>
-                  ))}
-                </div>
-              ) : mobileTab === "Budget" ? (
+                    <p className="mt-1.5 text-caption text-[#9898A0]">{p.body}</p>
+                  </div>
+                ))}
+              </div>
+            ) : mobileTab === "Budget" ? (
                 <div>
                   <HairlineKvRow
                     label="Triangles"
@@ -459,15 +460,15 @@ export function StudioWorkspacePage({
                   />
                 </div>
               ) : (
-                <div className="space-y-2 p-3">
-                  <div className="font-telemetry text-[12px] text-[#EDEDEC]">
+                <div className="space-y-3 p-4">
+                  <div className="font-telemetry text-label text-[#EDEDEC]">
                     Release Gate Readiness: {passedGates}/6
                   </div>
                   <PrimaryButton
-                    className="h-[44px] w-full"
+                    className="h-11 w-full"
                     onClick={() => setActiveScreen("13_release_signoff")}
                   >
-                    Open 6-Gate Release Sign-Off
+                    Open release sign-off
                   </PrimaryButton>
                 </div>
               )}
@@ -490,7 +491,7 @@ export function StudioWorkspacePage({
           <StudioViewport {...sharedViewportProps} />
 
           {tabletDrawerOpen ? (
-            <aside className="absolute top-3 right-3 bottom-16 z-20 w-[304px] overflow-hidden rounded-[6px] border border-[#323238] bg-[#161619]/90 backdrop-blur-md">
+            <aside className="absolute top-4 right-4 bottom-20 z-20 w-[340px] overflow-hidden rounded-[6px] border border-[#323238] bg-[#161619]/90 backdrop-blur-md">
               <ContextualInspector
                 compact
                 onToggleEditMode={handleToggleEditMode}
@@ -503,22 +504,21 @@ export function StudioWorkspacePage({
             </aside>
           ) : null}
 
-          <div className="absolute bottom-3 left-1/2 z-20 flex h-[46px] -translate-x-1/2 items-center gap-2 rounded-[6px] border border-[#323238] bg-[#1A1A1E]/90 px-3 backdrop-blur-md">
-            <span className="font-telemetry text-[11px] text-[#5C5C64]">Screen 03 Tablet</span>
-            <GhostButton onClick={() => setTabletDrawerOpen((v) => !v)} className="h-[34px]">
-              <SlidersHorizontal className="h-3.5 w-3.5" />
-              {tabletDrawerOpen ? "Hide Drawer" : "Inspector"}
+          <div className="absolute bottom-4 left-1/2 z-20 flex h-14 -translate-x-1/2 items-center gap-2 rounded-[8px] border border-[#323238] bg-[#1A1A1E]/90 px-3 backdrop-blur-md">
+            <GhostButton onClick={() => setTabletDrawerOpen((v) => !v)} className="h-10">
+              <SlidersHorizontal className="h-4 w-4" />
+              {tabletDrawerOpen ? "Hide inspector" : "Inspector"}
             </GhostButton>
-            <GhostButton onClick={triggerHotSwap} className="h-[34px]">
-              <Zap className="h-3.5 w-3.5 text-[#34D399]" />
-              Hot-Swap
+            <GhostButton onClick={triggerHotSwap} className="h-10">
+              <Zap className="h-4 w-4 text-[#34D399]" />
+              Hot-swap
             </GhostButton>
             <PrimaryButton
               onClick={() => dropPin("Tablet field pin", "INFO")}
-              className="h-[34px]"
+              className="h-10"
             >
-              <MapPin className="h-3.5 w-3.5" />
-              Drop Pin
+              <MapPin className="h-4 w-4" />
+              Drop pin
             </PrimaryButton>
           </div>
         </div>
@@ -535,7 +535,7 @@ export function StudioWorkspacePage({
       {renderRollbackBanner()}
       <div className="flex min-h-0 flex-1">
         {leftPanelOpen ? (
-          <aside className="hidden w-[248px] shrink-0 border-r border-[#242429] lg:block">
+          <aside className="hidden w-[288px] shrink-0 border-r border-[#242429] lg:block">
             <HierarchyOutliner onQuickAdd={() => setQuickAddOpen(true)} />
           </aside>
         ) : null}
@@ -544,15 +544,15 @@ export function StudioWorkspacePage({
           <StudioViewport {...sharedViewportProps} />
 
           {/* Top-Left Panel Expand / Edit Pill / Live Stream Badge / Rollback Test */}
-          <div className="pointer-events-none absolute top-3 left-3 z-20 flex flex-wrap items-center gap-2">
+          <div className="pointer-events-none absolute top-4 left-4 z-20 flex flex-wrap items-center gap-2.5">
             {!leftPanelOpen ? (
               <button
                 type="button"
                 title="Open Outliner ([)"
                 onClick={toggleLeftPanel}
-                className="pointer-events-auto inline-flex h-[28px] items-center gap-1 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-2 font-telemetry text-[10px] text-[#EDEDEC] backdrop-blur-sm hover:border-[#F2542D]"
+                className="pointer-events-auto inline-flex h-9 items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-3 text-label text-[#EDEDEC] backdrop-blur-sm hover:border-[#F2542D]"
               >
-                <PanelLeftOpen className="h-3.5 w-3.5 text-[#F2542D]" />
+                <PanelLeftOpen className="h-4 w-4 text-[#F2542D]" />
                 Outliner
               </button>
             ) : null}
@@ -561,22 +561,23 @@ export function StudioWorkspacePage({
               <button
                 type="button"
                 onClick={handleToggleEditMode}
-                className="pointer-events-auto inline-flex items-center gap-1.5 rounded-[4px] bg-[#F2542D] px-2.5 py-1 font-telemetry text-[11px] font-semibold text-[#111113] shadow-lg"
+                title="Exit edit mode (Tab)"
+                className="pointer-events-auto inline-flex h-9 items-center gap-2 rounded-[4px] bg-[#F2542D] px-3 text-label font-semibold text-[#111113] shadow-lg"
               >
-                <Hexagon className="h-3 w-3" />
-                EDIT MODE &bull; {editSubMode.charAt(0).toUpperCase() + editSubMode.slice(1)} (Tab to exit)
+                <Hexagon className="h-4 w-4" />
+                Edit · {editSubMode.charAt(0).toUpperCase() + editSubMode.slice(1)}
               </button>
             ) : null}
 
-            <div className="pointer-events-auto inline-flex items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-2.5 py-1 font-telemetry text-[11px] backdrop-blur-sm">
-              <Layers className="h-3 w-3 text-[#9898A0]" />
+            <div className="pointer-events-auto inline-flex h-9 max-w-[260px] items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-3 backdrop-blur-sm">
+              <Layers className="h-4 w-4 shrink-0 text-[#9898A0]" />
               <StatusDot
                 tone={assetStreamStage === "MESHOPT_KTX2_HOTSWAPPED" ? "sage" : "ochre"}
                 label={
                   activeGlbFileName
-                    ? `GLB LOADED: ${activeGlbFileName}`
+                    ? activeGlbFileName
                     : assetStreamStage === "MESHOPT_KTX2_HOTSWAPPED"
-                      ? "MESHOPT / KTX2 HOT-SWAPPED"
+                      ? "Meshopt + KTX2"
                       : `${liveStats.triangles.toLocaleString()} tris • ${liveStats.meshes} meshes`
                 }
               />
@@ -584,10 +585,11 @@ export function StudioWorkspacePage({
 
             <GhostButton
               onClick={simulateStaleLockRollback}
-              className="pointer-events-auto bg-[#161619]/90 text-[11px] backdrop-blur-sm"
+              className="pointer-events-auto bg-[#161619]/90 backdrop-blur-sm"
+              title="Simulate a stale lock and selective rollback"
             >
-              <Crosshair className="h-3 w-3" />
-              Test Selective Rollback
+              <Crosshair className="h-4 w-4" />
+              Simulate rollback
             </GhostButton>
           </div>
 
@@ -596,9 +598,9 @@ export function StudioWorkspacePage({
               type="button"
               title="Open Inspector (])"
               onClick={toggleRightPanel}
-              className="absolute right-3 bottom-20 z-20 inline-flex h-[28px] items-center gap-1 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-2 font-telemetry text-[10px] text-[#EDEDEC] backdrop-blur-sm hover:border-[#F2542D]"
+              className="absolute right-4 bottom-24 z-20 inline-flex h-9 items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-3 text-label text-[#EDEDEC] backdrop-blur-sm hover:border-[#F2542D]"
             >
-              <PanelRightOpen className="h-3.5 w-3.5 text-[#F2542D]" />
+              <PanelRightOpen className="h-4 w-4 text-[#F2542D]" />
               Inspector
             </button>
           ) : null}
@@ -616,7 +618,7 @@ export function StudioWorkspacePage({
         </main>
 
         {rightPanelOpen ? (
-          <aside className="hidden w-[304px] shrink-0 border-l border-[#242429] xl:block">
+          <aside className="hidden w-[344px] shrink-0 border-l border-[#242429] xl:block">
             <ContextualInspector
               onToggleEditMode={handleToggleEditMode}
               onExtrude={handleExtrude}

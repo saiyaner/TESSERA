@@ -40,7 +40,7 @@ export function ViewCubeGizmo({
             <polygon points="3,7 12,12 12,22 3,17" fill="#1E1E24" stroke="#5C5C64" strokeWidth="1" />
             <polygon points="21,7 12,12 12,22 21,17" fill="#161619" stroke="#F2542D" strokeWidth="1" />
           </svg>
-          <span className="font-telemetry text-[9px] tracking-[0.06em] text-[#5C5C64] uppercase">
+          <span className="font-telemetry text-caption tracking-[0.06em] text-[#9898A0] uppercase">
             View
           </span>
         </div>
@@ -52,7 +52,7 @@ export function ViewCubeGizmo({
               type="button"
               title={btn.title}
               onClick={() => onSelectView(btn.id)}
-              className="flex h-[22px] w-[28px] items-center justify-center rounded-[3px] border border-[#242429] bg-[#111113] font-telemetry text-[9px] font-medium text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC]"
+              className="flex h-[22px] w-[28px] items-center justify-center rounded-[3px] border border-[#242429] bg-[#111113] font-telemetry text-caption font-medium text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC]"
             >
               {btn.label}
             </button>
@@ -63,7 +63,7 @@ export function ViewCubeGizmo({
           type="button"
           title="Focus Selected Node (F)"
           onClick={onFocusSelected}
-          className="mt-1 flex h-[22px] w-full items-center justify-center gap-1 rounded-[3px] border border-[#242429] bg-[#111113] font-telemetry text-[9px] text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC]"
+          className="mt-1 flex h-[22px] w-full items-center justify-center gap-1 rounded-[3px] border border-[#242429] bg-[#111113] font-telemetry text-caption text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC]"
         >
           <Focus className="h-2.5 w-2.5 text-[#F2542D]" />
           Focus (F)

@@ -51,6 +51,27 @@ export interface MaterialSpec {
   metalness: number;
   roughness: number;
   clearcoat?: number;
+  clearcoatRoughness?: number;
+  /** Index of refraction (glass ≈ 1.5, diamond ≈ 2.4). Default 1.5. */
+  ior?: number;
+  /** Dielectric specular intensity multiplier. Default 1. */
+  specularIntensity?: number;
+  /** 0 = opaque, 1 = full transmission (glass-like). Default 0. */
+  transmission?: number;
+  /** Refraction volume thickness for transmission. Default 0. */
+  thickness?: number;
+  attenuationColor?: string;
+  attenuationDistance?: number;
+  /** Fabric-like retro-reflection sheen amount (0..1). Default 0. */
+  sheen?: number;
+  sheenRoughness?: number;
+  sheenColor?: string;
+  /** Anisotropic highlight stretch for brushed metal (0..1). Default 0. */
+  anisotropy?: number;
+  /** Thin-film iridescence (0..1). Default 0. */
+  iridescence?: number;
+  /** Environment map brightness multiplier. Default 1.15. */
+  envMapIntensity?: number;
   opacity?: number;
   emissive?: string;
   emissiveIntensity?: number;

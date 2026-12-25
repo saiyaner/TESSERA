@@ -10,17 +10,17 @@ const DOT_COLOR: Record<DotTone, string> = {
   muted: "bg-[#5C5C64]",
 };
 
-/** Restrained 6px semantic circle indicator (DESIGN.md §1.4 & §2.1). */
+/** Restrained 7px semantic circle indicator with a readable caption label. */
 export function StatusDot({ tone, label }: { tone: DotTone; label?: string }) {
   return (
-    <span className="inline-flex items-center gap-1.5 text-[12px] text-[#EDEDEC]">
-      <span className={`inline-block h-[6px] w-[6px] shrink-0 rounded-full ${DOT_COLOR[tone]}`} />
-      {label ? <span className="font-telemetry text-[11px]">{label}</span> : null}
+    <span className="inline-flex items-center gap-2 text-label text-[#EDEDEC]">
+      <span className={`inline-block h-[7px] w-[7px] shrink-0 rounded-full ${DOT_COLOR[tone]}`} />
+      {label ? <span className="font-telemetry text-caption">{label}</span> : null}
     </span>
   );
 }
 
-/** Signature Signal Vermilion (#F2542D) primary CTA button with 4px mechanical radius. */
+/** Signature Signal Vermilion (#F2542D) primary CTA button. */
 export function PrimaryButton({
   className = "",
   children,
@@ -29,7 +29,7 @@ export function PrimaryButton({
   return (
     <button
       type="button"
-      className={`inline-flex items-center justify-center gap-1.5 rounded-[4px] bg-[#F2542D] px-3 py-1.5 text-[12px] font-medium text-[#111113] transition-colors duration-100 hover:bg-[#D9431F] disabled:cursor-not-allowed disabled:opacity-40 ${className}`}
+      className={`inline-flex items-center justify-center gap-2 rounded-[4px] bg-[#F2542D] px-4 py-2 text-label font-semibold text-[#111113] transition-colors duration-100 hover:bg-[#D9431F] disabled:cursor-not-allowed disabled:opacity-40 ${className}`}
       {...props}
     >
       {children}
@@ -47,7 +47,7 @@ export function GhostButton({
   return (
     <button
       type="button"
-      className={`inline-flex items-center justify-center gap-1.5 rounded-[4px] border px-2.5 py-1.5 text-[12px] font-medium transition-colors duration-100 ${
+      className={`inline-flex items-center justify-center gap-2 rounded-[4px] border px-3 py-2 text-label font-medium transition-colors duration-100 ${
         active
           ? "border-[#F2542D] bg-[#1E1E22] text-[#EDEDEC]"
           : "border-[#242429] bg-transparent text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
@@ -59,7 +59,7 @@ export function GhostButton({
   );
 }
 
-/** Edge-to-edge section header label (11px uppercase tracked micro-label). */
+/** Edge-to-edge section header label (12px uppercase tracked micro-label). */
 export function SectionHeader({
   title,
   right,
@@ -68,8 +68,8 @@ export function SectionHeader({
   right?: ReactNode;
 }) {
   return (
-    <div className="flex h-[34px] items-center justify-between border-b border-[#242429] px-3">
-      <span className="text-[11px] font-medium tracking-[0.04em] text-[#5C5C64] uppercase">
+    <div className="flex h-11 items-center justify-between border-b border-[#242429] px-4">
+      <span className="text-caption font-semibold tracking-[0.06em] text-[#9898A0] uppercase">
         {title}
       </span>
       {right}
@@ -77,7 +77,7 @@ export function SectionHeader({
   );
 }
 
-/** Flat hairline key-value telemetry row with optional 2px budget progress bar. */
+/** Flat hairline key-value telemetry row with optional budget progress bar. */
 export function HairlineKvRow({
   label,
   value,
@@ -97,18 +97,18 @@ export function HairlineKvRow({
         : "bg-[#34D399]";
 
   return (
-    <div className="border-b border-[#242429] px-3 py-2">
-      <div className="flex items-center justify-between gap-2 text-[12px]">
+    <div className="border-b border-[#242429] px-4 py-3">
+      <div className="flex items-center justify-between gap-3 text-label">
         <span className="text-[#9898A0]">{label}</span>
-        <span className="inline-flex items-center gap-1.5 font-telemetry text-[#EDEDEC]">
+        <span className="inline-flex items-center gap-2 font-telemetry text-[#EDEDEC]">
           {tone ? <StatusDot tone={tone} /> : null}
           {value}
         </span>
       </div>
       {progressPct !== undefined ? (
-        <div className="mt-1.5 h-[2px] w-full bg-[#242429]">
+        <div className="mt-2 h-[3px] w-full rounded-full bg-[#242429]">
           <div
-            className={`h-full ${barColor}`}
+            className={`h-full rounded-full ${barColor}`}
             style={{ width: `${Math.min(100, Math.max(0, progressPct))}%` }}
           />
         </div>

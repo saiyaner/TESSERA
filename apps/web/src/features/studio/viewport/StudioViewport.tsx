@@ -9,6 +9,7 @@ import {
   type ReactNode,
 } from "react";
 import * as THREE from "three";
+import { EffectComposer, SSAO, Bloom, Vignette } from "@react-three/postprocessing";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { TransformControls } from "three/examples/jsm/controls/TransformControls.js";
 import type { RemoteCursor } from "../../../sandbox/fixtures";
@@ -34,6 +35,7 @@ import {
   EnvironmentRig,
   invalidateRoomEnvironmentPmrem,
 } from "./EnvironmentRig";
+import { SceneEnvironmentProbe } from "./SceneEnvironmentProbe";
 import { LoadedGlbModel, SceneNodeRenderer } from "./SceneNodeRenderer";
 import { installBvhAcceleration, studioSceneRegistry } from "./SceneRegistry";
 import { ViewCubeGizmo, type CameraPresetView } from "./ViewCubeGizmo";
@@ -80,12 +82,13 @@ export interface StudioViewportProps {
   tintAccent?: string;
 }
 
-export const STUDIO_VIEWPORT_DPR: [number, number] = [1, 1.5];
+export const STUDIO_VIEWPORT_DPR: [number, number] = [1, 2];
 
 export const STUDIO_VIEWPORT_GL_OPTIONS = {
   antialias: true,
-  powerPreference: "default" as const,
+  powerPreference: "high-performance" as const,
   toneMapping: THREE.AgXToneMapping,
+  shadowMapType: THREE.PCFSoftShadowMap,
 };
 
 class ViewportErrorBoundary extends Component<
@@ -112,13 +115,13 @@ class ViewportErrorBoundary extends Component<
           <div className="text-[14px] font-semibold text-[#EDEDEC]">
             WebGL Viewport Unavailable
           </div>
-          <p className="mt-1 max-w-xs text-[12px] text-[#9898A0]">
+          <p className="mt-1 max-w-xs text-label text-[#9898A0]">
             {this.state.message}
           </p>
           <button
             type="button"
             onClick={() => window.location.reload()}
-            className="mt-4 rounded-[4px] bg-[#F2542D] px-3 py-1.5 text-[12px] font-medium text-[#111113] hover:bg-[#D9431F]"
+            className="mt-4 rounded-[4px] bg-[#F2542D] px-3 py-1.5 text-label font-medium text-[#111113] hover:bg-[#D9431F]"
           >
             Reload Viewport
           </button>
@@ -591,6 +594,11 @@ function SceneInner({
   return (
     <>
       <EnvironmentRig environment={environment} />
+      <SceneEnvironmentProbe
+        preset={environment.preset}
+        sceneVersion={glbLoadSeq + meshEvalSeq}
+        nodes={nodes}
+      />
 
       <StableControlsRig
         selectedNodeId={selectedNodeId}
@@ -691,6 +699,33 @@ function SceneInner({
           );
         })}
       </group>
+
+      {/* Blender-Eevee-style post: SSAO grounding, gentle bloom on emissive/specular highlights, cinematic vignette.
+          Bypassed in Wireframe/Normals modes where AO would be misleading. */}
+      {shadingMode !== "Wireframe" && shadingMode !== "Normals" ? (
+        <EffectComposer multisampling={4}>
+          <SSAO
+            samples={24}
+            radius={0.18}
+            distanceThreshold={0.55}
+            distanceFalloff={0.35}
+            rangeThreshold={0.012}
+            rangeFalloff={0.01}
+            luminanceInfluence={0.55}
+            intensity={18}
+            bias={0.012}
+            fade={0.008}
+          />
+          <Bloom
+            intensity={0.35}
+            luminanceThreshold={1.05}
+            luminanceSmoothing={0.28}
+            mipmapBlur
+            radius={0.72}
+          />
+          <Vignette eskil={false} offset={0.22} darkness={0.52} />
+        </EffectComposer>
+      ) : null}
     </>
   );
 }
@@ -869,13 +904,13 @@ export function StudioViewport({
           <div className="text-[14px] font-semibold text-[#EDEDEC]">
             WebGL Context Lost
           </div>
-          <p className="mt-1 max-w-xs text-[12px] text-[#9898A0]">
+          <p className="mt-1 max-w-xs text-label text-[#9898A0]">
             GPU context terputus sementara. State scene CRDT tetap aman dan akan dirender ulang begitu konteks pulih.
           </p>
           <button
             type="button"
             onClick={() => window.location.reload()}
-            className="mt-4 rounded-[4px] bg-[#F2542D] px-3 py-1.5 text-[12px] font-medium text-[#111113] hover:bg-[#D9431F]"
+            className="mt-4 rounded-[4px] bg-[#F2542D] px-3 py-1.5 text-label font-medium text-[#111113] hover:bg-[#D9431F]"
           >
             Reload Viewport
           </button>

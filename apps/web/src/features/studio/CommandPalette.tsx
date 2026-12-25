@@ -391,9 +391,9 @@ export function CommandPalette({
         role="dialog"
         aria-label="Command Palette"
         onMouseDown={(e) => e.stopPropagation()}
-        className="w-full max-w-[520px] overflow-hidden rounded-[8px] border border-[#323238] bg-[#161619] shadow-2xl"
+        className="w-full max-w-[600px] overflow-hidden rounded-[8px] border border-[#323238] bg-[#161619] shadow-2xl"
       >
-        <div className="flex items-center gap-2 border-b border-[#242429] px-3 py-2.5">
+        <div className="flex items-center gap-3 border-b border-[#242429] px-4 py-3">
           <Search className="h-4 w-4 text-[#9898A0]" />
           <input
             ref={inputRef}
@@ -415,17 +415,17 @@ export function CommandPalette({
                 setCommandPaletteOpen(false);
               }
             }}
-            placeholder="Search actions, primitives, lighting, export, pipeline..."
-            className="w-full bg-transparent text-[13px] text-[#EDEDEC] placeholder-[#5C5C64] outline-none"
+            placeholder="Search actions and settings"
+            className="w-full bg-transparent text-body text-[#EDEDEC] placeholder-[#9898A0] outline-none"
           />
-          <kbd className="rounded-[3px] border border-[#242429] bg-[#111113] px-1.5 py-0.5 font-telemetry text-[10px] text-[#5C5C64]">
+          <kbd className="rounded-[3px] border border-[#242429] bg-[#111113] px-2 py-0.5 font-telemetry text-caption text-[#9898A0]">
             ESC
           </kbd>
         </div>
 
-        <div className="max-h-[340px] overflow-y-auto py-1">
+        <div className="max-h-[440px] overflow-y-auto py-2">
           {filtered.length === 0 ? (
-            <div className="px-4 py-6 text-center text-[12px] text-[#5C5C64]">
+            <div className="px-4 py-8 text-center text-label text-[#9898A0]">
               Tidak ada aksi yang cocok dengan &ldquo;{query}&rdquo;.
             </div>
           ) : (
@@ -438,23 +438,23 @@ export function CommandPalette({
                   type="button"
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => runItem(item)}
-                  className={`flex w-full items-center justify-between px-3 py-2 text-left text-[12px] transition-colors ${
+                  className={`flex w-full items-center justify-between px-4 py-3 text-left text-label transition-colors ${
                     selected ? "bg-[#1E1E22] text-[#EDEDEC]" : "text-[#9898A0]"
                   }`}
                 >
-                  <span className="flex items-center gap-2.5">
+                  <span className="flex items-center gap-3">
                     <Icon
-                      className={`h-3.5 w-3.5 ${
-                        selected ? "text-[#F2542D]" : "text-[#5C5C64]"
+                      className={`h-4 w-4 ${
+                        selected ? "text-[#F2542D]" : "text-[#9898A0]"
                       }`}
                     />
-                    <span className="font-telemetry text-[10px] uppercase text-[#5C5C64]">
+                    <span className="font-telemetry text-caption uppercase text-[#9898A0]">
                       {item.group}
                     </span>
                     <span className="text-[#EDEDEC]">{item.label}</span>
                   </span>
                   {item.hint ? (
-                    <kbd className="rounded-[3px] border border-[#242429] bg-[#111113] px-1.5 py-0.5 font-telemetry text-[10px] text-[#5C5C64]">
+                    <kbd className="rounded-[3px] border border-[#242429] bg-[#111113] px-2 py-0.5 font-telemetry text-caption text-[#9898A0]">
                       {item.hint}
                     </kbd>
                   ) : null}
