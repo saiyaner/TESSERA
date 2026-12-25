@@ -55,7 +55,7 @@ function validateScalar(value: unknown, name: string): number {
   return value;
 }
 
-function validateIdList(raw: unknown, name: string): number[] {
+function validateIdList(raw: unknown, name: string): void {
   if (!Array.isArray(raw)) {
     throw new MeshKernelError(`invalid mesh op parameter: ${name} must be an array`);
   }
@@ -64,7 +64,6 @@ function validateIdList(raw: unknown, name: string): number[] {
       `invalid mesh op parameter: ${name} length ${raw.length} exceeds maximum ${MAX_ID_COUNT}`
     );
   }
-  const ids: number[] = [];
   for (const v of raw) {
     if (
       typeof v !== "number" ||
@@ -75,9 +74,7 @@ function validateIdList(raw: unknown, name: string): number[] {
     ) {
       throw new MeshKernelError(`invalid mesh op parameter: ${name} contains an invalid id`);
     }
-    ids.push(v);
   }
-  return ids;
 }
 
 function validateMeshOp(raw: unknown): void {
@@ -150,16 +147,20 @@ export interface EvaluatedMeshData {
 
 type Vec3Tuple = [number, number, number];
 
-function edgeKey(a: number, b: number): string {
-  return a <= b ? `${a},${b}` : `${b},${a}`;
+/**
+ * Packed numeric pair-key stride. `MAX_VERTS` / `MAX_FACES` are 100_000, far
+ * below this stride, so every id fits and `a * KEY_STRIDE + b` stays a safe
+ * integer while preserving lexicographic `(a, b)` ordering (matching Rust's
+ * packed u64 keys).
+ */
+const KEY_STRIDE = 1 << 20;
+
+function edgeKey(a: number, b: number): number {
+  return a <= b ? a * KEY_STRIDE + b : b * KEY_STRIDE + a;
 }
 
-function canonEdge(a: number, b: number): [number, number] {
-  return a <= b ? [a, b] : [b, a];
-}
-
-function pairKey(a: number, b: number): string {
-  return `${a},${b}`;
+function pairKey(a: number, b: number): number {
+  return a * KEY_STRIDE + b;
 }
 
 function add3(a: Vec3Tuple, b: Vec3Tuple): Vec3Tuple {
@@ -678,21 +679,26 @@ export class EditableMeshTs {
 
   /** Canonical lexicographically sorted unique undirected edges. */
   extractEdges(): Array<[number, number]> {
-    const map = new Map<string, [number, number]>();
+    const keys = new Set<number>();
+    const vertexCount = this.vertices.length;
     for (const face of this.faces) {
       const k = face.length;
       if (k < 2) continue;
       for (let i = 0; i < k; i += 1) {
         const a = face[i] ?? 0;
         const b = face[(i + 1) % k] ?? 0;
-        if (a !== b && a < this.vertices.length && b < this.vertices.length) {
-          const [ca, cb] = canonEdge(a, b);
-          map.set(edgeKey(ca, cb), [ca, cb]);
+        if (a !== b && a < vertexCount && b < vertexCount) {
+          keys.add(edgeKey(a, b));
         }
       }
     }
-    const list = Array.from(map.values());
-    list.sort((e1, e2) => (e1[0] !== e2[0] ? e1[0] - e2[0] : e1[1] - e2[1]));
+    const sorted = Array.from(keys).sort((x, y) => x - y);
+    const list: Array<[number, number]> = new Array(sorted.length);
+    for (let i = 0; i < sorted.length; i += 1) {
+      const key = sorted[i] ?? 0;
+      const a = Math.floor(key / KEY_STRIDE);
+      list[i] = [a, key - a * KEY_STRIDE];
+    }
     return list;
   }
 
@@ -751,20 +757,27 @@ export class EditableMeshTs {
 
   extrudeFaces(faceIds: number[], distance: number): void {
     validateScalar(distance, "distance");
-    const selected = Array.from(
-      new Set(faceIds.filter((i) => Number.isInteger(i) && i >= 0 && i < this.faces.length))
-    ).sort((a, b) => a - b);
+    const selectedSet = new Set<number>();
+    for (const i of faceIds) {
+      if (Number.isInteger(i) && i >= 0 && i < this.faces.length) selectedSet.add(i);
+    }
+    const selected = Array.from(selectedSet).sort((a, b) => a - b);
     if (selected.length === 0) return;
 
-    let avgN: Vec3Tuple = [0, 0, 0];
-    const directed = new Set<string>();
-    const cornerIds = new Map<string, number>();
+    let avgNx = 0;
+    let avgNy = 0;
+    let avgNz = 0;
+    const directed = new Set<number>();
+    const cornerIds = new Map<number, number>();
     const cornerVertex: number[] = [];
 
     for (const fi of selected) {
       const f = this.faces[fi];
       if (!f) continue;
-      avgN = add3(avgN, this.faceNormal(f));
+      const n = this.faceNormal(f);
+      avgNx += n[0];
+      avgNy += n[1];
+      avgNz += n[2];
       const k = f.length;
       for (let i = 0; i < k; i += 1) {
         const a = f[i] ?? 0;
@@ -792,7 +805,7 @@ export class EditableMeshTs {
       }
       return x;
     };
-    const edgeFirstFace = new Map<string, number>();
+    const edgeFirstFace = new Map<number, number>();
     for (const fi of selected) {
       const f = this.faces[fi];
       if (!f) continue;
@@ -800,15 +813,15 @@ export class EditableMeshTs {
       for (let i = 0; i < k; i += 1) {
         const a = f[i] ?? 0;
         const b = f[(i + 1) % k] ?? 0;
-        const [ca, cb] = canonEdge(a, b);
-        const key = edgeKey(ca, cb);
+        const key = edgeKey(a, b);
         const firstFi = edgeFirstFace.get(key);
         if (firstFi === undefined) {
           edgeFirstFace.set(key, fi);
           continue;
         }
         if (firstFi === fi) continue;
-        for (const v of [a, b]) {
+        for (let t = 0; t < 2; t += 1) {
+          const v = t === 0 ? a : b;
           const idA = cornerIds.get(pairKey(firstFi, v));
           const idB = cornerIds.get(pairKey(fi, v));
           if (idA === undefined || idB === undefined) continue;
@@ -856,14 +869,17 @@ export class EditableMeshTs {
       boundaryEdges.length
     );
 
-    const dir = normalize3(avgN, [0, 1, 0]);
-    const offset = scale3(dir, distance);
+    const dir = normalize3([avgNx, avgNy, avgNz], [0, 1, 0]);
+    const offsetX = dir[0] * distance;
+    const offsetY = dir[1] * distance;
+    const offsetZ = dir[2] * distance;
     const rootToNew = new Map<number, number>();
     for (const v of sortedVerts) {
       const roots = Array.from(vertexRoots.get(v) ?? []).sort((a, b) => a - b);
+      const base = this.vertAt(v);
       for (const root of roots) {
         const newIdx = this.vertices.length;
-        this.vertices.push(add3(this.vertAt(v), offset));
+        this.vertices.push([base[0] + offsetX, base[1] + offsetY, base[2] + offsetZ]);
         rootToNew.set(root, newIdx);
       }
     }
@@ -900,9 +916,11 @@ export class EditableMeshTs {
     validateScalar(amount, "amount");
     validateScalar(depth, "depth");
     const amt = clamp(amount, 0.02, 0.95);
-    const selected = Array.from(
-      new Set(faceIds.filter((i) => Number.isInteger(i) && i >= 0 && i < this.faces.length))
-    ).sort((a, b) => a - b);
+    const selectedSet = new Set<number>();
+    for (const i of faceIds) {
+      if (Number.isInteger(i) && i >= 0 && i < this.faces.length) selectedSet.add(i);
+    }
+    const selected = Array.from(selectedSet).sort((a, b) => a - b);
     if (selected.length === 0) return;
 
     let addVerts = 0;
@@ -916,17 +934,25 @@ export class EditableMeshTs {
     ensureRoom(this.vertices.length, addVerts, this.faces.length, addFaces);
 
     for (const fi of selected) {
-      const origFace = this.faces[fi]?.slice();
+      const origFace = this.faces[fi];
       if (!origFace || origFace.length < 3) continue;
       const k = origFace.length;
       const center = this.faceCentroid(origFace);
       const normal = this.faceNormal(origFace);
-      const depthVec = scale3(normal, depth);
+      const depthX = normal[0] * depth;
+      const depthY = normal[1] * depth;
+      const depthZ = normal[2] * depth;
 
-      const innerVerts: number[] = [];
-      for (const vi of origFace) {
-        const p = add3(lerp3(this.vertAt(vi), center, amt), depthVec);
-        innerVerts.push(this.vertices.length);
+      const innerVerts: number[] = new Array(k);
+      for (let i = 0; i < k; i += 1) {
+        const vi = origFace[i] ?? 0;
+        const v = this.vertAt(vi);
+        const p: Vec3Tuple = [
+          v[0] + (center[0] - v[0]) * amt + depthX,
+          v[1] + (center[1] - v[1]) * amt + depthY,
+          v[2] + (center[2] - v[2]) * amt + depthZ,
+        ];
+        innerVerts[i] = this.vertices.length;
         this.vertices.push(p);
       }
 
@@ -947,25 +973,25 @@ export class EditableMeshTs {
     validateScalar(offset, "offset");
     const off = clamp(offset, 0.01, 0.45);
     const allEdges = this.extractEdges();
-    const selectedMap = new Map<string, [number, number]>();
+    const selectedKeySet = new Set<number>();
     for (const eid of edgeIds) {
       if (!Number.isInteger(eid)) continue;
       const e = allEdges[eid];
-      if (e) selectedMap.set(edgeKey(e[0], e[1]), e);
+      if (e) selectedKeySet.add(edgeKey(e[0], e[1]));
     }
-    if (selectedMap.size === 0) return;
+    if (selectedKeySet.size === 0) return;
 
-    const selectedEdges = Array.from(selectedMap.values()).sort((a, b) =>
-      a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]
-    );
+    const selectedEdges = Array.from(selectedKeySet).sort((a, b) => a - b);
     const touchedSet = new Set<number>();
-    for (const [a, b] of selectedEdges) {
+    for (const ek of selectedEdges) {
+      const a = Math.floor(ek / KEY_STRIDE);
+      const b = ek - a * KEY_STRIDE;
       touchedSet.add(a);
       touchedSet.add(b);
     }
     const touchedVerts = Array.from(touchedSet).sort((a, b) => a - b);
 
-    const directedToFace = new Map<string, number>();
+    const directedToFace = new Map<number, number>();
     const vertFaces = new Map<number, number[]>();
     for (let fi = 0; fi < this.faces.length; fi += 1) {
       const face = this.faces[fi];
@@ -982,8 +1008,6 @@ export class EditableMeshTs {
         }
       }
     }
-    const origFaceNormals = this.faces.map((f) => this.faceNormal(f));
-
     const pushVertexChecked = (p: Vec3Tuple): number => {
       if (this.vertices.length >= MAX_VERTS) {
         throw new MeshKernelError(
@@ -1003,7 +1027,7 @@ export class EditableMeshTs {
       arr.push(face);
     };
 
-    const slideVerts = new Map<string, number>();
+    const slideVerts = new Map<number, number>();
     const slideOwners: Array<[number, number]> = [];
     const getOrCreateSlide = (v: number, neighbor: number): number => {
       const k = pairKey(v, neighbor);
@@ -1026,17 +1050,17 @@ export class EditableMeshTs {
         if (!touchedSet.has(v)) continue;
         const prev = face[(i + k - 1) % k] ?? 0;
         const next = face[(i + 1) % k] ?? 0;
-        const prevSel = selectedMap.has(edgeKey(prev, v));
-        const nextSel = selectedMap.has(edgeKey(v, next));
+        const prevSel = selectedKeySet.has(edgeKey(prev, v));
+        const nextSel = selectedKeySet.has(edgeKey(v, next));
         if (!prevSel && prev !== v) getOrCreateSlide(v, prev);
         if (!nextSel && next !== v) getOrCreateSlide(v, next);
       }
     }
 
     // Pass 2: build updated face corner lists and record cornerMap[(fi, v)].
-    const cornerMap = new Map<string, number>();
-    const cornerFanSeq = new Map<string, [number, number | null]>();
-    const cornerNext = new Map<string, number>();
+    const cornerMap = new Map<number, number>();
+    const cornerFanSeq = new Map<number, [number, number | null]>();
+    const cornerNext = new Map<number, number>();
     const fanCorners = new Map<number, number[]>();
     const newFaces: number[][] = [];
     for (let fi = 0; fi < this.faces.length; fi += 1) {
@@ -1052,18 +1076,19 @@ export class EditableMeshTs {
         }
         const prev = face[(i + k - 1) % k] ?? 0;
         const next = face[(i + 1) % k] ?? 0;
-        const prevSel = selectedMap.has(edgeKey(prev, v));
-        const nextSel = selectedMap.has(edgeKey(v, next));
+        const prevSel = selectedKeySet.has(edgeKey(prev, v));
+        const nextSel = selectedKeySet.has(edgeKey(v, next));
 
         let seqFirst: number;
         let seqSecond: number | null = null;
+        const cornerKey = pairKey(fi, v);
         if (prevSel && nextSel) {
           const pv = this.vertAt(v);
           const pPrev = this.vertAt(prev);
           const pNext = this.vertAt(next);
           const p = add3(pv, scale3(add3(sub3(pPrev, pv), sub3(pNext, pv)), off));
           const idx = pushVertexChecked(p);
-          cornerMap.set(pairKey(fi, v), idx);
+          cornerMap.set(cornerKey, idx);
           const list = fanCorners.get(v);
           if (list) list.push(idx);
           else fanCorners.set(v, [idx]);
@@ -1071,12 +1096,12 @@ export class EditableMeshTs {
           seqFirst = idx;
         } else if (prevSel) {
           const idx = getOrCreateSlide(v, next);
-          cornerMap.set(pairKey(fi, v), idx);
+          cornerMap.set(cornerKey, idx);
           nextRing.push(idx);
           seqFirst = idx;
         } else if (nextSel) {
           const idx = getOrCreateSlide(v, prev);
-          cornerMap.set(pairKey(fi, v), idx);
+          cornerMap.set(cornerKey, idx);
           nextRing.push(idx);
           seqFirst = idx;
         } else {
@@ -1085,31 +1110,33 @@ export class EditableMeshTs {
           if (sPrev !== undefined && sNext !== undefined) {
             nextRing.push(sPrev);
             if (sNext !== sPrev) nextRing.push(sNext);
-            cornerMap.set(pairKey(fi, v), sPrev);
+            cornerMap.set(cornerKey, sPrev);
             seqFirst = sPrev;
             seqSecond = sNext !== sPrev ? sNext : null;
           } else if (sPrev !== undefined) {
             nextRing.push(sPrev);
-            cornerMap.set(pairKey(fi, v), sPrev);
+            cornerMap.set(cornerKey, sPrev);
             seqFirst = sPrev;
           } else if (sNext !== undefined) {
             nextRing.push(sNext);
-            cornerMap.set(pairKey(fi, v), sNext);
+            cornerMap.set(cornerKey, sNext);
             seqFirst = sNext;
           } else {
             nextRing.push(v);
-            cornerMap.set(pairKey(fi, v), v);
+            cornerMap.set(cornerKey, v);
             seqFirst = v;
           }
         }
-        cornerFanSeq.set(pairKey(fi, v), [seqFirst, seqSecond]);
-        cornerNext.set(pairKey(fi, v), next);
+        cornerFanSeq.set(cornerKey, [seqFirst, seqSecond]);
+        cornerNext.set(cornerKey, next);
       }
       pushFaceChecked(newFaces, nextRing);
     }
 
     // Pass 3: emit bevel quad for each selected edge having both directed half-edge faces.
-    for (const [u, v] of selectedEdges) {
+    for (const ek of selectedEdges) {
+      const u = Math.floor(ek / KEY_STRIDE);
+      const v = ek - u * KEY_STRIDE;
       const fUv = directedToFace.get(pairKey(u, v));
       const fVu = directedToFace.get(pairKey(v, u));
       if (fUv === undefined || fVu === undefined) continue;
@@ -1212,14 +1239,20 @@ export class EditableMeshTs {
         continue;
       }
 
-      let avgN: Vec3Tuple = [0, 0, 0];
+      let avgNx = 0;
+      let avgNy = 0;
+      let avgNz = 0;
       if (incident) {
         for (const fi of incident) {
-          const fn = origFaceNormals[fi];
-          if (fn) avgN = add3(avgN, fn);
+          const face = this.faces[fi];
+          if (!face) continue;
+          const fn = this.faceNormal(face);
+          avgNx += fn[0];
+          avgNy += fn[1];
+          avgNz += fn[2];
         }
       }
-      const expected = normalize3(avgN, [0, 1, 0]);
+      const expected = normalize3([avgNx, avgNy, avgNz], [0, 1, 0]);
       const [uAxis, vAxis] = orthonormalBasis(expected);
       const pv = this.vertAt(v);
       const items: Array<{ angle: number; distSq: number; idx: number }> = [];
@@ -1256,12 +1289,13 @@ export class EditableMeshTs {
       const origFCount = this.faces.length;
       const facePoints = this.faces.map((f) => this.faceCentroid(f));
 
-      const edgeFaces = new Map<string, { pair: [number, number]; faces: number[] }>();
-      const vertFaces: number[][] = Array.from({ length: origVCount }, () => []);
-      const vertEdges: Map<string, [number, number]>[] = Array.from(
-        { length: origVCount },
-        () => new Map()
-      );
+      const edgeFaces = new Map<number, number[]>();
+      const smoothEdges: number[][] | null = smooth
+        ? Array.from({ length: origVCount }, () => [])
+        : null;
+      const vertFaces: number[][] | null = smooth
+        ? Array.from({ length: origVCount }, () => [])
+        : null;
 
       for (let fi = 0; fi < this.faces.length; fi += 1) {
         const face = this.faces[fi];
@@ -1270,17 +1304,15 @@ export class EditableMeshTs {
         for (let i = 0; i < k; i += 1) {
           const a = face[i] ?? 0;
           const b = face[(i + 1) % k] ?? 0;
-          const [ca, cb] = canonEdge(a, b);
-          const ek = edgeKey(ca, cb);
-          let entry = edgeFaces.get(ek);
-          if (!entry) {
-            entry = { pair: [ca, cb], faces: [] };
-            edgeFaces.set(ek, entry);
+          const ek = edgeKey(a, b);
+          const existing = edgeFaces.get(ek);
+          if (existing) existing.push(fi);
+          else edgeFaces.set(ek, [fi]);
+          if (smooth) {
+            vertFaces?.[a]?.push(fi);
+            smoothEdges?.[a]?.push(ek);
+            smoothEdges?.[b]?.push(ek);
           }
-          entry.faces.push(fi);
-          vertFaces[a]?.push(fi);
-          vertEdges[a]?.set(ek, [ca, cb]);
-          vertEdges[b]?.set(ek, [ca, cb]);
         }
       }
 
@@ -1293,27 +1325,33 @@ export class EditableMeshTs {
         );
       }
 
-      const newVerts: Vec3Tuple[] = [];
+      const newVerts: Vec3Tuple[] = new Array(newVertCount);
       for (let v = 0; v < origVCount; v += 1) {
         const pos = this.vertAt(v);
         if (!smooth) {
-          newVerts.push(pos);
+          newVerts[v] = pos;
           continue;
         }
-        const vEdges = vertEdges[v] ?? new Map<string, [number, number]>();
-        const vFaces = vertFaces[v] ?? [];
         // Deterministic canonical edge order matching Rust BTreeSet<(u32,u32)>.
-        const sortedVEdges: Array<{ a: number; b: number; ek: string }> = [];
-        vEdges.forEach(([a, b], ek) => {
-          sortedVEdges.push({ a, b, ek });
-        });
-        sortedVEdges.sort((x, y) =>
-          x.a !== y.a ? x.a - y.a : x.b !== y.b ? x.b - y.b : x.ek < y.ek ? -1 : 1
-        );
+        const rawEdges = smoothEdges?.[v] ?? [];
+        let sortedEdgeKeys: number[] = [];
+        if (rawEdges.length > 0) {
+          rawEdges.sort((a, b) => a - b);
+          sortedEdgeKeys = [rawEdges[0] ?? 0];
+          for (let i = 1; i < rawEdges.length; i += 1) {
+            const ek = rawEdges[i] ?? 0;
+            if (ek !== sortedEdgeKeys[sortedEdgeKeys.length - 1]) {
+              sortedEdgeKeys.push(ek);
+            }
+          }
+        }
+        const vFaces = vertFaces?.[v] ?? [];
         const boundaryNeighbors: number[] = [];
-        for (const edge of sortedVEdges) {
-          if (edgeFaces.get(edge.ek)?.faces.length === 1) {
-            boundaryNeighbors.push(edge.a === v ? edge.b : edge.a);
+        for (const ek of sortedEdgeKeys) {
+          if (edgeFaces.get(ek)?.length === 1) {
+            const a = Math.floor(ek / KEY_STRIDE);
+            const b = ek - a * KEY_STRIDE;
+            boundaryNeighbors.push(a === v ? b : a);
           }
         }
         boundaryNeighbors.sort((a, b) => a - b);
@@ -1322,63 +1360,83 @@ export class EditableMeshTs {
           if (boundaryNeighbors.length >= 2) {
             const p1 = this.vertAt(boundaryNeighbors[0] ?? 0);
             const p2 = this.vertAt(boundaryNeighbors[1] ?? 0);
-            newVerts.push([
+            newVerts[v] = [
               (6 * pos[0] + p1[0] + p2[0]) / 8,
               (6 * pos[1] + p1[1] + p2[1]) / 8,
               (6 * pos[2] + p1[2] + p2[2]) / 8,
-            ]);
+            ];
           } else {
-            newVerts.push(pos);
+            newVerts[v] = pos;
           }
           continue;
         }
 
-        const n = sortedVEdges.length;
+        const n = sortedEdgeKeys.length;
         const fCount = vFaces.length;
         if (n < 3 || fCount < 1) {
-          newVerts.push(pos);
+          newVerts[v] = pos;
           continue;
         }
 
-        let fAvg: Vec3Tuple = [0, 0, 0];
+        let fAvgX = 0;
+        let fAvgY = 0;
+        let fAvgZ = 0;
         for (const fi of vFaces) {
           const fp = facePoints[fi];
-          if (fp) fAvg = add3(fAvg, fp);
+          if (fp) {
+            fAvgX += fp[0];
+            fAvgY += fp[1];
+            fAvgZ += fp[2];
+          }
         }
-        fAvg = scale3(fAvg, 1 / fCount);
+        const invF = 1 / fCount;
+        fAvgX *= invF;
+        fAvgY *= invF;
+        fAvgZ *= invF;
 
-        let rAvg: Vec3Tuple = [0, 0, 0];
-        for (const edge of sortedVEdges) {
-          rAvg = add3(rAvg, lerp3(this.vertAt(edge.a), this.vertAt(edge.b), 0.5));
+        let rAvgX = 0;
+        let rAvgY = 0;
+        let rAvgZ = 0;
+        for (const ek of sortedEdgeKeys) {
+          const a = Math.floor(ek / KEY_STRIDE);
+          const b = ek - a * KEY_STRIDE;
+          const pa = this.vertAt(a);
+          const pb = this.vertAt(b);
+          rAvgX += pa[0] + (pb[0] - pa[0]) * 0.5;
+          rAvgY += pa[1] + (pb[1] - pa[1]) * 0.5;
+          rAvgZ += pa[2] + (pb[2] - pa[2]) * 0.5;
         }
-        rAvg = scale3(rAvg, 1 / n);
+        const invN = 1 / n;
+        rAvgX *= invN;
+        rAvgY *= invN;
+        rAvgZ *= invN;
 
-        newVerts.push([
-          (fAvg[0] + 2 * rAvg[0] + (n - 3) * pos[0]) / n,
-          (fAvg[1] + 2 * rAvg[1] + (n - 3) * pos[1]) / n,
-          (fAvg[2] + 2 * rAvg[2] + (n - 3) * pos[2]) / n,
-        ]);
+        newVerts[v] = [
+          (fAvgX + 2 * rAvgX + (n - 3) * pos[0]) / n,
+          (fAvgY + 2 * rAvgY + (n - 3) * pos[1]) / n,
+          (fAvgZ + 2 * rAvgZ + (n - 3) * pos[2]) / n,
+        ];
       }
 
-      const fpStart = newVerts.length;
-      for (const fp of facePoints) {
-        newVerts.push(fp);
+      const fpStart = origVCount;
+      for (let i = 0; i < facePoints.length; i += 1) {
+        const fp = facePoints[i];
+        if (fp) newVerts[fpStart + i] = fp;
       }
 
-      const sortedEdgeEntries = Array.from(edgeFaces.entries()).sort((a, b) =>
-        a[1].pair[0] !== b[1].pair[0]
-          ? a[1].pair[0] - b[1].pair[0]
-          : a[1].pair[1] - b[1].pair[1]
-      );
-      const epMap = new Map<string, number>();
-      for (const [ek, entry] of sortedEdgeEntries) {
-        const [a, b] = entry.pair;
+      const sortedEdgeKeys = Array.from(edgeFaces.keys()).sort((a, b) => a - b);
+      const epMap = new Map<number, number>();
+      let nextVertIdx = fpStart + facePoints.length;
+      for (const ek of sortedEdgeKeys) {
+        const a = Math.floor(ek / KEY_STRIDE);
+        const b = ek - a * KEY_STRIDE;
         const pa = this.vertAt(a);
         const pb = this.vertAt(b);
+        const fs = edgeFaces.get(ek) ?? [];
         let ep: Vec3Tuple;
-        if (smooth && entry.faces.length === 2) {
-          const f0 = facePoints[entry.faces[0] ?? 0] ?? [0, 0, 0];
-          const f1 = facePoints[entry.faces[1] ?? 0] ?? [0, 0, 0];
+        if (smooth && fs.length === 2) {
+          const f0 = facePoints[fs[0] ?? 0] ?? [0, 0, 0];
+          const f1 = facePoints[fs[1] ?? 0] ?? [0, 0, 0];
           ep = [
             (pa[0] + pb[0] + f0[0] + f1[0]) * 0.25,
             (pa[1] + pb[1] + f0[1] + f1[1]) * 0.25,
@@ -1387,11 +1445,13 @@ export class EditableMeshTs {
         } else {
           ep = lerp3(pa, pb, 0.5);
         }
-        epMap.set(ek, newVerts.length);
-        newVerts.push(ep);
+        epMap.set(ek, nextVertIdx);
+        newVerts[nextVertIdx] = ep;
+        nextVertIdx += 1;
       }
 
-      const newFaces: number[][] = [];
+      const newFaces: number[][] = new Array(newFaceCount);
+      let faceOutIdx = 0;
       for (let fi = 0; fi < this.faces.length; fi += 1) {
         const face = this.faces[fi];
         if (!face) continue;
@@ -1403,7 +1463,8 @@ export class EditableMeshTs {
           const next = face[(i + 1) % k] ?? 0;
           const eNext = epMap.get(edgeKey(v, next)) ?? 0;
           const ePrev = epMap.get(edgeKey(prev, v)) ?? 0;
-          newFaces.push([v, eNext, fpIdx, ePrev]);
+          newFaces[faceOutIdx] = [v, eNext, fpIdx, ePrev];
+          faceOutIdx += 1;
         }
       }
 
@@ -1495,70 +1556,206 @@ export class EditableMeshTs {
     const edges = this.extractEdges();
     const faceCount = this.faces.length;
 
-    const faceNormalsVec: Vec3Tuple[] = [];
-    const faceCentersArr: number[] = [];
-    const faceNormalsArr: number[] = [];
-    const faceVertOffsetsArr: number[] = [];
-    const faceVertIndicesArr: number[] = [];
-    const vertToFaces: number[][] = Array.from({ length: this.vertices.length }, () => []);
-
+    let totalFaceVerts = 0;
+    let cornerTotal = 0;
+    let triCount = 0;
     for (let fi = 0; fi < faceCount; fi += 1) {
       const face = this.faces[fi] ?? [];
-      const n = this.faceNormal(face);
-      const c = this.faceCentroid(face);
-      faceNormalsVec.push(n);
-      faceNormalsArr.push(n[0], n[1], n[2]);
-      faceCentersArr.push(c[0], c[1], c[2]);
-      faceVertOffsetsArr.push(faceVertIndicesArr.length);
-      for (const vi of face) {
-        faceVertIndicesArr.push(vi);
-        vertToFaces[vi]?.push(fi);
+      const len = face.length;
+      totalFaceVerts += len;
+      if (len >= 3) {
+        cornerTotal += len;
+        triCount += len - 2;
       }
     }
-    faceVertOffsetsArr.push(faceVertIndicesArr.length);
 
-    const positionsArr: number[] = [];
-    const normalsArr: number[] = [];
-    const uvsArr: number[] = [];
-    const indicesArr: number[] = [];
-    const triFaceIdsArr: number[] = [];
+    const faceNormalsF64 = new Float64Array(faceCount * 3);
+    const faceCenters = new Float32Array(faceCount * 3);
+    const faceNormals = new Float32Array(faceCount * 3);
+    const faceVertOffsets = new Uint32Array(faceCount + 1);
+    const faceVertIndices = new Uint32Array(totalFaceVerts);
+    const vertexCount = this.vertices.length;
+    const vertFaceCounts = new Uint32Array(vertexCount);
 
+    let faceVertIdx = 0;
+    for (let fi = 0; fi < faceCount; fi += 1) {
+      const face = this.faces[fi] ?? [];
+      const k = face.length;
+      let nx = 0;
+      let ny = 1;
+      let nz = 0;
+      if (k >= 3) {
+        nx = 0;
+        ny = 0;
+        nz = 0;
+        for (let i = 0; i < k; i += 1) {
+          const curr = this.vertAt(face[i] ?? 0);
+          const next = this.vertAt(face[(i + 1) % k] ?? 0);
+          nx += (curr[1] - next[1]) * (curr[2] + next[2]);
+          ny += (curr[2] - next[2]) * (curr[0] + next[0]);
+          nz += (curr[0] - next[0]) * (curr[1] + next[1]);
+        }
+        const lenSq = nx * nx + ny * ny + nz * nz;
+        if (lenSq > 1e-12 && Number.isFinite(lenSq)) {
+          const inv = 1 / Math.sqrt(lenSq);
+          nx *= inv;
+          ny *= inv;
+          nz *= inv;
+        } else {
+          nx = 0;
+          ny = 1;
+          nz = 0;
+        }
+      }
+      let cx = 0;
+      let cy = 0;
+      let cz = 0;
+      if (k > 0) {
+        for (let i = 0; i < k; i += 1) {
+          const v = this.vertAt(face[i] ?? 0);
+          cx += v[0];
+          cy += v[1];
+          cz += v[2];
+        }
+        const inv = 1 / k;
+        cx *= inv;
+        cy *= inv;
+        cz *= inv;
+      }
+      const f3 = fi * 3;
+      faceNormalsF64[f3] = nx;
+      faceNormalsF64[f3 + 1] = ny;
+      faceNormalsF64[f3 + 2] = nz;
+      faceNormals[f3] = nx;
+      faceNormals[f3 + 1] = ny;
+      faceNormals[f3 + 2] = nz;
+      faceCenters[f3] = cx;
+      faceCenters[f3 + 1] = cy;
+      faceCenters[f3 + 2] = cz;
+      faceVertOffsets[fi] = faceVertIdx;
+      for (let i = 0; i < k; i += 1) {
+        const vi = face[i] ?? 0;
+        faceVertIndices[faceVertIdx] = vi;
+        faceVertIdx += 1;
+        if (vi >= 0 && vi < vertexCount) {
+          vertFaceCounts[vi] = (vertFaceCounts[vi] ?? 0) + 1;
+        }
+      }
+    }
+    faceVertOffsets[faceCount] = faceVertIdx;
+
+    // CSR vertex->incident-face adjacency (replaces one JS array per vertex).
+    const vertFaceOffsets = new Uint32Array(vertexCount + 1);
+    let vertFaceTotal = 0;
+    for (let v = 0; v < vertexCount; v += 1) {
+      vertFaceOffsets[v] = vertFaceTotal;
+      vertFaceTotal += vertFaceCounts[v] ?? 0;
+    }
+    vertFaceOffsets[vertexCount] = vertFaceTotal;
+    const vertFaceData = new Uint32Array(vertFaceTotal);
+    const vertFaceCursors = new Uint32Array(vertexCount);
+    for (let v = 0; v < vertexCount; v += 1) {
+      vertFaceCursors[v] = vertFaceOffsets[v] ?? 0;
+    }
+    for (let fi = 0; fi < faceCount; fi += 1) {
+      const face = this.faces[fi] ?? [];
+      for (let i = 0; i < face.length; i += 1) {
+        const vi = face[i] ?? 0;
+        if (vi >= 0 && vi < vertexCount) {
+          const pos = vertFaceCursors[vi] ?? 0;
+          vertFaceData[pos] = fi;
+          vertFaceCursors[vi] = pos + 1;
+        }
+      }
+    }
+
+    const positions = new Float32Array(cornerTotal * 3);
+    const normals = new Float32Array(cornerTotal * 3);
+    const uvs = new Float32Array(cornerTotal * 2);
+    const indices = new Uint32Array(triCount * 3);
+    const triFaceIds = new Uint32Array(triCount);
+
+    let cornerIdx = 0;
+    let indexIdx = 0;
+    let triIdx = 0;
     for (let fi = 0; fi < faceCount; fi += 1) {
       const face = this.faces[fi];
       if (!face || face.length < 3) continue;
-      const fn = faceNormalsVec[fi] ?? [0, 1, 0];
-      const ax = Math.abs(fn[0]);
-      const ay = Math.abs(fn[1]);
-      const az = Math.abs(fn[2]);
-      const baseVert = positionsArr.length / 3;
+      const f3 = fi * 3;
+      const fnx = faceNormalsF64[f3] ?? 0;
+      const fny = faceNormalsF64[f3 + 1] ?? 1;
+      const fnz = faceNormalsF64[f3 + 2] ?? 0;
+      const ax = Math.abs(fnx);
+      const ay = Math.abs(fny);
+      const az = Math.abs(fnz);
+      const baseVert = cornerIdx;
 
-      for (const vi of face) {
+      for (let ci = 0; ci < face.length; ci += 1) {
+        const vi = face[ci] ?? 0;
         const p = this.vertAt(vi);
-        positionsArr.push(p[0], p[1], p[2]);
+        const p3 = cornerIdx * 3;
+        positions[p3] = p[0];
+        positions[p3 + 1] = p[1];
+        positions[p3 + 2] = p[2];
 
-        let smoothN: Vec3Tuple = [0, 0, 0];
-        const inc = vertToFaces[vi] ?? [];
-        for (const g of inc) {
-          const gn = faceNormalsVec[g] ?? fn;
-          if (dot3(fn, gn) >= AUTO_SMOOTH_COS) {
-            smoothN = add3(smoothN, gn);
+        let sx = 0;
+        let sy = 0;
+        let sz = 0;
+        if (vi >= 0 && vi < vertexCount) {
+          const start = vertFaceOffsets[vi] ?? 0;
+          const end = vertFaceOffsets[vi + 1] ?? start;
+          for (let gPos = start; gPos < end; gPos += 1) {
+            const g = vertFaceData[gPos] ?? 0;
+            const g3 = g * 3;
+            const gnx = faceNormalsF64[g3] ?? fnx;
+            const gny = faceNormalsF64[g3 + 1] ?? fny;
+            const gnz = faceNormalsF64[g3 + 2] ?? fnz;
+            if (fnx * gnx + fny * gny + fnz * gnz >= AUTO_SMOOTH_COS) {
+              sx += gnx;
+              sy += gny;
+              sz += gnz;
+            }
           }
         }
-        const finalN = normalize3(smoothN, fn);
-        normalsArr.push(finalN[0], finalN[1], finalN[2]);
-
-        if (ay >= ax && ay >= az) {
-          uvsArr.push(p[0], p[2]);
-        } else if (ax >= ay && ax >= az) {
-          uvsArr.push(p[2], p[1]);
+        const lenSq = sx * sx + sy * sy + sz * sz;
+        let nx: number;
+        let ny: number;
+        let nz: number;
+        if (lenSq > 1e-12 && Number.isFinite(lenSq)) {
+          const inv = 1 / Math.sqrt(lenSq);
+          nx = sx * inv;
+          ny = sy * inv;
+          nz = sz * inv;
         } else {
-          uvsArr.push(p[0], p[1]);
+          nx = fnx;
+          ny = fny;
+          nz = fnz;
         }
+        normals[p3] = nx;
+        normals[p3 + 1] = ny;
+        normals[p3 + 2] = nz;
+
+        const uv2 = cornerIdx * 2;
+        if (ay >= ax && ay >= az) {
+          uvs[uv2] = p[0];
+          uvs[uv2 + 1] = p[2];
+        } else if (ax >= ay && ax >= az) {
+          uvs[uv2] = p[2];
+          uvs[uv2 + 1] = p[1];
+        } else {
+          uvs[uv2] = p[0];
+          uvs[uv2 + 1] = p[1];
+        }
+        cornerIdx += 1;
       }
 
       for (let i = 1; i < face.length - 1; i += 1) {
-        indicesArr.push(baseVert, baseVert + i, baseVert + i + 1);
-        triFaceIdsArr.push(fi);
+        indices[indexIdx] = baseVert;
+        indices[indexIdx + 1] = baseVert + i;
+        indices[indexIdx + 2] = baseVert + i + 1;
+        indexIdx += 3;
+        triFaceIds[triIdx] = fi;
+        triIdx += 1;
       }
     }
 
@@ -1588,22 +1785,22 @@ export class EditableMeshTs {
     }
 
     return {
-      positions: new Float32Array(positionsArr),
-      normals: new Float32Array(normalsArr),
-      uvs: new Float32Array(uvsArr),
-      indices: new Uint32Array(indicesArr),
-      triFaceIds: new Uint32Array(triFaceIdsArr),
+      positions,
+      normals,
+      uvs,
+      indices,
+      triFaceIds,
       controlVertices,
       edgeSegments,
       edgeVertexPairs,
-      faceCenters: new Float32Array(faceCentersArr),
-      faceNormals: new Float32Array(faceNormalsArr),
-      faceVertOffsets: new Uint32Array(faceVertOffsetsArr),
-      faceVertIndices: new Uint32Array(faceVertIndicesArr),
+      faceCenters,
+      faceNormals,
+      faceVertOffsets,
+      faceVertIndices,
       vertexCount: this.vertices.length,
       edgeCount: edges.length,
       faceCount,
-      triangleCount: triFaceIdsArr.length,
+      triangleCount: triCount,
     };
   }
 }

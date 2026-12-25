@@ -96,12 +96,24 @@ pub struct EditableMesh {
     pub faces: Vec<Vec<u32>>,
 }
 
+/// Packs two 32-bit ids into one `u64` so pair-keyed maps avoid tuple hashing
+/// while preserving lexicographic `(a, b)` ordering for sorted collections.
 #[inline]
-fn canon_edge(a: u32, b: u32) -> (u32, u32) {
+fn pack_pair(a: u32, b: u32) -> u64 {
+    ((a as u64) << 32) | (b as u64)
+}
+
+#[inline]
+fn unpack_pair(key: u64) -> (u32, u32) {
+    ((key >> 32) as u32, key as u32)
+}
+
+#[inline]
+fn canon_key(a: u32, b: u32) -> u64 {
     if a <= b {
-        (a, b)
+        pack_pair(a, b)
     } else {
-        (b, a)
+        pack_pair(b, a)
     }
 }
 
@@ -251,17 +263,18 @@ fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
 
 fn get_or_create_slide(
     vertices: &mut Vec<Vec3>,
-    slides: &mut HashMap<(u32, u32), u32>,
+    slides: &mut HashMap<u64, u32>,
     v: u32,
     neighbor: u32,
     off: f64,
 ) -> Result<u32, MeshKernelError> {
-    if let Some(&idx) = slides.get(&(v, neighbor)) {
+    let key = pack_pair(v, neighbor);
+    if let Some(&idx) = slides.get(&key) {
         return Ok(idx);
     }
     let p = lerp3(vertices[v as usize], vertices[neighbor as usize], off);
     let idx = push_vertex_checked(vertices, p)?;
-    slides.insert((v, neighbor), idx);
+    slides.insert(key, idx);
     Ok(idx)
 }
 
@@ -762,7 +775,7 @@ impl EditableMesh {
 
     /// Computes canonical lexicographically sorted unique undirected edges.
     pub fn extract_edges(&self) -> Vec<(u32, u32)> {
-        let mut set: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let mut set: BTreeSet<u64> = BTreeSet::new();
         let vertex_count = self.vertices.len() as u32;
         for face in &self.faces {
             let k = face.len();
@@ -773,11 +786,11 @@ impl EditableMesh {
                 let a = face[i];
                 let b = face[(i + 1) % k];
                 if a != b && a < vertex_count && b < vertex_count {
-                    set.insert(canon_edge(a, b));
+                    set.insert(canon_key(a, b));
                 }
             }
         }
-        set.into_iter().collect()
+        set.into_iter().map(unpack_pair).collect()
     }
 
     fn face_normal(&self, face: &[u32]) -> Vec3 {
@@ -817,7 +830,7 @@ impl EditableMesh {
 
     fn compact_vertices(&mut self) {
         let mut remap: Vec<Option<u32>> = vec![None; self.vertices.len()];
-        let mut new_verts: Vec<Vec3> = Vec::new();
+        let mut new_verts: Vec<Vec3> = Vec::with_capacity(self.vertices.len());
         for face in &mut self.faces {
             for vi in face.iter_mut() {
                 let old_idx = *vi as usize;
@@ -856,8 +869,8 @@ impl EditableMesh {
         }
 
         let mut avg_n = [0.0_f64; 3];
-        let mut directed: HashSet<(u32, u32)> = HashSet::new();
-        let mut corner_ids: HashMap<(usize, u32), usize> = HashMap::new();
+        let mut directed: HashSet<u64> = HashSet::new();
+        let mut corner_ids: HashMap<u64, usize> = HashMap::new();
         let mut corner_vertex: Vec<u32> = Vec::new();
         for &fi in &selected {
             let f = &self.faces[fi];
@@ -866,8 +879,8 @@ impl EditableMesh {
             for i in 0..k {
                 let a = f[i];
                 let b = f[(i + 1) % k];
-                directed.insert((a, b));
-                corner_ids.entry((fi, a)).or_insert_with(|| {
+                directed.insert(pack_pair(a, b));
+                corner_ids.entry(pack_pair(fi as u32, a)).or_insert_with(|| {
                     let id = corner_vertex.len();
                     corner_vertex.push(a);
                     id
@@ -880,19 +893,19 @@ impl EditableMesh {
         // runs (e.g. two non-adjacent extruded faces meeting at one corner) and
         // must receive distinct new vertices so the extruded walls stay manifold.
         let mut parent: Vec<usize> = (0..corner_vertex.len()).collect();
-        let mut edge_first_face: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut edge_first_face: HashMap<u64, usize> = HashMap::new();
         for &fi in &selected {
             let f = &self.faces[fi];
             let k = f.len();
             for i in 0..k {
                 let a = f[i];
                 let b = f[(i + 1) % k];
-                let edge = canon_edge(a, b);
+                let edge = canon_key(a, b);
                 if let Some(&first_fi) = edge_first_face.get(&edge) {
                     if first_fi != fi {
                         for v in [a, b] {
-                            let ca = corner_ids[&(first_fi, v)];
-                            let cb = corner_ids[&(fi, v)];
+                            let ca = corner_ids[&pack_pair(first_fi as u32, v)];
+                            let cb = corner_ids[&pack_pair(fi as u32, v)];
                             let ra = dsu_find(&mut parent, ca);
                             let rb = dsu_find(&mut parent, cb);
                             if ra != rb {
@@ -917,7 +930,7 @@ impl EditableMesh {
             for i in 0..k {
                 let a = f[i];
                 let b = f[(i + 1) % k];
-                if !directed.contains(&(b, a)) {
+                if !directed.contains(&pack_pair(b, a)) {
                     boundary_edges.push((a, b, fi));
                 }
             }
@@ -958,15 +971,15 @@ impl EditableMesh {
         for &fi in &selected {
             let f = &mut self.faces[fi];
             for vi in f.iter_mut() {
-                if let Some(&id) = corner_ids.get(&(fi, *vi)) {
+                if let Some(&id) = corner_ids.get(&pack_pair(fi as u32, *vi)) {
                     *vi = corner_new[id];
                 }
             }
         }
 
         for (a, b, fi) in boundary_edges {
-            let ma = corner_new[corner_ids[&(fi, a)]];
-            let mb = corner_new[corner_ids[&(fi, b)]];
+            let ma = corner_new[corner_ids[&pack_pair(fi as u32, a)]];
+            let mb = corner_new[corner_ids[&pack_pair(fi as u32, b)]];
             self.faces.push(vec![a, b, mb, ma]);
         }
         Ok(())
@@ -1057,45 +1070,41 @@ impl EditableMesh {
         validate_scalar(offset, "offset")?;
         let off = offset.clamp(0.01, 0.45);
         let all_edges = self.extract_edges();
-        let selected_edges: BTreeSet<(u32, u32)> = edge_ids
+        let selected_edges: BTreeSet<u64> = edge_ids
             .iter()
             .copied()
             .filter_map(|eid| all_edges.get(eid as usize).copied())
+            .map(|(a, b)| canon_key(a, b))
             .collect();
         if selected_edges.is_empty() {
             return Ok(());
         }
 
         let mut touched_verts: BTreeSet<u32> = BTreeSet::new();
-        let mut sel_degree: HashMap<u32, usize> = HashMap::new();
-        for &(a, b) in &selected_edges {
+        for &ek in &selected_edges {
+            let (a, b) = unpack_pair(ek);
             touched_verts.insert(a);
             touched_verts.insert(b);
-            *sel_degree.entry(a).or_insert(0) += 1;
-            *sel_degree.entry(b).or_insert(0) += 1;
         }
 
-        let mut directed_to_face: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut directed_to_face: HashMap<u64, usize> = HashMap::new();
         let mut vert_faces: HashMap<u32, Vec<usize>> = HashMap::new();
         for (fi, face) in self.faces.iter().enumerate() {
             let k = face.len();
             for i in 0..k {
                 let a = face[i];
                 let b = face[(i + 1) % k];
-                directed_to_face.insert((a, b), fi);
+                directed_to_face.insert(pack_pair(a, b), fi);
                 if touched_verts.contains(&a) {
                     vert_faces.entry(a).or_default().push(fi);
                 }
             }
         }
 
-        let orig_face_normals: Vec<Vec3> =
-            self.faces.iter().map(|f| self.face_normal(f)).collect();
-
         // Pass 1: create slide vertices along every unselected incident edge of
         // every touched vertex. Having a slide on each unselected edge lets the
         // corner fan stay watertight for arbitrary vertex valence.
-        let mut slide_verts: HashMap<(u32, u32), u32> = HashMap::new();
+        let mut slide_verts: HashMap<u64, u32> = HashMap::new(); // keyed (v, neighbor)
         for face in &self.faces {
             let k = face.len();
             if k < 3 {
@@ -1108,8 +1117,8 @@ impl EditableMesh {
                 }
                 let prev = face[(i + k - 1) % k];
                 let next = face[(i + 1) % k];
-                let prev_sel = selected_edges.contains(&canon_edge(prev, v));
-                let next_sel = selected_edges.contains(&canon_edge(v, next));
+                let prev_sel = selected_edges.contains(&canon_key(prev, v));
+                let next_sel = selected_edges.contains(&canon_key(v, next));
                 if !prev_sel && prev != v {
                     let _ = get_or_create_slide(
                         &mut self.vertices,
@@ -1132,9 +1141,9 @@ impl EditableMesh {
         }
 
         // Pass 2: build updated face corner lists and record corner_map[(face_idx, v)].
-        let mut corner_map: HashMap<(usize, u32), u32> = HashMap::new();
-        let mut corner_fan_seq: HashMap<(usize, u32), (u32, Option<u32>)> = HashMap::new();
-        let mut corner_next: HashMap<(usize, u32), u32> = HashMap::new();
+        let mut corner_map: HashMap<u64, u32> = HashMap::new();
+        let mut corner_fan_seq: HashMap<u64, (u32, Option<u32>)> = HashMap::new();
+        let mut corner_next: HashMap<u64, u32> = HashMap::new();
         let mut fan_corners: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut new_faces: Vec<Vec<u32>> = Vec::with_capacity(self.faces.len().min(MAX_FACES));
 
@@ -1149,8 +1158,9 @@ impl EditableMesh {
                 }
                 let prev = face[(i + k - 1) % k];
                 let next = face[(i + 1) % k];
-                let prev_sel = selected_edges.contains(&canon_edge(prev, v));
-                let next_sel = selected_edges.contains(&canon_edge(v, next));
+                let prev_sel = selected_edges.contains(&canon_key(prev, v));
+                let next_sel = selected_edges.contains(&canon_key(v, next));
+                let corner_key = pack_pair(fi as u32, v);
 
                 let (seq_first, seq_second) = if prev_sel && next_sel {
                     let pv = self.vertices[v as usize];
@@ -1161,7 +1171,7 @@ impl EditableMesh {
                         scale3(add3(sub3(p_prev, pv), sub3(p_next, pv)), off),
                     );
                     let idx = push_vertex_checked(&mut self.vertices, p)?;
-                    corner_map.insert((fi, v), idx);
+                    corner_map.insert(corner_key, idx);
                     fan_corners.entry(v).or_default().push(idx);
                     next_ring.push(idx);
                     (idx, None)
@@ -1173,7 +1183,7 @@ impl EditableMesh {
                         next,
                         off,
                     )?;
-                    corner_map.insert((fi, v), idx);
+                    corner_map.insert(corner_key, idx);
                     next_ring.push(idx);
                     (idx, None)
                 } else if next_sel {
@@ -1184,7 +1194,7 @@ impl EditableMesh {
                         prev,
                         off,
                     )?;
-                    corner_map.insert((fi, v), idx);
+                    corner_map.insert(corner_key, idx);
                     next_ring.push(idx);
                     (idx, None)
                 } else {
@@ -1216,56 +1226,61 @@ impl EditableMesh {
                             if b != a {
                                 next_ring.push(b);
                             }
-                            corner_map.insert((fi, v), a);
+                            corner_map.insert(corner_key, a);
                             (a, if b != a { Some(b) } else { None })
                         }
                         (Some(a), None) => {
                             next_ring.push(a);
-                            corner_map.insert((fi, v), a);
+                            corner_map.insert(corner_key, a);
                             (a, None)
                         }
                         (None, Some(b)) => {
                             next_ring.push(b);
-                            corner_map.insert((fi, v), b);
+                            corner_map.insert(corner_key, b);
                             (b, None)
                         }
                         (None, None) => {
                             next_ring.push(v);
-                            corner_map.insert((fi, v), v);
+                            corner_map.insert(corner_key, v);
                             (v, None)
                         }
                     }
                 };
-                corner_fan_seq.insert((fi, v), (seq_first, seq_second));
-                corner_next.insert((fi, v), next);
+                corner_fan_seq.insert(corner_key, (seq_first, seq_second));
+                corner_next.insert(corner_key, next);
             }
             push_face_checked(&mut new_faces, next_ring)?;
         }
 
         // Pass 3: emit bevel quad for each selected edge having both directed half-edge faces
-        for &(u, v) in &selected_edges {
-            if let (Some(&f_uv), Some(&f_vu)) = (
-                directed_to_face.get(&(u, v)),
-                directed_to_face.get(&(v, u)),
-            ) {
-                if let (Some(&c_vu_u), Some(&c_vu_v), Some(&c_uv_v), Some(&c_uv_u)) = (
-                    corner_map.get(&(f_vu, u)),
-                    corner_map.get(&(f_vu, v)),
-                    corner_map.get(&(f_uv, v)),
-                    corner_map.get(&(f_uv, u)),
-                ) {
-                    push_face_checked(
-                        &mut new_faces,
-                        vec![c_vu_u, c_vu_v, c_uv_v, c_uv_u],
-                    )?;
-                }
-            }
+        for &ek in &selected_edges {
+            let (u, v) = unpack_pair(ek);
+            let Some(&f_uv) = directed_to_face.get(&pack_pair(u, v)) else {
+                continue;
+            };
+            let Some(&f_vu) = directed_to_face.get(&pack_pair(v, u)) else {
+                continue;
+            };
+            let Some(&c_vu_u) = corner_map.get(&pack_pair(f_vu as u32, u)) else {
+                continue;
+            };
+            let Some(&c_vu_v) = corner_map.get(&pack_pair(f_vu as u32, v)) else {
+                continue;
+            };
+            let Some(&c_uv_v) = corner_map.get(&pack_pair(f_uv as u32, v)) else {
+                continue;
+            };
+            let Some(&c_uv_u) = corner_map.get(&pack_pair(f_uv as u32, u)) else {
+                continue;
+            };
+            push_face_checked(&mut new_faces, vec![c_vu_u, c_vu_v, c_uv_v, c_uv_u])?;
         }
 
         // Pass 4: emit cyclic corner fan polygon at every touched vertex whose
         // offset vertices form a non-degenerate ring (>= 3 unique vertices).
         let mut fan_vertices: HashMap<u32, BTreeSet<u32>> = HashMap::new();
-        for (&(v, _), &idx) in &slide_verts {
+        for (&key, &idx) in &slide_verts {
+            let (v, _) = unpack_pair(key);
             fan_vertices.entry(v).or_default().insert(idx);
         }
         for (v, list) in &fan_corners {
@@ -1299,7 +1314,8 @@ impl EditableMesh {
                             complete = false;
                             break;
                         }
-                        let Some(&(first, second)) = corner_fan_seq.get(&(fi, v)) else {
+                        let corner_key = pack_pair(fi as u32, v);
+                        let Some(&(first, second)) = corner_fan_seq.get(&corner_key) else {
                             complete = false;
                             break;
                         };
@@ -1307,11 +1323,11 @@ impl EditableMesh {
                         if let Some(second_idx) = second {
                             sequence.push(second_idx);
                         }
-                        let Some(&next_v) = corner_next.get(&(fi, v)) else {
+                        let Some(&next_v) = corner_next.get(&corner_key) else {
                             complete = false;
                             break;
                         };
-                        let Some(&next_face) = directed_to_face.get(&(next_v, v)) else {
+                        let Some(&next_face) = directed_to_face.get(&pack_pair(next_v, v)) else {
                             complete = false;
                             break;
                         };
@@ -1352,8 +1368,8 @@ impl EditableMesh {
             let mut avg_n = [0.0_f64; 3];
             if let Some(incident) = vert_faces.get(&v) {
                 for &fi in incident {
-                    if let Some(&n) = orig_face_normals.get(fi) {
-                        avg_n = add3(avg_n, n);
+                    if let Some(face) = self.faces.get(fi) {
+                        avg_n = add3(avg_n, self.face_normal(face));
                     }
                 }
             }
@@ -1388,7 +1404,6 @@ impl EditableMesh {
             push_face_checked(&mut new_faces, ordered)?;
         }
 
-        let _ = sel_degree;
         self.faces = new_faces;
         self.compact_vertices();
         Ok(())
@@ -1408,17 +1423,25 @@ impl EditableMesh {
             let face_points: Vec<Vec3> =
                 self.faces.iter().map(|f| self.face_centroid(f)).collect();
 
-            // Edge adjacency: canon edge -> incident face indices
-            let mut edge_faces: BTreeMap<(u32, u32), Vec<usize>> = BTreeMap::new();
-            let mut vert_faces: Vec<Vec<usize>> = vec![Vec::new(); orig_v_count];
-            let mut vert_edges: Vec<BTreeSet<(u32, u32)>> = vec![BTreeSet::new(); orig_v_count];
+            // Edge adjacency: canon edge key -> incident face indices
+            let mut edge_faces: BTreeMap<u64, Vec<usize>> = BTreeMap::new();
+            let mut vert_faces: Vec<Vec<usize>> = if smooth {
+                vec![Vec::new(); orig_v_count]
+            } else {
+                Vec::new()
+            };
+            let mut vert_edges: Vec<BTreeSet<u64>> = if smooth {
+                vec![BTreeSet::new(); orig_v_count]
+            } else {
+                Vec::new()
+            };
 
             for (fi, face) in self.faces.iter().enumerate() {
                 let k = face.len();
                 for i in 0..k {
                     let a = face[i];
                     let b = face[(i + 1) % k];
-                    let e = canon_edge(a, b);
+                    let e = canon_key(a, b);
                     edge_faces.entry(e).or_default().push(fi);
                     if let Some(list) = vert_faces.get_mut(a as usize) {
                         list.push(fi);
@@ -1464,7 +1487,14 @@ impl EditableMesh {
                 let mut boundary_neighbors: Vec<u32> = vert_edges[v]
                     .iter()
                     .filter(|e| edge_faces.get(*e).is_some_and(|fs| fs.len() == 1))
-                    .map(|&(a, b)| if a == v as u32 { b } else { a })
+                    .map(|&key| {
+                        let (a, b) = unpack_pair(key);
+                        if a == v as u32 {
+                            b
+                        } else {
+                            a
+                        }
+                    })
                     .collect();
                 boundary_neighbors.sort_unstable();
 
@@ -1496,7 +1526,8 @@ impl EditableMesh {
                 f_avg = scale3(f_avg, 1.0 / f_count);
 
                 let mut r_avg = [0.0_f64; 3];
-                for &(a, b) in &vert_edges[v] {
+                for &key in &vert_edges[v] {
+                    let (a, b) = unpack_pair(key);
                     let mid = lerp3(self.vertices[a as usize], self.vertices[b as usize], 0.5);
                     r_avg = add3(r_avg, mid);
                 }
@@ -1514,8 +1545,9 @@ impl EditableMesh {
             new_verts.extend_from_slice(&face_points);
 
             // Edge point vertex indices (BTreeMap iteration is deterministic)
-            let mut ep_map: HashMap<(u32, u32), u32> = HashMap::new();
-            for (&(a, b), fs) in &edge_faces {
+            let mut ep_map: HashMap<u64, u32> = HashMap::new();
+            for (&key, fs) in &edge_faces {
+                let (a, b) = unpack_pair(key);
                 let pa = self.vertices[a as usize];
                 let pb = self.vertices[b as usize];
                 let ep = if smooth && fs.len() == 2 {
@@ -1531,7 +1563,7 @@ impl EditableMesh {
                 };
                 let idx = new_verts.len() as u32;
                 new_verts.push(ep);
-                ep_map.insert((a, b), idx);
+                ep_map.insert(key, idx);
             }
 
             // Emit k quads per face
@@ -1543,8 +1575,8 @@ impl EditableMesh {
                     let v = face[i];
                     let prev = face[(i + k - 1) % k];
                     let next = face[(i + 1) % k];
-                    let e_next = ep_map[&canon_edge(v, next)];
-                    let e_prev = ep_map[&canon_edge(prev, v)];
+                    let e_next = ep_map[&canon_key(v, next)];
+                    let e_prev = ep_map[&canon_key(prev, v)];
                     new_faces.push(vec![v, e_next, fp_idx, e_prev]);
                 }
             }
@@ -1626,12 +1658,14 @@ impl EditableMesh {
     pub fn triangulate_to_buffers(&self) -> EvaluatedMeshBuffers {
         let edges = self.extract_edges();
         let face_count = self.faces.len();
+        let corner_total: usize = self.faces.iter().map(|f| f.len()).sum();
+        let tri_count: usize = self.faces.iter().map(|f| f.len().saturating_sub(2)).sum();
 
         let mut face_normals_vec: Vec<Vec3> = Vec::with_capacity(face_count);
         let mut face_centers_flat: Vec<f32> = Vec::with_capacity(face_count * 3);
         let mut face_normals_flat: Vec<f32> = Vec::with_capacity(face_count * 3);
         let mut face_vert_offsets: Vec<u32> = Vec::with_capacity(face_count + 1);
-        let mut face_vert_indices: Vec<u32> = Vec::new();
+        let mut face_vert_indices: Vec<u32> = Vec::with_capacity(corner_total);
         let mut vert_to_faces: Vec<Vec<usize>> = vec![Vec::new(); self.vertices.len()];
 
         for (fi, face) in self.faces.iter().enumerate() {
@@ -1650,12 +1684,11 @@ impl EditableMesh {
         }
         face_vert_offsets.push(face_vert_indices.len() as u32);
 
-        let corner_total: usize = self.faces.iter().map(|f| f.len()).sum();
         let mut positions: Vec<f32> = Vec::with_capacity(corner_total * 3);
         let mut normals: Vec<f32> = Vec::with_capacity(corner_total * 3);
         let mut uvs: Vec<f32> = Vec::with_capacity(corner_total * 2);
-        let mut indices: Vec<u32> = Vec::new();
-        let mut tri_face_ids: Vec<u32> = Vec::new();
+        let mut indices: Vec<u32> = Vec::with_capacity(tri_count * 3);
+        let mut tri_face_ids: Vec<u32> = Vec::with_capacity(tri_count);
 
         for (fi, face) in self.faces.iter().enumerate() {
             let k = face.len();

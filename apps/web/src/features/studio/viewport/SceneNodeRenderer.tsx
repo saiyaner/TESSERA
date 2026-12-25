@@ -78,7 +78,7 @@ function disposeMaterialValue(mat: THREE.Material | THREE.Material[] | undefined
   }
 }
 
-function applyShadingToObject(root: THREE.Object3D, shadingMode: ShadingMode): void {
+export function applyShadingToObject(root: THREE.Object3D, shadingMode: ShadingMode): void {
   const isWire = shadingMode === "Wireframe";
   const isNormals = shadingMode === "Normals";
   const isClay = shadingMode === "Clay";

@@ -93,6 +93,19 @@ export const STUDIO_VIEWPORT_DPR: [number, number] = [1, 2];
 /** Minimum interval between live scene-graph stat scans during interaction (`SA8-17`). */
 export const VIEWPORT_STATS_THROTTLE_MS = 250;
 
+/**
+ * Returns `0` when a live scene-stats scan may run immediately, otherwise the
+ * milliseconds until the throttle window elapsed. Pure helper shared by the
+ * `SceneInner` stat scheduler so throttle behavior is directly testable.
+ */
+export function resolveStatsThrottleDelay(
+  elapsedMs: number,
+  throttleMs: number = VIEWPORT_STATS_THROTTLE_MS
+): number {
+  if (!Number.isFinite(elapsedMs) || elapsedMs >= throttleMs) return 0;
+  return Math.max(1, throttleMs - elapsedMs);
+}
+
 export const STUDIO_VIEWPORT_GL_OPTIONS = {
   antialias: true,
   powerPreference: "high-performance" as const,
@@ -643,8 +656,10 @@ function SceneInner({
     };
     // Throttle whole-graph stat scans to at most once per 250ms and coalesce
     // bursty drag updates into a single trailing recalculation (`SA8-17`).
-    const elapsed = performance.now() - statsLastRunRef.current;
-    if (elapsed >= VIEWPORT_STATS_THROTTLE_MS) {
+    const throttleDelay = resolveStatsThrottleDelay(
+      performance.now() - statsLastRunRef.current
+    );
+    if (throttleDelay === 0) {
       scheduleRun();
     } else {
       if (statsTimerRef.current !== null) clearTimeout(statsTimerRef.current);
@@ -653,7 +668,7 @@ function SceneInner({
           statsTimerRef.current = null;
           scheduleRun();
         },
-        Math.max(1, VIEWPORT_STATS_THROTTLE_MS - elapsed)
+        throttleDelay
       );
     }
     return () => {
