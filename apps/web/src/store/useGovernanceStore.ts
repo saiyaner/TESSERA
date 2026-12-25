@@ -68,6 +68,8 @@ export interface GovernanceState {
   wormVerified: boolean;
 
   hydrateLiveWorkspace: () => Promise<void>;
+  hydrateSandboxWorkspace: () => void;
+  resetForLogout: () => void;
   setActiveSceneId: (sceneId: string) => void;
   openSceneInStudio: (sceneId: string, subSection?: string) => void;
   addScene: (scene: SceneDto) => void;
@@ -105,6 +107,61 @@ function isLiveAuthenticated(): boolean {
   );
 }
 
+function isLiveMode(): boolean {
+  return useAuthStore.getState().connectionMode === "LIVE_BACKEND";
+}
+
+const EMPTY_GOVERNANCE_COLLECTIONS: Pick<
+  GovernanceState,
+  | "scenes"
+  | "sceneStatuses"
+  | "activeSceneId"
+  | "branches"
+  | "activeBranchId"
+  | "annotations"
+  | "activePinId"
+  | "mergeRequests"
+  | "activeMergeRequestId"
+  | "mergeConflicts"
+  | "mergeResolutions"
+  | "mergeStatus"
+  | "members"
+  | "guestLinks"
+  | "lastOneTimeGuestToken"
+  | "guestPresentationRevoked"
+  | "budgetOverridePct"
+  | "budgetOverrideReason"
+  | "workerJobs"
+  | "derivedArtifacts"
+  | "snapshots"
+  | "auditLogs"
+  | "wormVerified"
+> = {
+  scenes: [],
+  sceneStatuses: {},
+  activeSceneId: "",
+  branches: [],
+  activeBranchId: "",
+  annotations: [],
+  activePinId: null,
+  mergeRequests: [],
+  activeMergeRequestId: null,
+  mergeConflicts: [],
+  mergeResolutions: {},
+  mergeStatus: "CONFLICT_DETECTED",
+  members: [],
+  guestLinks: [],
+  lastOneTimeGuestToken: null,
+  guestPresentationRevoked: false,
+  budgetOverridePct: null,
+  budgetOverrideReason: null,
+  workerJobs: [],
+  derivedArtifacts: [],
+  snapshots: [],
+  auditLogs: [],
+  wormVerified: false,
+};
+
 export const useGovernanceStore = create<GovernanceState>((set, get) => ({
   scenes: SANDBOX_SCENES,
   sceneStatuses: SANDBOX_SCENE_STATUSES,
@@ -128,45 +185,120 @@ export const useGovernanceStore = create<GovernanceState>((set, get) => ({
   derivedArtifacts: SANDBOX_DERIVED_ARTIFACTS,
   snapshots: SANDBOX_SNAPSHOTS,
   auditLogs: SANDBOX_AUDIT_LOGS,
-  wormVerified: true,
+  wormVerified: false,
 
   hydrateLiveWorkspace: async () => {
+    // Reset tenant collections before hydration so stale demo/live data can never
+    // leak across user or organization switches (`AUDIT-P1-34`).
+    set({ ...EMPTY_GOVERNANCE_COLLECTIONS });
     try {
-      const [orgs, workspaces, scenes, branches] = await Promise.all([
+      const [orgsRes, workspacesRes, scenesRes, branchesRes, auditRes] = await Promise.allSettled([
         apiClient.listOrganizations(),
         apiClient.listWorkspaces(),
         apiClient.listScenes(),
         apiClient.listBranches(),
+        apiClient.listAuditLogs(),
       ]);
-      useAuthStore.getState().setOrganizationsAndWorkspaces(orgs, workspaces);
+
+      const organizations = orgsRes.status === "fulfilled" ? orgsRes.value : [];
+      const workspaces = workspacesRes.status === "fulfilled" ? workspacesRes.value : [];
+      const scenes = scenesRes.status === "fulfilled" ? scenesRes.value : [];
+      const branches = branchesRes.status === "fulfilled" ? branchesRes.value : [];
+      const auditLogs = auditRes.status === "fulfilled" ? auditRes.value : [];
+
+      // Never fall back to sandbox orgs/workspaces when the server returns an empty list.
+      useAuthStore.getState().setOrganizationsAndWorkspaces(organizations, workspaces);
 
       const firstScene = scenes[0];
       const firstBranch =
         branches.find((b) => b.scene_id === firstScene?.id && b.is_main) ?? branches[0];
 
-      set((s) => ({
-        scenes: scenes.length > 0 ? scenes : s.scenes,
-        activeSceneId: firstScene?.id ?? s.activeSceneId,
-        branches: branches.length > 0 ? branches : s.branches,
-        activeBranchId: firstBranch?.id ?? s.activeBranchId,
-      }));
+      const sceneStatuses: Record<string, SceneStageStatus> = {};
+      for (const scene of scenes) {
+        const sceneBranch =
+          branches.find((b) => b.scene_id === scene.id && b.is_main) ??
+          branches.find((b) => b.scene_id === scene.id);
+        sceneStatuses[scene.id] =
+          sceneBranch?.review_status === "APPROVED"
+            ? "APPROVED"
+            : sceneBranch &&
+                (sceneBranch.review_status === "QA_GATE" ||
+                  sceneBranch.review_status === "CLIENT_REVIEW")
+              ? "QA_GATE"
+              : "WIP";
+      }
 
-      if (firstBranch) {
-        const [annotationsRes, mrsRes, auditRes] = await Promise.allSettled([
-          apiClient.listAnnotations(firstBranch.id),
+      set({
+        scenes,
+        sceneStatuses,
+        activeSceneId: firstScene?.id ?? "",
+        branches,
+        activeBranchId: firstBranch?.id ?? "",
+        auditLogs,
+      });
+
+      {
+        const [annotationsRes, mrsRes] = await Promise.allSettled([
+          firstBranch ? apiClient.listAnnotations(firstBranch.id) : Promise.resolve([]),
           apiClient.listMergeRequests(firstScene?.id),
-          apiClient.listAuditLogs(),
         ]);
-        set((s) => ({
-          annotations:
-            annotationsRes.status === "fulfilled" ? annotationsRes.value : s.annotations,
-          mergeRequests: mrsRes.status === "fulfilled" ? mrsRes.value : s.mergeRequests,
-          auditLogs: auditRes.status === "fulfilled" ? auditRes.value : s.auditLogs,
-        }));
+        const annotations = annotationsRes.status === "fulfilled" ? annotationsRes.value : [];
+        const mergeRequests = mrsRes.status === "fulfilled" ? mrsRes.value : [];
+        const activeMr =
+          mergeRequests.find((mr) => mr.status !== "MERGED" && mr.status !== "CLOSED") ??
+          mergeRequests[0] ??
+          null;
+        const mergeConflicts = activeMr?.conflicts ?? [];
+        const mergeStatus: GovernanceState["mergeStatus"] =
+          activeMr?.status === "MERGED"
+            ? "MERGED"
+            : mergeConflicts.length > 0 || activeMr?.status === "CONFLICT_DETECTED"
+              ? "CONFLICT_DETECTED"
+              : "READY_TO_MERGE";
+        set({
+          annotations,
+          mergeRequests,
+          activeMergeRequestId: activeMr?.id ?? null,
+          mergeConflicts,
+          mergeResolutions: {},
+          mergeStatus,
+        });
       }
     } catch {
-      // Keep current hydrated state if partial fetch fails
+      // Collections stay empty on failure; never fall back to sandbox fixtures.
     }
+  },
+
+  hydrateSandboxWorkspace: () => {
+    set({
+      scenes: SANDBOX_SCENES,
+      sceneStatuses: SANDBOX_SCENE_STATUSES,
+      activeSceneId: SANDBOX_SCENE_ID,
+      branches: SANDBOX_BRANCHES,
+      activeBranchId: SANDBOX_BRANCH_MAIN,
+      annotations: SANDBOX_ANNOTATIONS,
+      activePinId: "pin-02",
+      mergeRequests: [],
+      activeMergeRequestId: null,
+      mergeConflicts: SANDBOX_MERGE_CONFLICTS,
+      mergeResolutions: {},
+      mergeStatus: "CONFLICT_DETECTED",
+      members: SANDBOX_MEMBERS,
+      guestLinks: SANDBOX_GUEST_LINKS,
+      lastOneTimeGuestToken: null,
+      guestPresentationRevoked: false,
+      budgetOverridePct: null,
+      budgetOverrideReason: null,
+      workerJobs: SANDBOX_WORKER_JOBS,
+      derivedArtifacts: SANDBOX_DERIVED_ARTIFACTS,
+      snapshots: SANDBOX_SNAPSHOTS,
+      auditLogs: SANDBOX_AUDIT_LOGS,
+      wormVerified: false,
+    });
+  },
+
+  resetForLogout: () => {
+    set({ ...EMPTY_GOVERNANCE_COLLECTIONS });
   },
 
   setActiveSceneId: (activeSceneId) => set({ activeSceneId }),
@@ -187,7 +319,12 @@ export const useGovernanceStore = create<GovernanceState>((set, get) => ({
   },
 
   createSceneAsync: async (req) => {
-    if (isLiveAuthenticated()) {
+    if (isLiveMode()) {
+      if (!isLiveAuthenticated()) {
+        const msg = "Sesi live berakhir; silakan masuk kembali untuk membuat scene.";
+        useAuthStore.getState().showToast(msg);
+        throw new Error(msg);
+      }
       try {
         const created = await apiClient.createScene(req);
         const updatedBranches = await apiClient.listBranches(created.id);
@@ -195,17 +332,20 @@ export const useGovernanceStore = create<GovernanceState>((set, get) => ({
           scenes: [created, ...s.scenes],
           sceneStatuses: { ...s.sceneStatuses, [created.id]: "WIP" },
           activeSceneId: created.id,
-          branches: updatedBranches.length > 0 ? updatedBranches : s.branches,
+          branches: [...s.branches, ...updatedBranches.filter((b) => !s.branches.some((x) => x.id === b.id))],
           activeBranchId: updatedBranches[0]?.id ?? s.activeBranchId,
         }));
         useAuthStore
           .getState()
           .showToast(`Scene "${created.name}" berhasil disimpan ke PostgreSQL.`);
         return created;
-      } catch {
-        // Fallback locally if server rejects or disconnects
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Gagal membuat scene di server.";
+        useAuthStore.getState().showToast(message);
+        throw err;
       }
     }
+
     const localScene: SceneDto = {
       id: `scene-${Date.now()}`,
       org_id: useAuthStore.getState().activeOrgId,
@@ -401,15 +541,35 @@ export const useGovernanceStore = create<GovernanceState>((set, get) => ({
 
   commitSemanticMerge: () => {
     const s = get();
-    if (isLiveAuthenticated() && s.activeMergeRequestId) {
+    const auth = useAuthStore.getState();
+
+    if (auth.connectionMode === "LIVE_BACKEND") {
+      if (!isLiveAuthenticated()) {
+        auth.showToast("Sesi live berakhir; silakan masuk kembali untuk merge.");
+        return;
+      }
+      if (!s.activeMergeRequestId) {
+        auth.showToast(
+          "Tidak ada Merge Request aktif di server. Buat atau muat ulang merge request terlebih dahulu."
+        );
+        return;
+      }
       const resolutions: ConflictResolutionEntry[] = Object.entries(s.mergeResolutions).map(
         ([conflict_id, strategy]) => ({ conflict_id, strategy, custom_value: null })
       );
+      const mergeRequestId = s.activeMergeRequestId;
       void apiClient
-        .mergeBranch(s.activeMergeRequestId, { resolutions })
-        .then(() => {
-          set({ mergeStatus: "MERGED" });
-          useAuthStore.getState().showToast("3-Way semantic merge committed on sync-server.");
+        .mergeBranch(mergeRequestId, { resolutions })
+        .then((merged) => {
+          set((state) => ({
+            mergeStatus: "MERGED",
+            mergeRequests: state.mergeRequests.map((mr) =>
+              mr.id === mergeRequestId ? merged : mr
+            ),
+          }));
+          useAuthStore
+            .getState()
+            .showToast("3-Way semantic merge committed on sync-server.");
         })
         .catch((err) => {
           useAuthStore
@@ -419,6 +579,7 @@ export const useGovernanceStore = create<GovernanceState>((set, get) => ({
       return;
     }
 
+    // Demo/sandbox optimistic merge simulation (non-production only).
     set((state) => ({
       mergeStatus: "MERGED",
       auditLogs: [
@@ -533,21 +694,39 @@ export const useGovernanceStore = create<GovernanceState>((set, get) => ({
 
   applyBoundedOverride: (pct, reason) => {
     if (pct <= 0 || pct > 25) return "Override ceiling exceeded: maximum allowed is +25.00%.";
-    if (reason.trim().length < 20) return "Written justification must be at least 20 characters.";
+    const trimmedReason = reason.trim();
+    if (trimmedReason.length < 20) return "Written justification must be at least 20 characters.";
+
     const activeBranch = get().branches.find((b) => b.id === get().activeBranchId);
-    if (isLiveAuthenticated() && activeBranch?.active_asset_version_id) {
+    if (isLiveMode()) {
+      if (!isLiveAuthenticated()) {
+        return "Sesi live berakhir; silakan masuk kembali untuk mengajukan bounded override.";
+      }
+      if (!activeBranch?.active_asset_version_id) {
+        return "Tidak ada asset version aktif pada branch ini untuk bounded override.";
+      }
+      // Await server acceptance before flipping Gate 3 state (`AUDIT-P1-36`).
+      const assetVersionId = activeBranch.active_asset_version_id;
       void apiClient
-        .applyBudgetOverride(activeBranch.active_asset_version_id, {
+        .applyBudgetOverride(assetVersionId, {
           override_pct: pct,
-          reason: reason.trim(),
+          reason: trimmedReason,
+        })
+        .then(() => {
+          set({ budgetOverridePct: pct, budgetOverrideReason: trimmedReason });
+          useAuthStore
+            .getState()
+            .showToast(`Bounded override +${pct}% tercatat di server.`);
         })
         .catch((err) => {
           useAuthStore
             .getState()
             .showToast(err instanceof Error ? err.message : "Override ditolak server.");
         });
+      return null;
     }
-    set({ budgetOverridePct: pct, budgetOverrideReason: reason.trim() });
+
+    set({ budgetOverridePct: pct, budgetOverrideReason: trimmedReason });
     return null;
   },
 
@@ -664,7 +843,14 @@ export const useGovernanceStore = create<GovernanceState>((set, get) => ({
   },
 
   verifyWormChain: () => {
-    if (isLiveAuthenticated()) {
+    if (isLiveMode()) {
+      if (!isLiveAuthenticated()) {
+        set({ wormVerified: false });
+        useAuthStore
+          .getState()
+          .showToast("Sesi live berakhir; tidak dapat memverifikasi audit chain.");
+        return;
+      }
       void apiClient
         .verifyAuditChain()
         .then((res) => {

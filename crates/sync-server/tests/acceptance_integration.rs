@@ -58,6 +58,20 @@ fn redis_url() -> String {
     std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".into())
 }
 
+fn worker_db_url() -> String {
+    std::env::var("WORKER_DATABASE_URL").unwrap_or_else(|_| {
+        "postgres://tessera_worker_role:change_me_worker_password@127.0.0.1:5432/tessera_db".into()
+    })
+}
+
+async fn connect_worker_pool() -> PgPool {
+    PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&worker_db_url())
+        .await
+        .expect("connect WORKER_DATABASE_URL as tessera_worker_role")
+}
+
 async fn connect_test_stack() -> (PgPool, PgPool, AuthService, WsHub) {
     let app_pool = build_app_pool(&app_db_url(), 10)
         .await
@@ -734,7 +748,10 @@ async fn ac05_six_release_gates_bounded_override_and_atomic_lock() {
     assert!(eval6.all_passed);
     assert_eq!(eval6.passed_count, 6);
 
-    // Execute 10-Step Atomic Release Finalization
+    // Execute 10-Step Atomic Release Finalization using a DISTINCT TOTP step so
+    // multi-attempt tests never rely on same-step reuse.
+    let next_step_totp =
+        AuthService::compute_totp_code(&fx.admin_totp_secret, now_secs + 30);
     let approval = approve_release_atomic(
         &app_pool,
         &auth,
@@ -742,7 +759,7 @@ async fn ac05_six_release_gates_bounded_override_and_atomic_lock() {
         fx.main_branch_id,
         &ApproveReleaseRequest {
             decision: ApprovalDecision::Approved,
-            totp_code: live_totp,
+            totp_code: next_step_totp.clone(),
             expected_head_snapshot_id: fx.base_snapshot_id,
             notes: Some("Final Q4 sign-off".into()),
         },
@@ -751,6 +768,24 @@ async fn ac05_six_release_gates_bounded_override_and_atomic_lock() {
     .expect("all 6 gates passed -> atomic release lock succeeds");
 
     assert_eq!(approval.decision, ApprovalDecision::Approved);
+
+    // Replaying the already-consumed TOTP step MUST be rejected (`AUDIT-P1-14`).
+    // Uses the unlocked feature branch so TOTP replay is exercised before gate checks.
+    let replay_err = approve_release_atomic(
+        &app_pool,
+        &auth,
+        &admin_claims,
+        fx.feat_branch_id,
+        &ApproveReleaseRequest {
+            decision: ApprovalDecision::Approved,
+            totp_code: next_step_totp,
+            expected_head_snapshot_id: fx.base_snapshot_id,
+            notes: Some("Replay attempt".into()),
+        },
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(replay_err.code(), "ERR_TOTP_REPLAYED");
 
     // Verify branch is locked and subsequent CRDT mutation is rejected
     let (delta, hash) = make_yrs_delta("post-release-illegal-edit");
@@ -957,6 +992,13 @@ async fn ac07_three_way_semantic_merge_conflicts_and_head_drift() {
 
     let base = SemanticScene {
         active_asset_version_id: Some(base_av),
+        environment: Some(serde_json::json!({
+            "preset": "studio_softbox",
+            "exposure": 1,
+            "gridVisible": true,
+            "snapSize": 0.25,
+            "angleSnapDeg": 15
+        })),
         nodes: base_nodes.clone(),
     };
 
@@ -981,7 +1023,8 @@ async fn ac07_three_way_semantic_merge_conflicts_and_head_drift() {
     target.nodes.get_mut("node_del").unwrap().transform[1] = 9.0;
 
     // 1. Off-transaction diff MUST detect all 6 conflict kinds
-    let eval = compute_three_way_diff(&base, &source, &target, &[]);
+    let eval = compute_three_way_diff(&base, &source, &target, &[])
+        .expect("three-way diff with conflicts must still return evaluation");
     let kinds: Vec<&str> = eval.conflicts.iter().map(|c| c.property_kind.as_str()).collect();
     assert!(kinds.contains(&"TRANSFORM"), "missing TRANSFORM in {kinds:?}");
     assert!(kinds.contains(&"MATERIAL"), "missing MATERIAL in {kinds:?}");
@@ -996,7 +1039,31 @@ async fn ac07_three_way_semantic_merge_conflicts_and_head_drift() {
         "missing ASSET_VERSION_DRIFT in {kinds:?}"
     );
 
-    // 2. Persist snapshots & MR in PostgreSQL, then verify `409 ERR_MERGE_HEAD_DRIFT`
+    // 2. Persist valid target-branch asset versions for asset-drift validation (`SA4-06`)
+    for (av_id, version_number) in [(base_av, 2_i32), (src_av, 3_i32), (tgt_av, 4_i32)] {
+        sqlx::query(
+            "INSERT INTO asset_versions (
+                id, org_id, scene_id, branch_id, version_number, raw_storage_key,
+                actual_size_bytes, sha256_hash, triangle_count, vertex_count, draw_calls,
+                max_texture_dimension, estimated_vram_mb, validation_status, budget_status,
+                processing_status, created_by
+             ) VALUES ($1, $2, $3, $4, $5, $6, 10485760, $7, 100000, 120000, 64, 2048, 90.0,
+                       'VALIDATED', 'PASSED', 'COMPLETED', $8)",
+        )
+        .bind(av_id)
+        .bind(fx.org_id)
+        .bind(fx.scene_id)
+        .bind(fx.main_branch_id)
+        .bind(version_number)
+        .bind(format!("raw/{}/asset_{version_number}.glb", fx.org_id))
+        .bind("b".repeat(64))
+        .bind(fx.user_admin)
+        .execute(&admin_pool)
+        .await
+        .unwrap();
+    }
+
+    // 2b. Persist snapshots & MR in PostgreSQL, then verify `409 ERR_MERGE_HEAD_DRIFT`
     let base_snap = Uuid::new_v4();
     let src_snap = Uuid::new_v4();
     let tgt_snap = Uuid::new_v4();
@@ -1117,6 +1184,7 @@ async fn ac07_three_way_semantic_merge_conflicts_and_head_drift() {
     let decoded = decode_scene_snapshot_yrs(&stored_payload).unwrap();
     assert_eq!(decoded.active_asset_version_id, Some(src_av));
     assert_eq!(decoded.nodes["node_a"].transform[0], 5.0);
+    assert_eq!(decoded.environment, base.environment);
 }
 
 // =============================================================================
@@ -1267,6 +1335,7 @@ async fn ac09_multipart_upload_streaming_sha256_and_corrupt_checksum_deletion() 
     };
 
     let (app_pool, admin_pool, auth, _ws_hub) = connect_test_stack().await;
+    let worker_pool = connect_worker_pool().await;
     let fx = seed_fixture(&admin_pool, &auth).await;
     let s3 = S3Client::from_env().expect("s3 client from env");
     s3.ensure_bucket(&s3.buckets.raw, false).await.unwrap();
@@ -1422,10 +1491,17 @@ async fn ac09_multipart_upload_streaming_sha256_and_corrupt_checksum_deletion() 
         .await
         .unwrap();
 
-    let cleaned = clean_expired_upload_sessions_once(&app_pool, &s3)
+    let _cleaned = clean_expired_upload_sessions_once(&worker_pool, &s3)
         .await
         .unwrap();
-    assert!(cleaned >= 1);
+    let (exp_status,): (String,) =
+        sqlx::query_as("SELECT status::text FROM asset_upload_sessions WHERE id = $1")
+            .bind(init_exp.session_id)
+            .fetch_one(&admin_pool)
+            .await
+            .unwrap();
+    // A concurrent test's worker cleaner may have already claimed this row.
+    assert_eq!(exp_status, "EXPIRED");
 
     // 4. W3C traceparent preservation
     let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
@@ -1558,6 +1634,7 @@ async fn ac09_expired_upload_completion_is_rejected_410_and_releases_reservation
     };
 
     let (app_pool, admin_pool, auth, _ws_hub) = connect_test_stack().await;
+    let worker_pool = connect_worker_pool().await;
     let fx = seed_fixture(&admin_pool, &auth).await;
     let s3 = S3Client::from_env().expect("s3 client from env");
     s3.ensure_bucket(&s3.buckets.raw, false).await.unwrap();
@@ -1642,7 +1719,7 @@ async fn ac09_expired_upload_completion_is_rejected_410_and_releases_reservation
     assert!(released_at.is_some());
 
     // Repeated cleaner calls + second completion retry must remain idempotent with 0 reserved bytes
-    let _ = clean_expired_upload_sessions_once(&app_pool, &s3).await.unwrap();
+    let _ = clean_expired_upload_sessions_once(&worker_pool, &s3).await.unwrap();
     let retry_err = complete_multipart_upload(
         &app_pool,
         &s3,

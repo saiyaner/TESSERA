@@ -21,6 +21,9 @@ pub const MAX_DECOMPRESSION_RATIO: f64 = 50.0;
 /// Hard ceiling on raw base64 payload bytes in `data:` image URIs prior to decode (32 MiB).
 pub const MAX_DATA_URI_BASE64_BYTES: usize = 32 * 1024 * 1024;
 
+/// Hard ceiling on `data:` buffer URIs embedded in glTF/GLB documents (64 MiB).
+pub const MAX_DATA_BUFFER_URI_BYTES: usize = 64 * 1024 * 1024;
+
 #[derive(Debug, Clone)]
 pub struct SanitizedAssetMetrics {
     pub triangle_count: u64,
@@ -43,7 +46,10 @@ fn extract_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), WorkerErro
     let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
     if magic != GLB_MAGIC {
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
-            return Ok((bytes, None));
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLB_HEADER_INVALID",
+                message: "raw JSON glTF is not accepted; upload a binary GLB 2.0 container".into(),
+            });
         }
         return Err(WorkerError::SanitizerRejected {
             code: "ERR_GLB_MAGIC_INVALID",
@@ -96,7 +102,7 @@ fn extract_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), WorkerErro
                 code: "ERR_GLB_CORRUPT_CHUNK",
                 message: "chunk size overflow".into(),
             })?;
-        if chunk_len % 4 != 0 || end > bytes.len() {
+        if !chunk_len.is_multiple_of(4) || end > bytes.len() {
             return Err(WorkerError::SanitizerRejected {
                 code: "ERR_GLB_CORRUPT_CHUNK",
                 message: "chunk bounds invalid or unaligned".into(),
@@ -198,7 +204,7 @@ fn parse_image_dims(data: &[u8]) -> Option<(u32, u32, u32)> {
                 break;
             }
             let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
-            if matches!(marker, 0xC0 | 0xC1 | 0xC2) && i + 7 <= data.len() {
+            if matches!(marker, 0xC0..=0xC2) && i + 7 <= data.len() {
                 let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
                 let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
                 if w == 0 || h == 0 {
@@ -336,14 +342,34 @@ pub fn sanitize_glb_bytes(
         });
     }
 
-    // Block all external buffer URIs
+    // Block all external buffer URIs and enforce bounded data: buffer URIs
     for buf in doc.buffers() {
-        if let gltf::buffer::Source::Uri(uri) = buf.source() {
-            if !uri.trim().to_ascii_lowercase().starts_with("data:") {
-                return Err(WorkerError::SanitizerRejected {
-                    code: "ERR_EXTERNAL_URI_FORBIDDEN",
-                    message: format!("external buffer URI forbidden: {uri}"),
-                });
+        match buf.source() {
+            gltf::buffer::Source::Uri(uri) => {
+                if !uri.trim().to_ascii_lowercase().starts_with("data:") {
+                    return Err(WorkerError::SanitizerRejected {
+                        code: "ERR_EXTERNAL_URI_FORBIDDEN",
+                        message: format!("external buffer URI forbidden: {uri}"),
+                    });
+                }
+                if uri.len() > MAX_DATA_BUFFER_URI_BYTES {
+                    return Err(WorkerError::SanitizerRejected {
+                        code: "ERR_DATA_URI_TOO_LARGE",
+                        message: format!(
+                            "data: buffer URI {} bytes exceeds {} byte limit",
+                            uri.len(),
+                            MAX_DATA_BUFFER_URI_BYTES
+                        ),
+                    });
+                }
+            }
+            gltf::buffer::Source::Bin => {
+                if bin_chunk.is_none() {
+                    return Err(WorkerError::SanitizerRejected {
+                        code: "ERR_GLB_MISSING_BIN_CHUNK",
+                        message: "GLB declares a BIN buffer but contains no BIN chunk".into(),
+                    });
+                }
             }
         }
     }
@@ -364,24 +390,34 @@ pub fn sanitize_glb_bytes(
                 )?;
             }
             gltf::image::Source::View { view, .. } => {
-                if let Some(bin) = bin_chunk {
-                    let start = view.offset();
-                    let end = start.saturating_add(view.length());
-                    if end > bin.len() {
-                        return Err(WorkerError::SanitizerRejected {
-                            code: "ERR_GLB_CORRUPT_CHUNK",
-                            message: "image bufferView exceeds BIN chunk".into(),
-                        });
-                    }
-                    let raw_img = &bin[start..end];
-                    validate_and_account_image(
-                        raw_img,
-                        max_texture_res,
-                        &mut max_tex_dim,
-                        &mut tex_vram_bytes,
-                        false,
-                    )?;
+                if !matches!(view.buffer().source(), gltf::buffer::Source::Bin) {
+                    return Err(WorkerError::SanitizerRejected {
+                        code: "ERR_GLB_CORRUPT_CHUNK",
+                        message: "image bufferView must reference the GLB BIN buffer".into(),
+                    });
                 }
+                let Some(bin) = bin_chunk else {
+                    return Err(WorkerError::SanitizerRejected {
+                        code: "ERR_GLB_MISSING_BIN_CHUNK",
+                        message: "image bufferView references missing BIN chunk".into(),
+                    });
+                };
+                let start = view.offset();
+                let end = start.saturating_add(view.length());
+                if end > bin.len() {
+                    return Err(WorkerError::SanitizerRejected {
+                        code: "ERR_GLB_CORRUPT_CHUNK",
+                        message: "image bufferView exceeds BIN chunk".into(),
+                    });
+                }
+                let raw_img = &bin[start..end];
+                validate_and_account_image(
+                    raw_img,
+                    max_texture_res,
+                    &mut max_tex_dim,
+                    &mut tex_vram_bytes,
+                    true,
+                )?;
             }
         }
     }
@@ -509,19 +545,51 @@ mod tests {
         .unwrap()
     }
 
+    fn wrap_glb(json: &[u8], bin: Option<&[u8]>) -> Vec<u8> {
+        let mut json_chunk = json.to_vec();
+        while !json_chunk.len().is_multiple_of(4) {
+            json_chunk.push(b' ');
+        }
+        let mut bin_chunk = bin.map(|b| b.to_vec()).unwrap_or_default();
+        while !bin_chunk.len().is_multiple_of(4) {
+            bin_chunk.push(0);
+        }
+        let total = 12
+            + 8
+            + json_chunk.len()
+            + if bin.is_some() { 8 + bin_chunk.len() } else { 0 };
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json_chunk.len() as u32).to_le_bytes());
+        out.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+        out.extend_from_slice(&json_chunk);
+        if bin.is_some() {
+            out.extend_from_slice(&(bin_chunk.len() as u32).to_le_bytes());
+            out.extend_from_slice(&GLB_CHUNK_BIN.to_le_bytes());
+            out.extend_from_slice(&bin_chunk);
+        }
+        out
+    }
+
+    fn gltf_glb_with_image_uri(uri: &str) -> Vec<u8> {
+        wrap_glb(&gltf_json_with_image_uri(uri), None)
+    }
+
     #[test]
     fn data_uri_valid_png_and_webp_compute_dims_and_vram() {
         // 512x512x4 = 1,048,576 uncompressed; compressed 32,768 -> ratio 32:1 (<= 50:1)
         let png = make_png(512, 512, 32_768);
         let b64_png = base64::engine::general_purpose::STANDARD.encode(&png);
-        let gltf_png = gltf_json_with_image_uri(&format!("data:image/png;base64,{b64_png}"));
+        let gltf_png = gltf_glb_with_image_uri(&format!("data:image/png;base64,{b64_png}"));
         let metrics_png = sanitize_glb_bytes(&gltf_png, 2048).expect("valid PNG data URI passes");
         assert_eq!(metrics_png.max_texture_dimension, 512);
         assert!(metrics_png.estimated_vram_mb > 1.0);
 
         let webp = make_webp_vp8l(256, 256, 8_192);
         let b64_webp = base64::engine::general_purpose::STANDARD.encode(&webp);
-        let gltf_webp = gltf_json_with_image_uri(&format!("data:image/webp;base64,{b64_webp}"));
+        let gltf_webp = gltf_glb_with_image_uri(&format!("data:image/webp;base64,{b64_webp}"));
         let metrics_webp =
             sanitize_glb_bytes(&gltf_webp, 2048).expect("valid WebP VP8L data URI passes");
         assert_eq!(metrics_webp.max_texture_dimension, 256);
@@ -533,7 +601,7 @@ mod tests {
         // Dimension exceeds max_texture_res (4096 > 2048)
         let oversized_png = make_png(4096, 2048, 800_000);
         let b64_over = base64::engine::general_purpose::STANDARD.encode(&oversized_png);
-        let gltf_over = gltf_json_with_image_uri(&format!("data:image/png;base64,{b64_over}"));
+        let gltf_over = gltf_glb_with_image_uri(&format!("data:image/png;base64,{b64_over}"));
         let err = sanitize_glb_bytes(&gltf_over, 2048).unwrap_err();
         match err {
             WorkerError::SanitizerRejected { code, .. } => {
@@ -545,7 +613,7 @@ mod tests {
         // Decompression bomb via data: URI (2048x2048x4 = 16 MiB compressed in only 128 bytes)
         let bomb_png = make_png(2048, 2048, 95);
         let b64_bomb = base64::engine::general_purpose::STANDARD.encode(&bomb_png);
-        let gltf_bomb = gltf_json_with_image_uri(&format!("data:image/png;base64,{b64_bomb}"));
+        let gltf_bomb = gltf_glb_with_image_uri(&format!("data:image/png;base64,{b64_bomb}"));
         let err_bomb = sanitize_glb_bytes(&gltf_bomb, 2048).unwrap_err();
         match err_bomb {
             WorkerError::SanitizerRejected { code, .. } => {
@@ -558,7 +626,7 @@ mod tests {
     #[test]
     fn data_uri_corrupt_unverifiable_and_oversized_base64_are_rejected() {
         // Corrupt base64
-        let gltf_bad_b64 = gltf_json_with_image_uri("data:image/png;base64,!!!not-base64!!!");
+        let gltf_bad_b64 = gltf_glb_with_image_uri("data:image/png;base64,!!!not-base64!!!");
         let err1 = sanitize_glb_bytes(&gltf_bad_b64, 2048).unwrap_err();
         match err1 {
             WorkerError::SanitizerRejected { code, .. } => assert_eq!(code, "ERR_DATA_URI_INVALID"),
@@ -567,7 +635,7 @@ mod tests {
 
         // Valid base64 but unverifiable image format
         let bogus = base64::engine::general_purpose::STANDARD.encode(b"NOT_A_REAL_IMAGE_FORMAT");
-        let gltf_bogus = gltf_json_with_image_uri(&format!("data:image/png;base64,{bogus}"));
+        let gltf_bogus = gltf_glb_with_image_uri(&format!("data:image/png;base64,{bogus}"));
         let err2 = sanitize_glb_bytes(&gltf_bogus, 2048).unwrap_err();
         match err2 {
             WorkerError::SanitizerRejected { code, .. } => {
@@ -581,13 +649,77 @@ mod tests {
             "data:image/png;base64,{}",
             "A".repeat(MAX_DATA_URI_BASE64_BYTES + 4)
         );
-        let gltf_too_large = gltf_json_with_image_uri(&oversized_uri);
+        let gltf_too_large = gltf_glb_with_image_uri(&oversized_uri);
         let err3 = sanitize_glb_bytes(&gltf_too_large, 2048).unwrap_err();
         match err3 {
             WorkerError::SanitizerRejected { code, .. } => {
                 assert_eq!(code, "ERR_DATA_URI_TOO_LARGE")
             }
             other => panic!("expected ERR_DATA_URI_TOO_LARGE, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_non_glb_json_upload_and_missing_bin_chunk() {
+        let raw_json = gltf_json_with_image_uri("data:image/png;base64,AAAA");
+        let err = sanitize_glb_bytes(&raw_json, 2048).unwrap_err();
+        match err {
+            WorkerError::SanitizerRejected { code, .. } => {
+                assert_eq!(code, "ERR_GLB_HEADER_INVALID")
+            }
+            other => panic!("expected ERR_GLB_HEADER_INVALID, got {other:?}"),
+        }
+
+        // Leading whitespace before raw JSON is still rejected as non-GLB.
+        let mut padded_raw_json = b"  \n\t".to_vec();
+        padded_raw_json.extend_from_slice(&raw_json);
+        let err_ws = sanitize_glb_bytes(&padded_raw_json, 2048).unwrap_err();
+        match err_ws {
+            WorkerError::SanitizerRejected { code, .. } => {
+                assert_eq!(code, "ERR_GLB_HEADER_INVALID")
+            }
+            other => panic!("expected ERR_GLB_HEADER_INVALID, got {other:?}"),
+        }
+
+        // GLB whose image bufferView references a missing BIN chunk is rejected.
+        let json = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 16 }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 16 }],
+            "images": [{ "bufferView": 0, "mimeType": "image/png" }],
+            "textures": [{ "source": 0 }],
+            "materials": [{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }]
+        }))
+        .unwrap();
+        let missing_bin_glb = wrap_glb(&json, None);
+        let err_bin = sanitize_glb_bytes(&missing_bin_glb, 2048).unwrap_err();
+        match err_bin {
+            WorkerError::SanitizerRejected { code, .. } => {
+                assert_eq!(code, "ERR_GLB_MISSING_BIN_CHUNK")
+            }
+            other => panic!("expected ERR_GLB_MISSING_BIN_CHUNK, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_or_obfuscated_image_format_inside_glb_bin_view() {
+        let bogus_img = b"NOT_A_REAL_IMAGE_FORMAT_OBFUSCATED";
+        let json = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bogus_img.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bogus_img.len() }],
+            "images": [{ "bufferView": 0, "mimeType": "image/png" }],
+            "textures": [{ "source": 0 }],
+            "materials": [{ "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } } }]
+        }))
+        .unwrap();
+        let glb = wrap_glb(&json, Some(bogus_img));
+        let err = sanitize_glb_bytes(&glb, 2048).unwrap_err();
+        match err {
+            WorkerError::SanitizerRejected { code, .. } => {
+                assert_eq!(code, "ERR_UNVERIFIABLE_IMAGE_FORMAT")
+            }
+            other => panic!("expected ERR_UNVERIFIABLE_IMAGE_FORMAT, got {other:?}"),
         }
     }
 }

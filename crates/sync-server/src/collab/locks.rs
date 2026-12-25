@@ -11,10 +11,43 @@ use chrono::{DateTime, Utc};
 use shared_protocol::rest::ActiveNodeLockDto;
 use shared_protocol::ws::NodeLockProof;
 use sqlx::{PgPool, Postgres, Transaction};
+use std::collections::{BTreeMap, BTreeSet};
 use uuid::Uuid;
+
+/// Re-exported for callers that collect lock-sensitive node paths alongside lock validation.
+pub use crate::collab::ws_hub::extract_touched_node_paths;
 
 /// Default node lock lease duration in seconds.
 pub const NODE_LOCK_TTL_SECONDS: i64 = 15;
+
+/// Row returned by the acquire-time idempotency lookup:
+/// `(holder_user_id, holder_session_id, acquire_request_id, fencing_token,
+///   expires_at, released_at, clock_timestamp())`.
+type ExistingLockRow = (
+    Uuid,
+    Uuid,
+    Uuid,
+    i64,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+    DateTime<Utc>,
+);
+
+/// Row returned by validation-time locking reads:
+/// `(holder_user_id, holder_session_id, fencing_token, expires_at,
+///   released_at, clock_timestamp())`.
+type LockValidationRow = (
+    Uuid,
+    Uuid,
+    i64,
+    DateTime<Utc>,
+    Option<DateTime<Utc>>,
+    DateTime<Utc>,
+);
+
+/// Row returned by the active-lock listing query:
+/// `(node_id, holder_user_id, holder_session_id, fencing_token, expires_at)`.
+type ActiveLockRow = (String, Uuid, Uuid, i64, DateTime<Utc>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcquiredNodeLock {
@@ -68,19 +101,19 @@ pub async fn acquire_node_lock(
     }
 
     // 1. Idempotency check: same user + session + acquire_request_id on an active lock
-    let existing: Option<(Uuid, Uuid, Uuid, i64, DateTime<Utc>, Option<DateTime<Utc>>, DateTime<Utc>)> =
-        sqlx::query_as(
-            "SELECT holder_user_id, holder_session_id, acquire_request_id, fencing_token, expires_at, released_at, NOW()
-             FROM scene_node_locks
-             WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3 AND node_id = $4
-             FOR UPDATE",
-        )
-        .bind(org_id)
-        .bind(scene_id)
-        .bind(branch_id)
-        .bind(node_uuid_path)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let existing: Option<ExistingLockRow> = sqlx::query_as(
+        "SELECT holder_user_id, holder_session_id, acquire_request_id, fencing_token,
+                expires_at, released_at, clock_timestamp()
+         FROM scene_node_locks
+         WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3 AND node_id = $4
+         FOR UPDATE",
+    )
+    .bind(org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .bind(node_uuid_path)
+    .fetch_optional(&mut *tx)
+    .await?;
 
     if let Some((holder_u, holder_s, req_id, token, expires_at, released_at, tx_now)) = existing {
         let is_active = released_at.is_none() && expires_at > tx_now;
@@ -106,8 +139,10 @@ pub async fn acquire_node_lock(
         }
     }
 
-    // 2. Atomic UPSERT allocating a fresh monotonic fencing token with 15s TTL
-    let (token, expires_at): (i64, DateTime<Utc>) = sqlx::query_as(
+    // 2. Atomic UPSERT allocating a fresh monotonic fencing token with 15s TTL.
+    //    `fetch_optional` maps the `ON CONFLICT DO UPDATE ... WHERE` 0-row case
+    //    (concurrent first-time acquire) to a deterministic 409 instead of a 500.
+    let upserted: Option<(i64, DateTime<Utc>)> = sqlx::query_as(
         "INSERT INTO scene_node_locks (
             org_id, scene_id, branch_id, node_id,
             holder_user_id, holder_session_id, acquire_request_id,
@@ -115,7 +150,8 @@ pub async fn acquire_node_lock(
         ) VALUES (
             $1, $2, $3, $4,
             $5, $6, $7,
-            nextval('node_lock_fencing_seq'), NOW(), NOW(), NOW() + INTERVAL '15 seconds', NULL
+            nextval('node_lock_fencing_seq'), clock_timestamp(), clock_timestamp(),
+            clock_timestamp() + INTERVAL '15 seconds', NULL
         )
         ON CONFLICT (org_id, scene_id, branch_id, node_id)
         DO UPDATE SET
@@ -123,11 +159,12 @@ pub async fn acquire_node_lock(
             holder_session_id  = EXCLUDED.holder_session_id,
             acquire_request_id = EXCLUDED.acquire_request_id,
             fencing_token      = nextval('node_lock_fencing_seq'),
-            acquired_at        = NOW(),
-            renewed_at         = NOW(),
-            expires_at         = NOW() + INTERVAL '15 seconds',
+            acquired_at        = clock_timestamp(),
+            renewed_at         = clock_timestamp(),
+            expires_at         = clock_timestamp() + INTERVAL '15 seconds',
             released_at        = NULL
-        WHERE scene_node_locks.expires_at <= NOW() OR scene_node_locks.released_at IS NOT NULL
+        WHERE scene_node_locks.expires_at <= clock_timestamp()
+           OR scene_node_locks.released_at IS NOT NULL
         RETURNING fencing_token, expires_at",
     )
     .bind(org_id)
@@ -137,8 +174,15 @@ pub async fn acquire_node_lock(
     .bind(actor_id)
     .bind(session_id)
     .bind(acquire_request_id)
-    .fetch_one(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
+
+    let Some((token, expires_at)) = upserted else {
+        return Err(AppError::Conflict {
+            code: "ERR_NODE_LOCK_HELD",
+            message: format!("node '{node_uuid_path}' is currently locked"),
+        });
+    };
 
     tx.commit().await?;
 
@@ -169,8 +213,8 @@ pub async fn renew_node_lock(
 
     let renewed: Option<(DateTime<Utc>,)> = sqlx::query_as(
         "UPDATE scene_node_locks
-         SET renewed_at = NOW(),
-             expires_at = NOW() + INTERVAL '15 seconds'
+         SET renewed_at = clock_timestamp(),
+             expires_at = clock_timestamp() + INTERVAL '15 seconds'
          WHERE org_id = $1
            AND scene_id = $2
            AND branch_id = $3
@@ -179,7 +223,7 @@ pub async fn renew_node_lock(
            AND holder_session_id = $6
            AND fencing_token = $7
            AND released_at IS NULL
-           AND expires_at > NOW()
+           AND expires_at > clock_timestamp()
          RETURNING expires_at",
     )
     .bind(org_id)
@@ -220,7 +264,7 @@ pub async fn release_node_lock(
 
     let result = sqlx::query(
         "UPDATE scene_node_locks
-         SET released_at = NOW()
+         SET released_at = clock_timestamp()
          WHERE org_id = $1
            AND scene_id = $2
            AND branch_id = $3
@@ -260,7 +304,7 @@ pub async fn release_node_lock(
 /// to prevent deadlocks across concurrent multi-node batch mutations.
 /// Enforces all 5 exact-match conditions:
 /// 1. Lock row exists and is not released (`released_at IS NULL`).
-/// 2. Lease is unexpired (`expires_at > tx_now`).
+/// 2. Lease is unexpired (`expires_at > clock_timestamp()`).
 /// 3. `holder_user_id == actor_id`.
 /// 4. `holder_session_id == session_id`.
 /// 5. `incoming_token == lock.fencing_token` (rejects BOTH stale `<` AND spoofed `>` tokens).
@@ -274,37 +318,123 @@ pub async fn validate_node_operations_in_tx(
     session_id: Uuid,
     proofs: &[NodeLockProof],
 ) -> Result<(), AppError> {
-    if proofs.is_empty() {
+    let untouched = BTreeSet::new();
+    validate_node_operations_with_touched_in_tx(
+        tx,
+        org_id,
+        scene_id,
+        branch_id,
+        actor_id,
+        session_id,
+        &untouched,
+        proofs,
+    )
+    .await
+}
+
+/// Validates both the actual Yrs node paths touched by a CRDT update and every
+/// client-supplied `NodeLockProof` inside the caller's active DB transaction (`AC-01`).
+///
+/// - Every path in `touched_node_paths` that currently holds an active (unreleased,
+///   unexpired) lock MUST have a matching proof held by `(actor_id, session_id)` with
+///   the exact active fencing token.
+/// - Every explicitly supplied proof still undergoes all 5 exact-match checks so stale
+///   `<` and forged `>` tokens are always rejected.
+/// - All lock rows are read with `SELECT ... FOR UPDATE` in lexicographic path order
+///   to prevent deadlocks across concurrent multi-node batch mutations.
+#[allow(clippy::too_many_arguments)]
+pub async fn validate_node_operations_with_touched_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    scene_id: Uuid,
+    branch_id: Uuid,
+    actor_id: Uuid,
+    session_id: Uuid,
+    touched_node_paths: &BTreeSet<String>,
+    proofs: &[NodeLockProof],
+) -> Result<(), AppError> {
+    if touched_node_paths.is_empty() && proofs.is_empty() {
         return Ok(());
     }
 
     // Lexicographical ordering prevents cyclic wait deadlocks on multi-node updates
     let mut sorted_proofs = proofs.to_vec();
     sorted_proofs.sort_by(|a, b| a.node_uuid_path.cmp(&b.node_uuid_path));
-    sorted_proofs.dedup_by(|a, b| {
-        a.node_uuid_path == b.node_uuid_path && a.fencing_token == b.fencing_token
-    });
 
-    let (tx_now,): (DateTime<Utc>,) = sqlx::query_as("SELECT NOW()")
-        .fetch_one(&mut **tx)
-        .await?;
-
+    // Lock the union of touched paths and proof paths once, in sorted order.
+    let mut lock_paths: BTreeSet<String> = touched_node_paths.clone();
     for proof in &sorted_proofs {
-        let row: Option<(Uuid, Uuid, i64, DateTime<Utc>, Option<DateTime<Utc>>)> =
-            sqlx::query_as(
-                "SELECT holder_user_id, holder_session_id, fencing_token, expires_at, released_at
-                 FROM scene_node_locks
-                 WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3 AND node_id = $4
-                 FOR UPDATE",
-            )
-            .bind(org_id)
-            .bind(scene_id)
-            .bind(branch_id)
-            .bind(&proof.node_uuid_path)
-            .fetch_optional(&mut **tx)
-            .await?;
+        lock_paths.insert(proof.node_uuid_path.clone());
+    }
 
-        let Some((holder_user_id, holder_session_id, active_token, expires_at, released_at)) = row
+    let mut rows: BTreeMap<String, Option<LockValidationRow>> = BTreeMap::new();
+    for path in &lock_paths {
+        let row: Option<LockValidationRow> = sqlx::query_as(
+            "SELECT holder_user_id, holder_session_id, fencing_token,
+                    expires_at, released_at, clock_timestamp()
+             FROM scene_node_locks
+             WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3 AND node_id = $4
+             FOR UPDATE",
+        )
+        .bind(org_id)
+        .bind(scene_id)
+        .bind(branch_id)
+        .bind(path)
+        .fetch_optional(&mut **tx)
+        .await?;
+        rows.insert(path.clone(), row);
+    }
+
+    // 1. Every actually mutated node path with an active lock requires a valid proof.
+    for node_path in touched_node_paths {
+        let Some(Some((holder_user_id, holder_session_id, active_token, expires_at, released_at, tx_now))) =
+            rows.get(node_path)
+        else {
+            continue;
+        };
+        let is_active = released_at.is_none() && *expires_at > *tx_now;
+        if !is_active {
+            continue;
+        }
+
+        let Some(proof) = sorted_proofs
+            .iter()
+            .find(|p| p.node_uuid_path == *node_path)
+        else {
+            return Err(AppError::Conflict {
+                code: "ERR_STALE_FENCING_TOKEN",
+                message: format!(
+                    "node '{}' is locked (token #{}) and requires a matching NodeLockProof",
+                    node_path, active_token
+                ),
+            });
+        };
+
+        if *holder_user_id != actor_id || *holder_session_id != session_id {
+            return Err(AppError::Conflict {
+                code: "ERR_STALE_FENCING_TOKEN",
+                message: format!(
+                    "lock for node '{}' is held by another user/session",
+                    node_path
+                ),
+            });
+        }
+
+        if proof.fencing_token as i64 != *active_token {
+            return Err(AppError::Conflict {
+                code: "ERR_STALE_FENCING_TOKEN",
+                message: format!(
+                    "fencing token mismatch for node '{}': incoming #{} != active #{}",
+                    node_path, proof.fencing_token, active_token
+                ),
+            });
+        }
+    }
+
+    // 2. Explicitly supplied proofs must always satisfy the full 5-point exact match.
+    for proof in &sorted_proofs {
+        let Some(Some((holder_user_id, holder_session_id, active_token, expires_at, released_at, tx_now))) =
+            rows.get(&proof.node_uuid_path)
         else {
             return Err(AppError::Conflict {
                 code: "ERR_STALE_FENCING_TOKEN",
@@ -312,14 +442,14 @@ pub async fn validate_node_operations_in_tx(
             });
         };
 
-        if released_at.is_some() || expires_at <= tx_now {
+        if released_at.is_some() || *expires_at <= *tx_now {
             return Err(AppError::Conflict {
                 code: "ERR_STALE_FENCING_TOKEN",
                 message: format!("lock for node '{}' is expired or released", proof.node_uuid_path),
             });
         }
 
-        if holder_user_id != actor_id {
+        if *holder_user_id != actor_id {
             return Err(AppError::Conflict {
                 code: "ERR_STALE_FENCING_TOKEN",
                 message: format!(
@@ -329,7 +459,7 @@ pub async fn validate_node_operations_in_tx(
             });
         }
 
-        if holder_session_id != session_id {
+        if *holder_session_id != session_id {
             return Err(AppError::Conflict {
                 code: "ERR_STALE_FENCING_TOKEN",
                 message: format!(
@@ -340,7 +470,7 @@ pub async fn validate_node_operations_in_tx(
         }
 
         // Exact-match token check: rejects BOTH stale (< active) and spoofed (> active) tokens
-        if proof.fencing_token as i64 != active_token {
+        if proof.fencing_token as i64 != *active_token {
             return Err(AppError::Conflict {
                 code: "ERR_STALE_FENCING_TOKEN",
                 message: format!(
@@ -363,14 +493,14 @@ pub async fn list_active_node_locks(
     actor_id: Uuid,
 ) -> Result<Vec<ActiveNodeLockDto>, AppError> {
     let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
-    let rows: Vec<(String, Uuid, Uuid, i64, DateTime<Utc>)> = sqlx::query_as(
+    let rows: Vec<ActiveLockRow> = sqlx::query_as(
         "SELECT node_id, holder_user_id, holder_session_id, fencing_token, expires_at
          FROM scene_node_locks
          WHERE org_id = $1
            AND scene_id = $2
            AND branch_id = $3
            AND released_at IS NULL
-           AND expires_at > NOW()
+           AND expires_at > clock_timestamp()
          ORDER BY node_id ASC",
     )
     .bind(org_id)
@@ -394,4 +524,55 @@ pub async fn list_active_node_locks(
             },
         )
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use yrs::updates::decoder::Decode;
+    use yrs::{Doc, Map, MapPrelim, Out, ReadTxn, StateVector, Transact, Update};
+
+    fn seed_scene_node() -> Doc {
+        let doc = Doc::new();
+        let root = doc.get_or_insert_map("scene");
+        {
+            let mut txn = doc.transact_mut();
+            let nodes = root.insert(&mut txn, "nodes", MapPrelim::default());
+            let node = nodes.insert(&mut txn, "root/chassis/wheel_fl", MapPrelim::default());
+            node.insert(&mut txn, "name", "Wheel FL");
+        }
+        doc
+    }
+
+    #[test]
+    fn extract_touched_node_paths_is_available_for_lock_validation() {
+        let base = seed_scene_node();
+        let state = base
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let client = Doc::new();
+        {
+            let mut txn = client.transact_mut();
+            let upd = Update::decode_v1(&state).unwrap();
+            txn.apply_update(upd).unwrap();
+        }
+        let root = client.get_or_insert_map("scene");
+        {
+            let mut txn = client.transact_mut();
+            let Out::YMap(nodes) = root.get(&txn, "nodes").unwrap() else {
+                panic!("scene.nodes must be a map");
+            };
+            let Out::YMap(node) = nodes.get(&txn, "root/chassis/wheel_fl").unwrap() else {
+                panic!("node must be a map");
+            };
+            node.insert(&mut txn, "name", "Wheel FR");
+        }
+        let sv = base.transact().state_vector();
+        let delta = client.transact().encode_state_as_update_v1(&sv);
+        let touched = extract_touched_node_paths(&base, &delta).unwrap();
+        assert_eq!(
+            touched.into_iter().collect::<Vec<_>>(),
+            vec!["root/chassis/wheel_fl".to_string()]
+        );
+    }
 }

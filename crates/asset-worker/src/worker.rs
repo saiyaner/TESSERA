@@ -9,6 +9,7 @@ use crate::pipeline::artifacts::{
 use crate::pipeline::sanitizer::sanitize_glb_bytes;
 use crate::s3::WorkerS3Client;
 use chrono::{DateTime, Utc};
+use sha2::{Digest, Sha256};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{Executor, PgPool, Postgres, Transaction};
 use std::time::Duration;
@@ -20,6 +21,21 @@ pub const WORKER_LEASE_SECONDS: i32 = 45;
 pub const WORKER_HEARTBEAT_SECONDS: u64 = 15;
 pub const JOB_REAPER_INTERVAL_SECONDS: u64 = 10;
 pub const WORKER_MAX_ATTEMPTS: i16 = 3;
+/// Hard upper bound for immutable raw asset downloads (512 MiB, `SA5-14`).
+pub const MAX_RAW_ASSET_BYTES: usize = 512 * 1024 * 1024;
+
+type ClaimedJobRow = (
+    Uuid,
+    Uuid,
+    Uuid,
+    Uuid,
+    Uuid,
+    String,
+    i16,
+    i16,
+    Uuid,
+    DateTime<Utc>,
+);
 
 #[derive(Debug, Clone)]
 pub struct ClaimedJob {
@@ -97,18 +113,7 @@ pub async fn claim_next_job(
     worker_id: &str,
     lease_seconds: i32,
 ) -> Result<Option<ClaimedJob>, WorkerError> {
-    let row: Option<(
-        Uuid,
-        Uuid,
-        Uuid,
-        Uuid,
-        Uuid,
-        String,
-        i16,
-        i16,
-        Uuid,
-        DateTime<Utc>,
-    )> = sqlx::query_as(
+    let row: Option<ClaimedJobRow> = sqlx::query_as(
         "SELECT job_id, org_id, scene_id, branch_id, asset_version_id,
                 job_type::text, attempt_count, max_attempts,
                 worker_attempt_id, lease_expires_at
@@ -259,6 +264,187 @@ pub async fn run_job_reaper_once(
         .collect())
 }
 
+/// Returns true for deterministic, non-retryable execution failures that must go
+/// straight to `DEAD_LETTER` (`AUDIT-P1-22` / `SA5-19`): sanitizer rejections and
+/// raw SHA-256/size verification mismatches (emitted as `SanitizerRejected`).
+pub fn is_terminal_execution_error(err: &WorkerError) -> bool {
+    match err {
+        WorkerError::SanitizerRejected { .. } => true,
+        WorkerError::Internal(msg) => msg.starts_with("unknown job_type"),
+        _ => false,
+    }
+}
+
+fn truncate_error_message(message: &str) -> String {
+    const MAX_LEN: usize = 2000;
+    if message.len() <= MAX_LEN {
+        return message.to_string();
+    }
+    let mut end = MAX_LEN;
+    while end > 0 && !message.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}...", &message[..end])
+}
+
+/// Records an execution failure for a claimed job (`AUDIT-P1-22`).
+///
+/// - Deterministic sanitizer/hash/size rejections go straight to `DEAD_LETTER` and
+///   mark the owning `asset_version` as `validation_status = 'FAILED'` (when still
+///   `PENDING`) and `processing_status = 'FAILED'`.
+/// - Transient S3/DB errors return the job to `QUEUED` with exponential backoff and
+///   `error_message`, or `DEAD_LETTER` once `attempt_count >= max_attempts`.
+pub async fn record_job_execution_failure(
+    pool: &PgPool,
+    job: &ClaimedJob,
+    err: &WorkerError,
+) -> Result<(), WorkerError> {
+    if matches!(err, WorkerError::ZombieAttemptRejected { .. }) {
+        tracing::warn!(
+            org_id = %job.org_id,
+            job_id = %job.job_id,
+            worker_attempt_id = %job.worker_attempt_id,
+            "not recording failure for zombie/rejected attempt"
+        );
+        return Ok(());
+    }
+
+    let error_message = truncate_error_message(&err.to_string());
+    let terminal = is_terminal_execution_error(err);
+    let exhausted = job.attempt_count >= job.max_attempts;
+    let dead_letter = terminal || exhausted;
+
+    let mut tx = begin_worker_org_tx(pool, job.org_id).await?;
+    let res = if dead_letter {
+        sqlx::query(
+            "UPDATE asset_processing_jobs
+             SET status = 'DEAD_LETTER',
+                 error_message = $1,
+                 worker_id = NULL,
+                 worker_attempt_id = NULL,
+                 lease_expires_at = NULL,
+                 updated_at = NOW()
+             WHERE id = $2
+               AND worker_attempt_id = $3
+               AND status = 'RUNNING'",
+        )
+        .bind(&error_message)
+        .bind(job.job_id)
+        .bind(job.worker_attempt_id)
+        .execute(&mut *tx)
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE asset_processing_jobs
+             SET status = 'QUEUED',
+                 error_message = $1,
+                 worker_id = NULL,
+                 worker_attempt_id = NULL,
+                 lease_expires_at = NULL,
+                 next_retry_at = NOW() + make_interval(
+                     secs => (power(2.0, GREATEST(attempt_count, 1)::double precision) * 10.0)
+                             + (random() * 5.0)
+                 ),
+                 updated_at = NOW()
+             WHERE id = $2
+               AND worker_attempt_id = $3
+               AND status = 'RUNNING'",
+        )
+        .bind(&error_message)
+        .bind(job.job_id)
+        .bind(job.worker_attempt_id)
+        .execute(&mut *tx)
+        .await?
+    };
+
+    if res.rows_affected() == 0 {
+        tx.commit().await?;
+        tracing::warn!(
+            org_id = %job.org_id,
+            job_id = %job.job_id,
+            worker_attempt_id = %job.worker_attempt_id,
+            "job attempt no longer RUNNING; skipping failure state transition"
+        );
+        return Ok(());
+    }
+
+    if dead_letter {
+        // `fn_guard_asset_version_immutability` forbids changing validation_status
+        // after it has left PENDING, so only flip PENDING -> FAILED while always
+        // marking processing_status FAILED.
+        sqlx::query(
+            "UPDATE asset_versions
+             SET validation_status = CASE
+                     WHEN validation_status = 'PENDING' THEN 'FAILED'::validation_status_enum
+                     ELSE validation_status
+                 END,
+                 processing_status = 'FAILED'
+             WHERE org_id = $1 AND id = $2",
+        )
+        .bind(job.org_id)
+        .bind(job.asset_version_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    tracing::warn!(
+        org_id = %job.org_id,
+        job_id = %job.job_id,
+        attempt = job.attempt_count,
+        max_attempts = job.max_attempts,
+        terminal,
+        dead_letter,
+        error = %err,
+        "recorded worker job execution failure"
+    );
+    Ok(())
+}
+
+async fn ensure_job_lease_active(
+    pool: &PgPool,
+    job: &ClaimedJob,
+) -> Result<(), WorkerError> {
+    let mut tx = begin_worker_org_tx(pool, job.org_id).await?;
+    let row: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id
+         FROM asset_processing_jobs
+         WHERE org_id = $1
+           AND id = $2
+           AND worker_attempt_id = $3
+           AND status = 'RUNNING'
+           AND lease_expires_at > NOW()",
+    )
+    .bind(job.org_id)
+    .bind(job.job_id)
+    .bind(job.worker_attempt_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    if row.is_none() {
+        return Err(WorkerError::ZombieAttemptRejected {
+            job_id: job.job_id,
+            attempt_id: job.worker_attempt_id,
+        });
+    }
+    Ok(())
+}
+
+async fn cleanup_orphan_artifacts(s3: &WorkerS3Client, artifacts: &[GeneratedArtifact]) {
+    for artifact in artifacts {
+        if let Err(err) = s3
+            .delete_object(&s3.buckets.artifacts, &artifact.storage_key)
+            .await
+        {
+            tracing::warn!(
+                storage_key = %artifact.storage_key,
+                error = %err,
+                "best-effort cleanup of orphan artifact after zombie rejection failed"
+            );
+        }
+    }
+}
+
 async fn persist_artifact_and_outbox(
     tx: &mut Transaction<'_, Postgres>,
     job: &ClaimedJob,
@@ -315,8 +501,10 @@ async fn persist_artifact_and_outbox(
 }
 
 /// Executes a claimed asset processing job end-to-end with parallel 15s heartbeat,
-/// server-side GLB sanitization + decompression bomb protection, adaptive derived
-/// artifact generation, conditional anti-zombie completion, and outbox notification.
+/// pre-sanitize raw size/SHA-256 verification, server-side GLB sanitization +
+/// decompression bomb protection, adaptive derived artifact generation, lease
+/// re-check before artifact upload, conditional anti-zombie completion, and outbox
+/// notification.
 pub async fn execute_claimed_job(
     pool: &PgPool,
     s3: &WorkerS3Client,
@@ -337,11 +525,20 @@ pub async fn execute_claimed_job(
         let _hb_cancel =
             spawn_lease_heartbeat(pool.clone(), job.org_id, job.job_id, job.worker_attempt_id);
 
-        // 1. Read immutable source key & scene technical budgets under FORCE RLS
-        let (raw_storage_key, max_poly, max_vram, max_draw, max_tex_res) = {
+        // 1. Read immutable source metadata & scene technical budgets under FORCE RLS
+        let (
+            raw_storage_key,
+            actual_size_bytes,
+            expected_sha256,
+            max_poly,
+            max_vram,
+            max_draw,
+            max_tex_res,
+        ): (String, i64, String, i32, i32, i32, i32) = {
             let mut rtx = begin_worker_org_tx(pool, job.org_id).await?;
-            let row: (String, i32, i32, i32, i32) = sqlx::query_as(
-                "SELECT av.raw_storage_key, s.max_poly_budget, s.max_vram_mb,
+            let row = sqlx::query_as(
+                "SELECT av.raw_storage_key, av.actual_size_bytes, av.sha256_hash,
+                        s.max_poly_budget, s.max_vram_mb,
                         s.max_draw_calls, s.max_texture_res
                  FROM asset_versions av
                  JOIN scenes s ON s.org_id = av.org_id AND s.id = av.scene_id
@@ -355,9 +552,50 @@ pub async fn execute_claimed_job(
             row
         };
 
-        // 2. Download raw asset from MinIO RAW bucket & run server-side sanitizer
-        let raw_bytes = s3.get_object_bytes(&s3.buckets.raw, &raw_storage_key).await?;
+        if actual_size_bytes <= 0 || actual_size_bytes > MAX_RAW_ASSET_BYTES as i64 {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_RAW_ASSET_SIZE_INVALID",
+                message: format!(
+                    "declared actual_size_bytes {actual_size_bytes} is outside allowed range 1..={MAX_RAW_ASSET_BYTES}"
+                ),
+            });
+        }
+
+        // 2. Bounded download from MinIO RAW bucket & pre-sanitize integrity checks (`SA5-19`)
+        let raw_bytes = s3
+            .get_object_bytes_bounded(
+                &s3.buckets.raw,
+                &raw_storage_key,
+                MAX_RAW_ASSET_BYTES,
+            )
+            .await?;
+        if raw_bytes.len() as i64 != actual_size_bytes {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_RAW_SIZE_MISMATCH",
+                message: format!(
+                    "raw asset size mismatch for '{raw_storage_key}': downloaded {} bytes != declared {actual_size_bytes}",
+                    raw_bytes.len()
+                ),
+            });
+        }
+        let computed_sha256 = hex::encode(Sha256::digest(&raw_bytes));
+        if !computed_sha256.eq_ignore_ascii_case(expected_sha256.trim()) {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_RAW_SHA256_MISMATCH",
+                message: format!(
+                    "raw asset SHA-256 mismatch for '{raw_storage_key}': computed {computed_sha256} != expected {}",
+                    expected_sha256.trim()
+                ),
+            });
+        }
+
         let metrics = sanitize_glb_bytes(&raw_bytes, max_tex_res as u32)?;
+
+        // Verify the attempt lease is still active right before uploading derived
+        // artifacts to S3 (`SA5-10`).
+        if job.job_type != "SERVER_VALIDATE" {
+            ensure_job_lease_active(pool, job).await?;
+        }
 
         // 3. Execute job-type specific pipeline step
         let mut generated: Vec<GeneratedArtifact> = Vec::new();
@@ -371,7 +609,7 @@ pub async fn execute_claimed_job(
                         job.scene_id,
                         job.branch_id,
                         job.asset_version_id,
-                        &raw_bytes,
+                        raw_bytes,
                         &metrics,
                     )
                     .await?,
@@ -424,6 +662,19 @@ pub async fn execute_claimed_job(
         // 4. Atomic conditional completion + artifact persistence + outbox notification
         let mut tx = begin_worker_org_tx(pool, job.org_id).await?;
 
+        // Serialize concurrent job completions for the same asset_version so the
+        // "all jobs COMPLETED?" count cannot race (`AUDIT-P1-22` / `SA5-08`).
+        let _locked_version: (Uuid,) = sqlx::query_as(
+            "SELECT id
+             FROM asset_versions
+             WHERE org_id = $1 AND id = $2
+             FOR UPDATE",
+        )
+        .bind(job.org_id)
+        .bind(job.asset_version_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
         let completed = sqlx::query(
             "UPDATE asset_processing_jobs
              SET status = 'COMPLETED', completed_at = NOW(), updated_at = NOW()
@@ -438,6 +689,8 @@ pub async fn execute_claimed_job(
         .await?;
 
         if completed.rows_affected() == 0 {
+            drop(tx);
+            cleanup_orphan_artifacts(s3, &generated).await;
             return Err(WorkerError::ZombieAttemptRejected {
                 job_id: job.job_id,
                 attempt_id: job.worker_attempt_id,

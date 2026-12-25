@@ -26,7 +26,7 @@ use shared_protocol::rest::{
     ApprovalDecision, ApproveReleaseRequest, AuditActorType, AuditChainVerificationDto,
     AuditLogDto, BoundedBudgetOverrideRequest, CreateGuestShareLinkRequest,
     GuestReviewBootstrapDto, GuestShareLinkDto, ReleaseApprovalDto, ReleaseGateCheckDto,
-    ReleaseGateEvaluationDto, WorkspaceRole,
+    ReleaseGateEvaluationDto, ReviewStatus, WorkspaceRole,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -54,7 +54,6 @@ pub struct CreatedGuestShareLinkResponse {
 type BranchGateRow = (Uuid, Uuid, Option<Uuid>, Option<Uuid>, bool, i32, i32);
 type AssetGateRow = (String, String, String, Option<f64>, Option<String>, i32, f64);
 type ReleaseBranchLockRow = (Uuid, Option<Uuid>, Option<Uuid>, bool, i64);
-type SnapshotCloneRow = (Vec<u8>, Vec<u8>, String);
 type OverrideAssetRow = (Uuid, Uuid, Uuid, i32, f64, i32, i32, bool);
 type RedeemGuestLinkRow = (
     Uuid,
@@ -431,6 +430,12 @@ pub async fn get_release_gate_evaluation(
 // 2. 10-Step Atomic Release Finalization (`AC-05`)
 // =============================================================================
 
+struct ReleaseApprovalCommit {
+    dto: ReleaseApprovalDto,
+    release_sequence: u64,
+    release_payload: Vec<u8>,
+}
+
 /// Executes the 6 Pre-Release Gates + 10-Step Atomic Release Finalization inside
 /// a single PostgreSQL transaction (`AC-05`).
 pub async fn approve_release_atomic(
@@ -440,6 +445,18 @@ pub async fn approve_release_atomic(
     branch_id: Uuid,
     req: &ApproveReleaseRequest,
 ) -> Result<ReleaseApprovalDto, AppError> {
+    Ok(approve_release_atomic_inner(pool, auth, claims, branch_id, req)
+        .await?
+        .dto)
+}
+
+async fn approve_release_atomic_inner(
+    pool: &PgPool,
+    auth: &AuthService,
+    claims: &JwtClaims,
+    branch_id: Uuid,
+    req: &ApproveReleaseRequest,
+) -> Result<ReleaseApprovalCommit, AppError> {
     // Rate-limit release approval / TOTP attempts per user (`AUDIT-P1-14`).
     auth.check_rate_limit(&format!("release_approve:{}", claims.sub), 5, 0.05)
         .await?;
@@ -557,18 +574,23 @@ pub async fn approve_release_atomic(
         message: "missing active asset version".into(),
     })?;
 
-    // Step 6: Clone current head snapshot payload to create immutable `RELEASE_LOCK` snapshot
-    let (sv, payload, sha256): SnapshotCloneRow = sqlx::query_as(
-        "SELECT state_vector, snapshot_payload, payload_sha256
-         FROM crdt_snapshots
-         WHERE org_id = $1 AND id = $2",
+    // Step 6: Materialize the authoritative branch state from the latest snapshot
+    //         plus all durable live WS `crdt_update_log` deltas (`AUDIT-P0-04`).
+    let materialized = crate::collab::ws_hub::materialize_branch_doc_in_tx(
+        &mut tx,
+        claims.org_id,
+        scene_id,
+        branch_id,
     )
-    .bind(claims.org_id)
-    .bind(req.expected_head_snapshot_id)
-    .fetch_one(&mut *tx)
     .await?;
+    let sv = materialized.state_vector;
+    let payload = materialized.full_state_v1;
+    let sha256 = materialized.payload_sha256;
+    let release_seq = last_crdt_seq + 1;
 
-    // Step 7: Insert `RELEASE_LOCK` snapshot BEFORE flipping `is_release_locked = TRUE`
+    // Step 7: Insert `RELEASE_LOCK` snapshot at `last_crdt_sequence + 1` BEFORE
+    //         flipping `is_release_locked = TRUE`, so live deltas are never
+    //         replayed/skipped on restart.
     let release_snapshot_id = Uuid::new_v4();
     sqlx::query(
         "INSERT INTO crdt_snapshots (
@@ -582,7 +604,7 @@ pub async fn approve_release_atomic(
     .bind(scene_id)
     .bind(branch_id)
     .bind(req.expected_head_snapshot_id)
-    .bind(last_crdt_seq)
+    .bind(release_seq)
     .bind(&sv)
     .bind(&payload)
     .bind(&sha256)
@@ -621,17 +643,20 @@ pub async fn approve_release_atomic(
     .fetch_one(&mut *tx)
     .await?;
 
-    // Step 9: Flip branch `review_status = 'APPROVED'`, `is_release_locked = TRUE`, `head_snapshot_id`
+    // Step 9: Flip branch `review_status = 'APPROVED'`, `is_release_locked = TRUE`,
+    //         `head_snapshot_id`, and `last_crdt_sequence = release_seq`.
     sqlx::query(
         "UPDATE scene_branches
          SET head_snapshot_id = $1,
+             last_crdt_sequence = $2,
              review_status = 'APPROVED',
              is_release_locked = TRUE,
              release_locked_at = NOW(),
              updated_at = NOW()
-         WHERE org_id = $2 AND scene_id = $3 AND id = $4",
+         WHERE org_id = $3 AND scene_id = $4 AND id = $5",
     )
     .bind(release_snapshot_id)
+    .bind(release_seq)
     .bind(claims.org_id)
     .bind(scene_id)
     .bind(branch_id)
@@ -680,17 +705,21 @@ pub async fn approve_release_atomic(
 
     tx.commit().await?;
 
-    Ok(ReleaseApprovalDto {
-        id: approval_id,
-        branch_id,
-        asset_version_id,
-        release_snapshot_id,
-        approver_user_id: claims.sub,
-        decision: ApprovalDecision::Approved,
-        mfa_verified_at,
-        gate_snapshot,
-        notes: req.notes.clone(),
-        created_at,
+    Ok(ReleaseApprovalCommit {
+        dto: ReleaseApprovalDto {
+            id: approval_id,
+            branch_id,
+            asset_version_id,
+            release_snapshot_id,
+            approver_user_id: claims.sub,
+            decision: ApprovalDecision::Approved,
+            mfa_verified_at,
+            gate_snapshot,
+            notes: req.notes.clone(),
+            created_at,
+        },
+        release_sequence: release_seq as u64,
+        release_payload: payload,
     })
 }
 
@@ -1468,8 +1497,27 @@ pub async fn approve_release_handler(
     Path(branch_id): Path<Uuid>,
     Json(req): Json<ApproveReleaseRequest>,
 ) -> Result<Json<ReleaseApprovalDto>, AppError> {
-    let dto = approve_release_atomic(&state.db, &state.auth, &claims, branch_id, &req).await?;
-    Ok(Json(dto))
+    let outcome =
+        approve_release_atomic_inner(&state.db, &state.auth, &claims, branch_id, &req).await?;
+    if let Err(err) = state
+        .ws_hub
+        .reload_and_broadcast_branch_epoch(
+            branch_id,
+            Some(outcome.dto.release_snapshot_id),
+            outcome.release_sequence,
+            &outcome.release_payload,
+            ReviewStatus::Approved,
+            true,
+        )
+        .await
+    {
+        tracing::error!(
+            branch_id = %branch_id,
+            error = %err,
+            "release committed but branch epoch reload/broadcast failed"
+        );
+    }
+    Ok(Json(outcome.dto))
 }
 
 pub async fn budget_override_handler(

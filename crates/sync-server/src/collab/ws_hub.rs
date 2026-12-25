@@ -1,9 +1,10 @@
 //! Durable `Yrs` CRDT Hub, 11-Step Mutation Pipeline, Ephemeral Cursor Broadcast,
 //! Redis Pub/Sub Fan-Out, and Binary WebSocket Framing (`AC-01`, `AC-08`, `AC-10`).
 
+use crate::auth::JwtClaims;
 use crate::collab::locks::{
     acquire_node_lock, list_active_node_locks, release_node_lock, renew_node_lock,
-    validate_node_operations_in_tx,
+    validate_node_operations_with_touched_in_tx,
 };
 use crate::db::begin_tenant_tx;
 use crate::error::AppError;
@@ -19,18 +20,27 @@ use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use shared_protocol::rest::BranchSnapshotResponse;
+use shared_protocol::rest::{
+    BranchSnapshotResponse, OrgRole, ReviewStatus, WorkspaceRole,
+};
 use shared_protocol::ws::{
     decode_frame, encode_frame, frame_flags, AcquireNodeLockRequest, FrameAck, NodeLockProof,
     ReleaseNodeLockRequest, RenewNodeLockRequest, ReplayFromSequence, WsEvent, WsFrame,
-    WsMessageType,
+    WsMessageType, MAX_FRAME_BYTES,
 };
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
-use tokio::sync::{broadcast, mpsc, OnceCell};
+use std::time::{Duration, Instant};
+use tokio::sync::{broadcast, mpsc, watch, Mutex};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
+use yrs::types::ToJson;
 use yrs::updates::decoder::Decode;
-use yrs::{Doc, ReadTxn, StateVector, Transact, Update};
+use yrs::updates::encoder::Encode;
+use yrs::{Any, Doc, Map, Out, ReadTxn, StateVector, Transact, Update};
 
 /// GLB binary container magic (`"glTF"` in little-endian) — strictly forbidden over WebSocket.
 const GLB_MAGIC_BYTES: &[u8; 4] = b"glTF";
@@ -38,6 +48,18 @@ const GLB_MAGIC_BYTES: &[u8; 4] = b"glTF";
 /// 4-byte prefix identifying echo-suppressing Redis Pub/Sub envelopes (`"TENV"` + 16-byte instance UUID).
 const PUBSUB_ENVELOPE_MAGIC: &[u8; 4] = b"TENV";
 const PUBSUB_ENVELOPE_HEADER_LEN: usize = 20;
+
+/// Maximum accepted JSON payload size for an ephemeral `CursorMovement` frame (2 KiB).
+pub const MAX_EPHEMERAL_CURSOR_PAYLOAD_BYTES: usize = 2048;
+
+/// Maximum number of `ReplayFromSequence` deltas returned per request.
+pub const REPLAY_PAGE_LIMIT: i64 = 500;
+
+/// Maximum number of cursor frames accepted per connection per second.
+pub const MAX_CURSOR_FRAMES_PER_SECOND: u32 = 60;
+
+/// Write a `PERIODIC` compaction snapshot every N committed CRDT updates.
+pub const PERIODIC_SNAPSHOT_INTERVAL: u64 = 50;
 
 fn wrap_pubsub_envelope(instance_id: Uuid, wire_bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(PUBSUB_ENVELOPE_HEADER_LEN + wire_bytes.len());
@@ -75,34 +97,403 @@ pub struct ReplayDelta {
     pub update_bytes: Vec<u8>,
 }
 
+/// Materialized authoritative branch state loaded from `crdt_snapshots` +
+/// `crdt_update_log` inside a caller's DB transaction.
+pub struct MaterializedBranchState {
+    pub doc: Doc,
+    pub base_snapshot_id: Option<Uuid>,
+    pub branch_sequence: u64,
+    pub state_vector: Vec<u8>,
+    pub full_state_v1: Vec<u8>,
+    pub payload_sha256: String,
+    pub delta_count: usize,
+}
+
+/// Loads latest `crdt_snapshots` (verifying `payload_sha256`!) + all
+/// `crdt_update_log` deltas with `branch_sequence > snap_seq` inside `tx`
+/// into a fresh `yrs::Doc`. Never misses live WS deltas (`AUDIT-P0-04`).
+pub async fn materialize_branch_doc_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    org_id: Uuid,
+    scene_id: Uuid,
+    branch_id: Uuid,
+) -> Result<MaterializedBranchState, AppError> {
+    let latest_snap: Option<(Uuid, i64, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT id, branch_sequence, snapshot_payload, payload_sha256
+         FROM crdt_snapshots
+         WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3
+         ORDER BY branch_sequence DESC, created_at DESC
+         LIMIT 1",
+    )
+    .bind(org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+
+    let (base_snapshot_id, snap_seq, snap_payload) = match latest_snap {
+        Some((id, seq, payload, declared_sha)) => {
+            let computed_sha = hex::encode(Sha256::digest(&payload));
+            if !declared_sha.trim().eq_ignore_ascii_case(&computed_sha) {
+                return Err(AppError::Internal(format!(
+                    "crdt snapshot {id} payload_sha256 mismatch (declared '{}', computed '{}')",
+                    declared_sha.trim(),
+                    computed_sha
+                )));
+            }
+            (Some(id), seq, Some(payload))
+        }
+        None => (None, 0, None),
+    };
+
+    let deltas: Vec<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT branch_sequence, update_payload
+         FROM crdt_update_log
+         WHERE org_id = $1
+           AND scene_id = $2
+           AND branch_id = $3
+           AND branch_sequence > $4
+         ORDER BY branch_sequence ASC",
+    )
+    .bind(org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .bind(snap_seq)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    let doc = Doc::new();
+    let mut highest_seq = snap_seq.max(0) as u64;
+    let delta_count = deltas.len();
+    {
+        let mut ytxn = doc.transact_mut();
+        if let Some(payload) = snap_payload {
+            if !payload.is_empty() {
+                let upd = Update::decode_v1(&payload)
+                    .map_err(|e| AppError::Internal(format!("decode crdt snapshot: {e}")))?;
+                ytxn.apply_update(upd)
+                    .map_err(|e| AppError::Internal(format!("apply crdt snapshot: {e}")))?;
+            }
+        }
+        for (seq, update_bytes) in &deltas {
+            let upd = Update::decode_v1(update_bytes).map_err(|e| {
+                AppError::Internal(format!("decode crdt delta seq {seq}: {e}"))
+            })?;
+            ytxn.apply_update(upd).map_err(|e| {
+                AppError::Internal(format!("apply crdt delta seq {seq}: {e}"))
+            })?;
+            highest_seq = highest_seq.max((*seq).max(0) as u64);
+        }
+    }
+
+    let (state_vector, full_state_v1) = {
+        let read = doc.transact();
+        (
+            read.state_vector().encode_v1(),
+            read.encode_state_as_update_v1(&StateVector::default()),
+        )
+    };
+    let payload_sha256 = hex::encode(Sha256::digest(&full_state_v1));
+
+    Ok(MaterializedBranchState {
+        doc,
+        base_snapshot_id,
+        branch_sequence: highest_seq,
+        state_vector,
+        full_state_v1,
+        payload_sha256,
+        delta_count,
+    })
+}
+
+fn doc_from_update_bytes(bytes: &[u8]) -> Result<Doc, AppError> {
+    let doc = Doc::new();
+    if !bytes.is_empty() {
+        let upd = Update::decode_v1(bytes)
+            .map_err(|e| AppError::Internal(format!("decode authoritative branch state: {e}")))?;
+        let mut txn = doc.transact_mut();
+        txn.apply_update(upd)
+            .map_err(|e| AppError::Internal(format!("apply authoritative branch state: {e}")))?;
+    }
+    Ok(doc)
+}
+
+/// Canonical JSON conversion used to compare node values across a Yrs update.
+fn any_to_canonical_json(value: &Any) -> serde_json::Value {
+    match value {
+        Any::Null | Any::Undefined => serde_json::Value::Null,
+        Any::Bool(b) => serde_json::Value::Bool(*b),
+        Any::Number(n) => {
+            if n.is_finite() {
+                serde_json::Number::from_f64(*n)
+                    .map(serde_json::Value::Number)
+                    .unwrap_or(serde_json::Value::Null)
+            } else {
+                serde_json::Value::Null
+            }
+        }
+        Any::BigInt(i) => serde_json::json!(i),
+        Any::String(s) => serde_json::Value::String(s.to_string()),
+        Any::Array(items) => {
+            serde_json::Value::Array(items.iter().map(any_to_canonical_json).collect())
+        }
+        Any::Map(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> = map
+                .iter()
+                .map(|(k, v)| (k.to_string(), any_to_canonical_json(v)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut object = serde_json::Map::new();
+            for (k, v) in entries {
+                object.insert(k, v);
+            }
+            serde_json::Value::Object(object)
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn snapshot_scene_nodes(doc: &Doc) -> BTreeMap<String, String> {
+    let txn = doc.transact();
+    let mut out = BTreeMap::new();
+    let Some(root) = txn.get_map("scene") else {
+        return out;
+    };
+    let Some(Out::YMap(nodes)) = root.get(&txn, "nodes") else {
+        return out;
+    };
+    for (key, value) in nodes.iter(&txn) {
+        let any = value.to_json(&txn);
+        let canonical = serde_json::to_string(&any_to_canonical_json(&any))
+            .unwrap_or_else(|_| String::new());
+        out.insert(key.to_string(), canonical);
+    }
+    out
+}
+
+/// Derives the exact set of `scene.nodes` keys added, removed, or modified by
+/// `update_bytes` relative to `base_doc`. Non-node edits (e.g. `scene.environment`)
+/// yield an empty set (`AUDIT-P0-03`).
+pub fn extract_touched_node_paths(
+    base_doc: &Doc,
+    update_bytes: &[u8],
+) -> Result<BTreeSet<String>, AppError> {
+    let base_state = {
+        let txn = base_doc.transact();
+        txn.encode_state_as_update_v1(&StateVector::default())
+    };
+
+    let temp = Doc::new();
+    if !base_state.is_empty() {
+        let base_update = Update::decode_v1(&base_state)
+            .map_err(|e| AppError::Internal(format!("clone base Yrs state: {e}")))?;
+        let mut txn = temp.transact_mut();
+        txn.apply_update(base_update)
+            .map_err(|e| AppError::Internal(format!("apply base Yrs state: {e}")))?;
+    }
+
+    let before = snapshot_scene_nodes(&temp);
+
+    let update = Update::decode_v1(update_bytes).map_err(|e| AppError::BadRequest {
+        code: "ERR_INVALID_YRS_UPDATE",
+        message: format!("failed to decode Yrs v1 update: {e}"),
+    })?;
+    {
+        let mut txn = temp.transact_mut();
+        txn.apply_update(update).map_err(|e| AppError::BadRequest {
+            code: "ERR_INVALID_YRS_UPDATE",
+            message: format!("failed to apply Yrs v1 update: {e}"),
+        })?;
+    }
+
+    let after = snapshot_scene_nodes(&temp);
+    let mut touched = BTreeSet::new();
+    for key in before.keys().chain(after.keys()) {
+        if before.get(key) != after.get(key) {
+            touched.insert(key.clone());
+        }
+    }
+    Ok(touched)
+}
+
+/// Inner mutable state of a `BranchRoom` protected by a single lock so the
+/// authoritative `Doc` and its `applied_sequence` / `epoch` / `rehydrated` flags
+/// always move together.
+pub struct RoomDocState {
+    pub doc: Doc,
+    pub applied_sequence: u64,
+    pub rehydrated: bool,
+    pub epoch: u64,
+    pub last_active_at: Instant,
+}
+
+impl Deref for RoomDocState {
+    type Target = Doc;
+
+    fn deref(&self) -> &Self::Target {
+        &self.doc
+    }
+}
+
+impl DerefMut for RoomDocState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.doc
+    }
+}
+
+struct PubSubSupervisor {
+    cancel_tx: watch::Sender<bool>,
+    handle: JoinHandle<()>,
+}
+
 /// Per-branch collaborative room maintaining the authoritative in-memory `yrs::Doc`
 /// and local fan-out broadcast channel.
 pub struct BranchRoom {
-    pub doc: RwLock<Doc>,
+    /// Authoritative doc + synchronized metadata. Named `doc` for compatibility with
+    /// existing callers; `RoomDocState` derefs to `yrs::Doc`.
+    pub doc: RwLock<RoomDocState>,
     pub tx: broadcast::Sender<Vec<u8>>,
-    pub rehydrated: OnceCell<()>,
-    pub pubsub_started: OnceCell<()>,
+    rehydrate_lock: Mutex<()>,
+    pubsub: Mutex<Option<PubSubSupervisor>>,
+    active_subscribers: AtomicUsize,
     /// Tracks broadcast channel backpressure (dropped frames due to full buffer).
     pub backpressure: BroadcastBackpressure,
 }
 
 impl BranchRoom {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let (tx, _) = broadcast::channel(512);
         Self {
-            doc: RwLock::new(Doc::new()),
+            doc: RwLock::new(RoomDocState {
+                doc: Doc::new(),
+                applied_sequence: 0,
+                rehydrated: false,
+                epoch: 0,
+                last_active_at: Instant::now(),
+            }),
             tx,
-            rehydrated: OnceCell::new(),
-            pubsub_started: OnceCell::new(),
+            rehydrate_lock: Mutex::new(()),
+            pubsub: Mutex::new(None),
+            active_subscribers: AtomicUsize::new(0),
             backpressure: BroadcastBackpressure::default(),
         }
     }
 
     /// Encodes the room's full `Yrs::Doc` state as a v1 binary update snapshot.
     pub fn encode_full_state_v1(&self) -> Vec<u8> {
-        let doc = self.doc.read().expect("yrs doc lock");
-        let txn = doc.transact();
+        let state = self.doc.read().unwrap_or_else(|p| p.into_inner());
+        let txn = state.doc.transact();
         txn.encode_state_as_update_v1(&StateVector::default())
+    }
+
+    /// Atomically reads the full state bytes and the matching `applied_sequence`.
+    pub fn encode_full_state_and_sequence(&self) -> (Vec<u8>, u64) {
+        let state = self.doc.read().unwrap_or_else(|p| p.into_inner());
+        let txn = state.doc.transact();
+        let bytes = txn.encode_state_as_update_v1(&StateVector::default());
+        (bytes, state.applied_sequence)
+    }
+
+    /// Atomically captures the state vector, full state, and sequence under one lock.
+    pub fn encode_snapshot_bundle(&self) -> (Vec<u8>, Vec<u8>, u64) {
+        let state = self.doc.read().unwrap_or_else(|p| p.into_inner());
+        let txn = state.doc.transact();
+        (
+            txn.state_vector().encode_v1(),
+            txn.encode_state_as_update_v1(&StateVector::default()),
+            state.applied_sequence,
+        )
+    }
+
+    pub fn applied_sequence(&self) -> u64 {
+        self.doc
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .applied_sequence
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.doc
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .epoch
+    }
+
+    pub fn is_rehydrated(&self) -> bool {
+        self.doc
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .rehydrated
+    }
+
+    pub fn active_subscriber_count(&self) -> usize {
+        self.active_subscribers.load(Ordering::Acquire)
+    }
+
+    fn mark_subscriber_joined(&self) {
+        self.active_subscribers.fetch_add(1, Ordering::AcqRel);
+        self.touch_last_active();
+    }
+
+    fn mark_subscriber_left(&self) {
+        self.active_subscribers.fetch_sub(1, Ordering::AcqRel);
+        self.touch_last_active();
+    }
+
+    fn touch_last_active(&self) {
+        let mut state = self.doc.write().unwrap_or_else(|p| p.into_inner());
+        state.last_active_at = Instant::now();
+    }
+
+    /// Replaces the in-memory doc from a full authoritative state update,
+    /// advancing `applied_sequence` and `epoch` atomically (`AUDIT-P0-06`).
+    pub fn replace_doc_from_update(
+        &self,
+        authoritative_state_v1: &[u8],
+        new_branch_sequence: u64,
+    ) -> Result<(), AppError> {
+        let doc = doc_from_update_bytes(authoritative_state_v1)?;
+        self.swap_doc(doc, new_branch_sequence, true);
+        Ok(())
+    }
+
+    fn swap_doc(&self, new_doc: Doc, new_branch_sequence: u64, rehydrated: bool) {
+        let mut state = self.doc.write().unwrap_or_else(|p| p.into_inner());
+        state.doc = new_doc;
+        state.applied_sequence = new_branch_sequence;
+        state.rehydrated = rehydrated;
+        state.epoch = state.epoch.wrapping_add(1);
+        state.last_active_at = Instant::now();
+    }
+
+    /// Marks the room as requiring a fresh DB rehydration on next access.
+    fn mark_needs_rehydrate(&self) {
+        let mut state = self.doc.write().unwrap_or_else(|p| p.into_inner());
+        state.rehydrated = false;
+        state.last_active_at = Instant::now();
+    }
+
+    /// Returns true when the room has no active subscribers and has been idle for at least `max_idle`.
+    pub fn is_idle(&self, max_idle: Duration) -> bool {
+        if self.active_subscribers.load(Ordering::Acquire) != 0 {
+            return false;
+        }
+        let state = self.doc.read().unwrap_or_else(|p| p.into_inner());
+        state.last_active_at.elapsed() >= max_idle
+    }
+
+    async fn stop_pubsub(&self) {
+        let mut guard = self.pubsub.lock().await;
+        if let Some(supervisor) = guard.take() {
+            let _ = supervisor.cancel_tx.send(true);
+            supervisor.handle.abort();
+        }
+    }
+}
+
+impl Default for BranchRoom {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -135,7 +526,16 @@ impl WsHub {
         }
     }
 
-    /// Ensures the branch room's authoritative `yrs::Doc` has been rehydrated from DB once.
+    /// Returns (or lazily initializes) the room for `branch_id`.
+    pub fn get_or_create_room(&self, branch_id: Uuid) -> Arc<BranchRoom> {
+        self.rooms
+            .entry(branch_id)
+            .or_insert_with(|| Arc::new(BranchRoom::new()))
+            .clone()
+    }
+
+    /// Ensures the branch room's authoritative `yrs::Doc` has been rehydrated from DB
+    /// (and is invalidatable so merges/release locks can force reloads).
     pub async fn ensure_rehydrated(
         &self,
         pool: &PgPool,
@@ -145,54 +545,122 @@ impl WsHub {
         actor_id: Uuid,
     ) -> Result<(), AppError> {
         let room = self.get_or_create_room(branch_id);
-        room.rehydrated
-            .get_or_try_init(|| async {
-                self.rehydrate_branch_doc(pool, org_id, scene_id, branch_id, actor_id)
-                    .await?;
-                Ok::<(), AppError>(())
-            })
+        if room.is_rehydrated() {
+            return Ok(());
+        }
+        let _guard = room.rehydrate_lock.lock().await;
+        if room.is_rehydrated() {
+            return Ok(());
+        }
+        self.rehydrate_branch_doc_inner(pool, org_id, scene_id, branch_id, actor_id)
             .await?;
         Ok(())
     }
 
-    /// Spawns a background Redis Pub/Sub subscriber task for `branch_id` once per room
-    /// when `redis_url` is configured, forwarding remote replica & worker events to `room.tx`.
+    /// Forces the room to rehydrate from PostgreSQL on next access.
+    pub async fn invalidate_branch_room(&self, branch_id: Uuid) {
+        if let Some(room) = self.rooms.get(&branch_id) {
+            room.mark_needs_rehydrate();
+        }
+    }
+
+    /// Atomically replaces the in-memory `BranchRoom` doc with `authoritative_state_v1`
+    /// at `new_branch_sequence` (advancing room epoch), AND broadcasts a durable
+    /// `WsEvent::BranchUpdated { branch_id, head_snapshot_id, branch_sequence: new_branch_sequence,
+    /// requires_full_reload: true, review_status, is_release_locked }` locally + via Redis
+    /// Pub/Sub (`AUDIT-P0-06`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reload_and_broadcast_branch_epoch(
+        &self,
+        branch_id: Uuid,
+        head_snapshot_id: Option<Uuid>,
+        new_branch_sequence: u64,
+        authoritative_state_v1: &[u8],
+        review_status: ReviewStatus,
+        is_release_locked: bool,
+    ) -> Result<(), AppError> {
+        let room = self.get_or_create_room(branch_id);
+        room.replace_doc_from_update(authoritative_state_v1, new_branch_sequence)?;
+
+        let event = WsEvent::BranchUpdated {
+            branch_id,
+            head_snapshot_id,
+            branch_sequence: new_branch_sequence,
+            requires_full_reload: true,
+            review_status,
+            is_release_locked,
+        };
+        self.publish_durable_event(
+            branch_id,
+            WsMessageType::BranchUpdated,
+            0,
+            new_branch_sequence,
+            &event,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Spawns/supervises a background Redis Pub/Sub subscriber task for `branch_id`
+    /// when `redis_url` is configured. The task reconnects with exponential backoff
+    /// (`500ms..15s`) and is cancelled cleanly on room eviction / hub shutdown.
     pub async fn ensure_pubsub_subscriber(&self, branch_id: Uuid) {
         let Some(redis_url) = self.redis_url.clone() else {
             return;
         };
         let room = self.get_or_create_room(branch_id);
+        let mut guard = room.pubsub.lock().await;
+        let needs_spawn = match guard.as_ref() {
+            Some(supervisor) => supervisor.handle.is_finished(),
+            None => true,
+        };
+        if !needs_spawn {
+            return;
+        }
+        if let Some(old) = guard.take() {
+            let _ = old.cancel_tx.send(true);
+            old.handle.abort();
+        }
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
         let room_tx = room.tx.clone();
+        let room_for_task = room.clone();
         let instance_id = self.instance_id;
-        let _ = room
-            .pubsub_started
-            .get_or_init(|| async move {
-                tokio::spawn(async move {
-                    let durable_ch = format!("tessera:branch:{branch_id}:durable");
-                    let ephemeral_ch = format!("tessera:branch:{branch_id}:ephemeral");
-                    let Ok(client) = redis::Client::open(redis_url) else {
-                        tracing::warn!(%branch_id, "failed to open Redis client for branch Pub/Sub");
-                        return;
-                    };
-                    let Ok(mut pubsub) = client.get_async_pubsub().await else {
-                        tracing::warn!(%branch_id, "failed to open Redis Pub/Sub connection");
-                        return;
-                    };
-                    if pubsub.subscribe(&[&durable_ch, &ephemeral_ch]).await.is_err() {
-                        tracing::warn!(%branch_id, "failed to subscribe to branch Redis channels");
-                        return;
-                    }
-                    let mut stream = pubsub.on_message();
-                    while let Some(msg) = stream.next().await {
-                        if let Some(frame_bytes) =
-                            unwrap_pubsub_envelope(instance_id, msg.get_payload_bytes())
-                        {
-                            let _ = room_tx.send(frame_bytes);
-                        }
-                    }
-                });
-            })
+        let handle = tokio::spawn(async move {
+            run_pubsub_supervisor(
+                branch_id,
+                redis_url,
+                instance_id,
+                room_for_task,
+                room_tx,
+                cancel_rx,
+            )
             .await;
+        });
+        *guard = Some(PubSubSupervisor { cancel_tx, handle });
+    }
+
+    /// Evicts idle branch rooms (no active subscribers and last activity older than
+    /// `max_idle`), cancelling each room's supervised Pub/Sub task. Returns eviction count.
+    pub async fn evict_idle_rooms(&self, max_idle: Duration) -> usize {
+        let candidates: Vec<Uuid> = self
+            .rooms
+            .iter()
+            .filter(|entry| entry.value().is_idle(max_idle))
+            .map(|entry| *entry.key())
+            .collect();
+        let mut evicted = 0;
+        for branch_id in candidates {
+            if let Some((_, room)) = self
+                .rooms
+                .remove_if(&branch_id, |_, candidate| candidate.is_idle(max_idle))
+            {
+                room.stop_pubsub().await;
+                evicted += 1;
+                tracing::info!(%branch_id, "evicted idle branch room");
+            }
+        }
+        evicted
     }
 
     /// Encodes and broadcasts a durable `WsEvent` to local room subscribers and Redis Pub/Sub.
@@ -204,24 +672,68 @@ impl WsHub {
         branch_sequence: u64,
         event: &WsEvent,
     ) {
-        let Ok(payload) = serde_json::to_vec(event) else {
-            return;
+        let payload = match serde_json::to_vec(event) {
+            Ok(payload) => payload,
+            Err(error) => {
+                tracing::error!(
+                    branch_id = %branch_id,
+                    ?message_type,
+                    error = %error,
+                    "failed to serialize durable WS event"
+                );
+                return;
+            }
         };
-        let Ok(frame) =
-            WsFrame::new_reliable(message_type, message_id, 0, branch_sequence, payload, false)
-        else {
-            return;
+        let frame = match WsFrame::new_reliable(
+            message_type,
+            message_id,
+            0,
+            branch_sequence,
+            payload,
+            false,
+        ) {
+            Ok(frame) => frame,
+            Err(error) => {
+                tracing::error!(
+                    branch_id = %branch_id,
+                    ?message_type,
+                    error = %error,
+                    "failed to build durable WS frame"
+                );
+                return;
+            }
         };
-        let Ok(wire_bytes) = encode_frame(&frame) else {
-            return;
+        let wire_bytes = match encode_frame(&frame) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::error!(
+                    branch_id = %branch_id,
+                    ?message_type,
+                    error = %error,
+                    "failed to encode durable WS frame"
+                );
+                return;
+            }
         };
+
         let room = self.get_or_create_room(branch_id);
+        room.backpressure.record_attempt();
         let _ = room.tx.send(wire_bytes.clone());
 
         let mut conn = self.redis.clone();
         let channel = format!("tessera:branch:{branch_id}:durable");
         let enveloped = wrap_pubsub_envelope(self.instance_id, &wire_bytes);
-        let _: Result<i64, _> = conn.publish(channel, enveloped).await;
+        let publish_result: Result<i64, redis::RedisError> =
+            conn.publish(channel, enveloped).await;
+        if let Err(error) = publish_result {
+            tracing::warn!(
+                branch_id = %branch_id,
+                ?message_type,
+                branch_sequence,
+                error = %error,
+                "durable Redis Pub/Sub publish failed"
+            );
+        }
     }
 
     /// Returns a bootstrap snapshot containing the rehydrated Yrs full state (Base64),
@@ -233,7 +745,7 @@ impl WsHub {
         branch_id: Uuid,
         actor_id: Uuid,
     ) -> Result<BranchSnapshotResponse, AppError> {
-        let (scene_id, head_snapshot_id, branch_sequence) = {
+        let (scene_id, head_snapshot_id, db_last_sequence) = {
             let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
             let row: Option<(Uuid, Option<Uuid>, i64)> = sqlx::query_as(
                 "SELECT scene_id, head_snapshot_id, last_crdt_sequence
@@ -251,24 +763,158 @@ impl WsHub {
         self.ensure_rehydrated(pool, org_id, scene_id, branch_id, actor_id)
             .await?;
         let room = self.get_or_create_room(branch_id);
-        let state_bytes = room.encode_full_state_v1();
-        let active_locks = list_active_node_locks(pool, org_id, scene_id, branch_id, actor_id).await?;
+        let target_sequence = db_last_sequence.max(0) as u64;
+        self.catch_up_room_to(
+            pool,
+            org_id,
+            scene_id,
+            branch_id,
+            actor_id,
+            &room,
+            target_sequence,
+        )
+        .await?;
+
+        let (state_bytes, applied_sequence) = room.encode_full_state_and_sequence();
+        let active_locks =
+            list_active_node_locks(pool, org_id, scene_id, branch_id, actor_id).await?;
 
         Ok(BranchSnapshotResponse {
             branch_id,
             head_snapshot_id,
-            branch_sequence: branch_sequence.max(0) as u64,
+            branch_sequence: applied_sequence,
             state_update_b64: base64::engine::general_purpose::STANDARD.encode(&state_bytes),
             active_locks,
         })
     }
 
-    /// Returns (or lazily initializes) the room for `branch_id`.
-    pub fn get_or_create_room(&self, branch_id: Uuid) -> Arc<BranchRoom> {
-        self.rooms
-            .entry(branch_id)
-            .or_insert_with(|| Arc::new(BranchRoom::new()))
-            .clone()
+    /// Returns a consistent full-state snapshot from the room after catching up to DB.
+    pub async fn current_room_snapshot(
+        &self,
+        pool: &PgPool,
+        org_id: Uuid,
+        scene_id: Uuid,
+        branch_id: Uuid,
+        actor_id: Uuid,
+    ) -> Result<(Vec<u8>, u64), AppError> {
+        let row: Option<(i64,)> = {
+            let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+            let row = sqlx::query_as(
+                "SELECT last_crdt_sequence
+                 FROM scene_branches
+                 WHERE org_id = $1 AND scene_id = $2 AND id = $3",
+            )
+            .bind(org_id)
+            .bind(scene_id)
+            .bind(branch_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            row
+        };
+        let Some((last_seq,)) = row else {
+            return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+        };
+
+        self.ensure_rehydrated(pool, org_id, scene_id, branch_id, actor_id)
+            .await?;
+        let room = self.get_or_create_room(branch_id);
+        self.catch_up_room_to(
+            pool,
+            org_id,
+            scene_id,
+            branch_id,
+            actor_id,
+            &room,
+            last_seq.max(0) as u64,
+        )
+        .await?;
+        Ok(room.encode_full_state_and_sequence())
+    }
+
+    /// If the in-memory room lags the DB `crdt_update_log`, replay missing deltas
+    /// before any snapshot response is encoded (`SA3-09`).
+    #[allow(clippy::too_many_arguments)]
+    async fn catch_up_room_to(
+        &self,
+        pool: &PgPool,
+        org_id: Uuid,
+        scene_id: Uuid,
+        branch_id: Uuid,
+        actor_id: Uuid,
+        room: &Arc<BranchRoom>,
+        target_sequence: u64,
+    ) -> Result<(), AppError> {
+        if room.applied_sequence() >= target_sequence {
+            return Ok(());
+        }
+        let _guard = room.rehydrate_lock.lock().await;
+        loop {
+            let applied = room.applied_sequence();
+            if applied >= target_sequence {
+                break;
+            }
+            let rows: Vec<(i64, Vec<u8>)> = {
+                let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+                let rows = sqlx::query_as(
+                    "SELECT branch_sequence, update_payload
+                     FROM crdt_update_log
+                     WHERE org_id = $1
+                       AND scene_id = $2
+                       AND branch_id = $3
+                       AND branch_sequence > $4
+                       AND branch_sequence <= $5
+                     ORDER BY branch_sequence ASC
+                     LIMIT 1000",
+                )
+                .bind(org_id)
+                .bind(scene_id)
+                .bind(branch_id)
+                .bind(applied as i64)
+                .bind(target_sequence as i64)
+                .fetch_all(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                rows
+            };
+            if rows.is_empty() {
+                // A merge/release snapshot may have advanced the branch sequence without
+                // a corresponding delta row; fall back to full DB rehydration in that case.
+                if room.applied_sequence() < target_sequence {
+                    self.rehydrate_branch_doc_inner(
+                        pool, org_id, scene_id, branch_id, actor_id,
+                    )
+                    .await?;
+                }
+                break;
+            }
+            let mut progressed = false;
+            {
+                let mut state = room.doc.write().unwrap_or_else(|p| p.into_inner());
+                for (seq, update_bytes) in rows {
+                    let seq = seq.max(0) as u64;
+                    if seq <= state.applied_sequence {
+                        continue;
+                    }
+                    let upd = Update::decode_v1(&update_bytes).map_err(|e| {
+                        AppError::Internal(format!("catch-up decode delta seq {seq}: {e}"))
+                    })?;
+                    {
+                        let mut ytxn = state.doc.transact_mut();
+                        ytxn.apply_update(upd).map_err(|e| {
+                            AppError::Internal(format!("catch-up apply delta seq {seq}: {e}"))
+                        })?;
+                    }
+                    state.applied_sequence = state.applied_sequence.max(seq);
+                    progressed = true;
+                }
+                state.last_active_at = Instant::now();
+            }
+            if !progressed {
+                break;
+            }
+        }
+        Ok(())
     }
 
     /// Rejects raw binary GLB payloads on WebSocket frames (`FR-02` / `WORKFLOW §1.1`).
@@ -282,6 +928,94 @@ impl WsHub {
         Ok(())
     }
 
+    /// Validates an ephemeral cursor frame against the authenticated connection and
+    /// returns a server-sanitized copy with `user_id`/`session_id` overwritten (`SA3-06`).
+    pub fn validate_ephemeral_cursor_frame(
+        connection_branch_id: Uuid,
+        authenticated_user_id: Uuid,
+        authenticated_session_id: Uuid,
+        frame: &WsFrame,
+    ) -> Result<WsFrame, AppError> {
+        Self::reject_raw_glb_payload(&frame.payload)?;
+        if frame.header.message_type != WsMessageType::CursorMovement {
+            return Err(AppError::BadRequest {
+                code: "ERR_INVALID_CURSOR_EVENT",
+                message: "ephemeral path only accepts CursorMovement frames".into(),
+            });
+        }
+        if frame.header.branch_sequence != 0 {
+            return Err(AppError::BadRequest {
+                code: "ERR_EPHEMERAL_SEQUENCE_NONZERO",
+                message: "ephemeral cursor frames must carry branch_sequence = 0".into(),
+            });
+        }
+        if (frame.header.flags & frame_flags::EPHEMERAL) == 0
+            || (frame.header.flags & frame_flags::RELIABLE) != 0
+        {
+            return Err(AppError::BadRequest {
+                code: "ERR_EXPECTED_EPHEMERAL_FRAME",
+                message: "expected EPHEMERAL flag on ephemeral path".into(),
+            });
+        }
+        if frame.payload.len() > MAX_EPHEMERAL_CURSOR_PAYLOAD_BYTES {
+            return Err(AppError::PayloadTooLarge {
+                code: "ERR_EPHEMERAL_PAYLOAD_TOO_LARGE",
+                message: format!(
+                    "ephemeral cursor payload {} bytes exceeds {} byte cap",
+                    frame.payload.len(),
+                    MAX_EPHEMERAL_CURSOR_PAYLOAD_BYTES
+                ),
+            });
+        }
+
+        let event: WsEvent = serde_json::from_slice(&frame.payload).map_err(|e| {
+            AppError::BadRequest {
+                code: "ERR_INVALID_CURSOR_EVENT",
+                message: format!("invalid CursorMovement payload: {e}"),
+            }
+        })?;
+        let WsEvent::CursorMovement {
+            branch_id,
+            position,
+            target,
+            ..
+        } = event
+        else {
+            return Err(AppError::BadRequest {
+                code: "ERR_INVALID_CURSOR_EVENT",
+                message: "ephemeral payload must be a CursorMovement event".into(),
+            });
+        };
+        if branch_id != connection_branch_id {
+            return Err(AppError::Forbidden {
+                code: "ERR_WS_TICKET_BRANCH_MISMATCH",
+                message: "cursor branch_id does not match WebSocket connection branch".into(),
+            });
+        }
+
+        // Server-stamped identity: clients can never spoof another user/session.
+        let sanitized = WsEvent::CursorMovement {
+            branch_id: connection_branch_id,
+            user_id: authenticated_user_id,
+            session_id: authenticated_session_id,
+            position,
+            target,
+        };
+        let payload = serde_json::to_vec(&sanitized).map_err(|e| {
+            AppError::Internal(format!("serialize sanitized cursor event: {e}"))
+        })?;
+        WsFrame::new_ephemeral(
+            WsMessageType::CursorMovement,
+            frame.header.message_id,
+            frame.header.correlation_id,
+            payload,
+        )
+        .map_err(|e| AppError::BadRequest {
+            code: "ERR_INVALID_WS_FRAME",
+            message: e.to_string(),
+        })
+    }
+
     /// Ephemeral path (`CursorMovement` 30–60 Hz): zero DB writes, immediate room
     /// broadcast + Redis Pub/Sub fan-out.
     pub async fn handle_ephemeral_frame(
@@ -290,10 +1024,28 @@ impl WsHub {
         frame: &WsFrame,
     ) -> Result<(), AppError> {
         Self::reject_raw_glb_payload(&frame.payload)?;
+        if frame.header.message_type != WsMessageType::CursorMovement {
+            return Err(AppError::BadRequest {
+                code: "ERR_INVALID_CURSOR_EVENT",
+                message: "ephemeral path only accepts CursorMovement frames".into(),
+            });
+        }
         if (frame.header.flags & frame_flags::EPHEMERAL) == 0 {
             return Err(AppError::BadRequest {
                 code: "ERR_EXPECTED_EPHEMERAL_FRAME",
                 message: "expected EPHEMERAL flag on ephemeral path".into(),
+            });
+        }
+        if frame.header.branch_sequence != 0 {
+            return Err(AppError::BadRequest {
+                code: "ERR_EPHEMERAL_SEQUENCE_NONZERO",
+                message: "ephemeral cursor frames must carry branch_sequence = 0".into(),
+            });
+        }
+        if frame.payload.len() > MAX_EPHEMERAL_CURSOR_PAYLOAD_BYTES {
+            return Err(AppError::PayloadTooLarge {
+                code: "ERR_EPHEMERAL_PAYLOAD_TOO_LARGE",
+                message: "ephemeral cursor payload exceeds 2 KiB cap".into(),
             });
         }
         let encoded = encode_frame(frame).map_err(|e| AppError::BadRequest {
@@ -304,34 +1056,53 @@ impl WsHub {
         let room = self.get_or_create_room(branch_id);
         room.backpressure.record_attempt();
         if room.tx.send(encoded.clone()).is_err() {
-            room.backpressure.record_dropped();
-            tracing::warn!(branch_id = %branch_id, "ephemeral frame dropped — broadcast buffer full");
+            // No local receivers is normal; broadcast buffer overflow is tracked separately.
+            tracing::debug!(branch_id = %branch_id, "ephemeral frame had no local subscribers");
         }
 
         // Fan-out via Redis Pub/Sub with retry logic.
         let channel = format!("tessera:branch:{branch_id}:ephemeral");
         let enveloped = wrap_pubsub_envelope(self.instance_id, &encoded);
         let retry_config = RetryConfig::default();
-        let _: Result<i64, _> = retry_config
+        let publish_result = retry_config
             .execute_async(|| async {
                 let mut conn = self.redis.clone();
-                let n = redis::AsyncCommands::publish(&mut conn, &channel, &enveloped).await
+                let n = conn.publish::<_, _, i64>(&channel, &enveloped)
+                    .await
                     .map_err(|e| format!("redis publish failed: {e}"))?;
                 Ok::<i64, String>(n)
             })
             .await;
+        if let Err(error) = publish_result {
+            tracing::warn!(
+                branch_id = %branch_id,
+                error = %error,
+                "ephemeral Redis Pub/Sub publish failed after retries"
+            );
+        }
         Ok(())
+    }
+
+    /// Authenticated ephemeral cursor path used by the WebSocket connection handler.
+    pub async fn handle_ephemeral_cursor_frame(
+        &self,
+        branch_id: Uuid,
+        user_id: Uuid,
+        session_id: Uuid,
+        frame: &WsFrame,
+    ) -> Result<(), AppError> {
+        let sanitized =
+            Self::validate_ephemeral_cursor_frame(branch_id, user_id, session_id, frame)?;
+        self.handle_ephemeral_frame(branch_id, &sanitized).await
     }
 
     /// Executes the 11-step durable `CrdtUpdate` mutation pipeline (`AC-01`, `AC-08`, `AC-10`):
     ///
     /// 1. Reject raw GLB payload & verify `payload_hash == sha256(update_bytes)` + valid Yrs update.
-    /// 2. Open tenant-scoped DB transaction (`SET LOCAL app.current_org_id`, `app.current_user_id`).
+    /// 2. Extract exact touched `scene.nodes` keys and open a tenant-scoped DB transaction.
     /// 3. Lock `scene_branches` row (`FOR UPDATE`) & assert `is_release_locked = FALSE`.
-    /// 4. Validate all `NodeLockProof`s via `validate_node_operations_in_tx` (exact 5-point match).
-    /// 5. Check `(branch_id, client_op_id)` + `payload_hash` in `crdt_update_log`:
-    ///    - Matching hash -> return idempotent ACK with original `branch_sequence`.
-    ///    - Mismatched hash -> reject `409 ERR_IDEMPOTENCY_PAYLOAD_MISMATCH`.
+    /// 4. Check `(branch_id, client_op_id)` + `payload_hash` idempotency BEFORE lock proofs.
+    /// 5. Validate all touched locked nodes AND all explicit `NodeLockProof`s (5-point exact match).
     /// 6. Increment `scene_branches.last_crdt_sequence` atomically.
     /// 7. Insert durable row into `crdt_update_log`.
     /// 8. Insert `CrdtUpdateCommitted` event into `outbox_events`.
@@ -373,6 +1144,15 @@ impl WsHub {
             message: format!("failed to decode Yrs v1 update: {e}"),
         })?;
 
+        // Ensure we have the authoritative base doc before deriving touched node paths.
+        self.ensure_rehydrated(pool, org_id, scene_id, branch_id, actor_id)
+            .await?;
+        let room = self.get_or_create_room(branch_id);
+        let touched_node_paths = {
+            let state = room.doc.read().unwrap_or_else(|p| p.into_inner());
+            extract_touched_node_paths(&state.doc, update_bytes)?
+        };
+
         // Step 2: Tenant-scoped DB transaction
         let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
 
@@ -389,7 +1169,7 @@ impl WsHub {
         .fetch_optional(&mut *tx)
         .await?;
 
-        let Some((is_locked, _current_seq)) = branch_row else {
+        let Some((is_locked, current_seq)) = branch_row else {
             return Err(AppError::NotFound(format!("branch {branch_id} not found")));
         };
         if is_locked {
@@ -399,19 +1179,8 @@ impl WsHub {
             });
         }
 
-        // Step 4: Exact-match node lock validation (lexicographical FOR UPDATE)
-        validate_node_operations_in_tx(
-            &mut tx,
-            org_id,
-            scene_id,
-            branch_id,
-            actor_id,
-            session_id,
-            lock_proofs,
-        )
-        .await?;
-
-        // Step 5: Idempotency check on (branch_id, client_op_id) + payload_hash
+        // Step 4: Idempotency check BEFORE lock validation so retries of already-committed
+        // operations still succeed even after the 15s lock lease has expired (`SA3-15`).
         let existing_op: Option<(i64, String)> = sqlx::query_as(
             "SELECT branch_sequence, payload_hash
              FROM crdt_update_log
@@ -427,7 +1196,7 @@ impl WsHub {
         if let Some((existing_seq, existing_hash)) = existing_op {
             if existing_hash.trim() == computed_hash {
                 tx.commit().await?;
-                let seq = existing_seq as u64;
+                let seq = existing_seq.max(0) as u64;
                 return Ok(CrdtCommitResult {
                     branch_sequence: seq,
                     idempotent_replay: true,
@@ -437,6 +1206,7 @@ impl WsHub {
                         branch_sequence: seq,
                         accepted: true,
                         error_code: None,
+                        fencing_token: None,
                     },
                 });
             }
@@ -448,6 +1218,19 @@ impl WsHub {
                 ),
             });
         }
+
+        // Step 5: Lock validation bound to actually-mutated Yrs node paths + exact proofs
+        validate_node_operations_with_touched_in_tx(
+            &mut tx,
+            org_id,
+            scene_id,
+            branch_id,
+            actor_id,
+            session_id,
+            &touched_node_paths,
+            lock_proofs,
+        )
+        .await?;
 
         // Step 6: Increment `scene_branches.last_crdt_sequence`
         let (next_seq_i64,): (i64,) = sqlx::query_as(
@@ -462,7 +1245,7 @@ impl WsHub {
         .bind(branch_id)
         .fetch_one(&mut *tx)
         .await?;
-        let next_seq = next_seq_i64 as u64;
+        let next_seq = next_seq_i64.max(0) as u64;
 
         // Step 7: Insert durable record into `crdt_update_log`
         let proofs_json = serde_json::to_value(lock_proofs)
@@ -508,16 +1291,76 @@ impl WsHub {
         // Step 9: Commit PostgreSQL transaction
         tx.commit().await?;
 
-        // Step 10: Apply update to authoritative in-memory Yrs::Doc (no `.await` while `!Send` Update is live)
-        let room = self.get_or_create_room(branch_id);
-        {
+        // Catch up any remote deltas committed while this instance's room was behind
+        // (e.g. missed Pub/Sub frame) before applying our new delta so no sequence is skipped.
+        let pre_commit_sequence = current_seq.max(0) as u64;
+        if room.applied_sequence() < pre_commit_sequence {
+            if let Err(error) = self
+                .catch_up_room_to(
+                    pool,
+                    org_id,
+                    scene_id,
+                    branch_id,
+                    actor_id,
+                    &room,
+                    pre_commit_sequence,
+                )
+                .await
+            {
+                tracing::warn!(
+                    branch_id = %branch_id,
+                    pre_commit_sequence,
+                    error = %error,
+                    "failed to catch up branch room before applying local CRDT update"
+                );
+            }
+        }
+
+        // Step 10: Apply update to authoritative in-memory Yrs::Doc and capture periodic
+        // compaction snapshot atomically while holding the room write lock.
+        let periodic_snapshot = {
             let decoded_update = Update::decode_v1(update_bytes).map_err(|e| {
-                AppError::Internal(format!("re-decode validated Yrs update: {e}"))
+                AppError::BadRequest {
+                    code: "ERR_INVALID_YRS_UPDATE",
+                    message: format!("re-decode validated Yrs update: {e}"),
+                }
             })?;
-            let doc = room.doc.write().expect("yrs doc write lock");
-            let mut ytxn = doc.transact_mut();
-            ytxn.apply_update(decoded_update)
-                .map_err(|e| AppError::Internal(format!("apply Yrs update: {e}")))?;
+            let mut state = room.doc.write().unwrap_or_else(|p| p.into_inner());
+            {
+                let mut ytxn = state.doc.transact_mut();
+                ytxn.apply_update(decoded_update)
+                    .map_err(|e| AppError::Internal(format!("apply Yrs update: {e}")))?;
+            }
+            state.applied_sequence = state.applied_sequence.max(next_seq);
+            state.last_active_at = Instant::now();
+
+            if next_seq.is_multiple_of(PERIODIC_SNAPSHOT_INTERVAL)
+                && state.applied_sequence == next_seq
+            {
+                let read = state.doc.transact();
+                let state_vector = read.state_vector().encode_v1();
+                let full_state = read.encode_state_as_update_v1(&StateVector::default());
+                let payload_sha = hex::encode(Sha256::digest(&full_state));
+                Some((state_vector, full_state, payload_sha))
+            } else {
+                None
+            }
+        };
+
+        // Periodic compaction (`SA3-10`): write a PERIODIC snapshot and advance head_snapshot_id.
+        if let Some((state_vector, full_state, payload_sha256)) = periodic_snapshot {
+            self.write_periodic_snapshot(
+                pool,
+                org_id,
+                scene_id,
+                branch_id,
+                actor_id,
+                next_seq,
+                state_vector,
+                full_state,
+                payload_sha256,
+            )
+            .await;
         }
 
         // Step 11: Build ACK & fan-out binary frame via local room + Redis Pub/Sub
@@ -541,23 +1384,30 @@ impl WsHub {
         ) {
             if let Ok(wire_bytes) = encode_frame(&broadcast_frame) {
                 room.backpressure.record_attempt();
-                if room.tx.send(wire_bytes.clone()).is_err() {
-                    room.backpressure.record_dropped();
-                    tracing::warn!(branch_id = %branch_id, "durable frame dropped — broadcast buffer full");
-                }
+                let _ = room.tx.send(wire_bytes.clone());
 
                 // Fan-out via Redis Pub/Sub with retry.
                 let channel = format!("tessera:branch:{branch_id}:durable");
                 let enveloped = wrap_pubsub_envelope(self.instance_id, &wire_bytes);
                 let retry_config = RetryConfig::default();
-                let _: Result<i64, _> = retry_config
+                let publish_result = retry_config
                     .execute_async(|| async {
                         let mut conn = self.redis.clone();
-                        let n = redis::AsyncCommands::publish(&mut conn, &channel, &enveloped).await
+                        let n = conn
+                            .publish::<_, _, i64>(&channel, &enveloped)
+                            .await
                             .map_err(|e| format!("redis publish failed: {e}"))?;
                         Ok::<i64, String>(n)
                     })
                     .await;
+                if let Err(error) = publish_result {
+                    tracing::warn!(
+                        branch_id = %branch_id,
+                        branch_sequence = next_seq,
+                        error = %error,
+                        "durable CRDT Redis Pub/Sub publish failed after retries"
+                    );
+                }
             }
         }
 
@@ -570,13 +1420,98 @@ impl WsHub {
                 branch_sequence: next_seq,
                 accepted: true,
                 error_code: None,
+                fencing_token: None,
             },
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn write_periodic_snapshot(
+        &self,
+        pool: &PgPool,
+        org_id: Uuid,
+        scene_id: Uuid,
+        branch_id: Uuid,
+        actor_id: Uuid,
+        branch_sequence: u64,
+        state_vector: Vec<u8>,
+        full_state_v1: Vec<u8>,
+        payload_sha256: String,
+    ) {
+        let result: Result<(), AppError> = async {
+            let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+            let branch_row: Option<(bool, Option<Uuid>)> = sqlx::query_as(
+                "SELECT is_release_locked, head_snapshot_id
+                 FROM scene_branches
+                 WHERE org_id = $1 AND scene_id = $2 AND id = $3
+                 FOR UPDATE",
+            )
+            .bind(org_id)
+            .bind(scene_id)
+            .bind(branch_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some((is_locked, parent_snapshot_id)) = branch_row else {
+                return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+            };
+            if is_locked {
+                return Err(AppError::Conflict {
+                    code: "ERR_BRANCH_RELEASE_LOCKED",
+                    message: format!("branch {branch_id} became release-locked before compaction"),
+                });
+            }
+
+            let (new_snapshot_id,): (Uuid,) = sqlx::query_as(
+                "INSERT INTO crdt_snapshots (
+                    org_id, scene_id, branch_id, parent_snapshot_id,
+                    branch_sequence, state_vector, snapshot_payload, payload_sha256,
+                    reason, created_by
+                ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'PERIODIC', $9)
+                RETURNING id",
+            )
+            .bind(org_id)
+            .bind(scene_id)
+            .bind(branch_id)
+            .bind(parent_snapshot_id)
+            .bind(branch_sequence as i64)
+            .bind(&state_vector)
+            .bind(&full_state_v1)
+            .bind(&payload_sha256)
+            .bind(actor_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE scene_branches
+                 SET head_snapshot_id = $1
+                 WHERE org_id = $2 AND scene_id = $3 AND id = $4",
+            )
+            .bind(new_snapshot_id)
+            .bind(org_id)
+            .bind(scene_id)
+            .bind(branch_id)
+            .execute(&mut *tx)
+            .await?;
+
+            tx.commit().await?;
+            Ok(())
+        }
+        .await;
+
+        if let Err(error) = result {
+            tracing::warn!(
+                branch_id = %branch_id,
+                branch_sequence,
+                error = %error,
+                "periodic CRDT snapshot compaction failed"
+            );
+        }
+    }
+
     /// Reconstructs a branch's authoritative in-memory `yrs::Doc` after a `sync-server`
-    /// restart by loading the latest `crdt_snapshots` row and replaying all subsequent
-    /// durable `crdt_update_log` entries ordered by `branch_sequence ASC` (`AC-07`).
+    /// restart by loading the latest `crdt_snapshots` row (verified against
+    /// `payload_sha256`) and replaying all subsequent durable `crdt_update_log` entries
+    /// ordered by `branch_sequence ASC` into a fresh `Doc` before atomic swap (`AC-07`).
     pub async fn rehydrate_branch_doc(
         &self,
         pool: &PgPool,
@@ -585,68 +1520,29 @@ impl WsHub {
         branch_id: Uuid,
         actor_id: Uuid,
     ) -> Result<(u64, usize), AppError> {
+        let room = self.get_or_create_room(branch_id);
+        let _guard = room.rehydrate_lock.lock().await;
+        self.rehydrate_branch_doc_inner(pool, org_id, scene_id, branch_id, actor_id)
+            .await
+    }
+
+    async fn rehydrate_branch_doc_inner(
+        &self,
+        pool: &PgPool,
+        org_id: Uuid,
+        scene_id: Uuid,
+        branch_id: Uuid,
+        actor_id: Uuid,
+    ) -> Result<(u64, usize), AppError> {
         let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
-
-        let latest_snap: Option<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT branch_sequence, snapshot_payload
-             FROM crdt_snapshots
-             WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3
-             ORDER BY branch_sequence DESC, created_at DESC
-             LIMIT 1",
-        )
-        .bind(org_id)
-        .bind(scene_id)
-        .bind(branch_id)
-        .fetch_optional(&mut *tx)
-        .await?;
-
-        let snap_seq = latest_snap.as_ref().map(|(s, _)| *s).unwrap_or(0);
-
-        let deltas: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT branch_sequence, update_payload
-             FROM crdt_update_log
-             WHERE org_id = $1
-               AND scene_id = $2
-               AND branch_id = $3
-               AND branch_sequence > $4
-             ORDER BY branch_sequence ASC",
-        )
-        .bind(org_id)
-        .bind(scene_id)
-        .bind(branch_id)
-        .bind(snap_seq)
-        .fetch_all(&mut *tx)
-        .await?;
-
+        let materialized = materialize_branch_doc_in_tx(&mut tx, org_id, scene_id, branch_id).await?;
         tx.commit().await?;
 
+        let seq = materialized.branch_sequence;
+        let delta_count = materialized.delta_count;
         let room = self.get_or_create_room(branch_id);
-        let mut highest_seq = snap_seq as u64;
-        let delta_count = deltas.len();
-
-        {
-            let doc = room.doc.write().expect("yrs doc write lock");
-            let mut ytxn = doc.transact_mut();
-            if let Some((_, snap_bytes)) = latest_snap {
-                if !snap_bytes.is_empty() {
-                    let upd = Update::decode_v1(&snap_bytes).map_err(|e| {
-                        AppError::Internal(format!("rehydrate decode snapshot: {e}"))
-                    })?;
-                    ytxn.apply_update(upd)
-                        .map_err(|e| AppError::Internal(format!("rehydrate apply snapshot: {e}")))?;
-                }
-            }
-            for (seq, update_bytes) in deltas {
-                let upd = Update::decode_v1(&update_bytes).map_err(|e| {
-                    AppError::Internal(format!("rehydrate decode delta seq {seq}: {e}"))
-                })?;
-                ytxn.apply_update(upd)
-                    .map_err(|e| AppError::Internal(format!("rehydrate apply delta seq {seq}: {e}")))?;
-                highest_seq = highest_seq.max(seq as u64);
-            }
-        }
-
-        Ok((highest_seq, delta_count))
+        room.swap_doc(materialized.doc, seq, true);
+        Ok((seq, delta_count))
     }
 
     /// Reconnect catch-up (`ReplayFromSequence`): returns all durable updates strictly
@@ -659,6 +1555,7 @@ impl WsHub {
         actor_id: Uuid,
         req: &ReplayFromSequence,
     ) -> Result<Vec<ReplayDelta>, AppError> {
+        let last_acked = replay_cursor_to_i64(req.last_acked_branch_sequence)?;
         let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
 
         let rows: Vec<(i64, Uuid, String, Vec<u8>)> = sqlx::query_as(
@@ -668,12 +1565,14 @@ impl WsHub {
                AND scene_id = $2
                AND branch_id = $3
                AND branch_sequence > $4
-             ORDER BY branch_sequence ASC",
+             ORDER BY branch_sequence ASC
+             LIMIT $5",
         )
         .bind(org_id)
         .bind(scene_id)
         .bind(req.branch_id)
-        .bind(req.last_acked_branch_sequence as i64)
+        .bind(last_acked)
+        .bind(REPLAY_PAGE_LIMIT)
         .fetch_all(&mut *tx)
         .await?;
 
@@ -682,7 +1581,7 @@ impl WsHub {
         Ok(rows
             .into_iter()
             .map(|(seq, op_id, hash, bytes)| ReplayDelta {
-                branch_sequence: seq as u64,
+                branch_sequence: seq.max(0) as u64,
                 client_op_id: op_id,
                 payload_hash: hash.trim().to_string(),
                 update_bytes: bytes,
@@ -690,20 +1589,283 @@ impl WsHub {
             .collect())
     }
 
-    /// Gracefully shuts down the WebSocket hub.
-    /// Logs all active branch rooms before dropping them.
+    /// Gracefully shuts down the WebSocket hub: cancels all Pub/Sub subscriber
+    /// tasks and clears every branch room (`SA3-08`).
     pub async fn shutdown(&self) {
-        let room_count = self.rooms.len();
+        let rooms: Vec<(Uuid, Arc<BranchRoom>)> = self
+            .rooms
+            .iter()
+            .map(|entry| (*entry.key(), entry.value().clone()))
+            .collect();
+        let room_count = rooms.len();
         if room_count > 0 {
             tracing::info!(room_count, "draining branch rooms");
-            for entry in self.rooms.iter() {
-                let branch_id = *entry.key();
+            for (branch_id, room) in rooms {
+                room.stop_pubsub().await;
                 tracing::info!(%branch_id, "branch room drained");
             }
         }
-        // DashMap entries are automatically dropped when Arc drops.
-        // Broadcast channels will be closed once all receivers drop.
+        self.rooms.clear();
         tracing::info!("WsHub shutdown complete");
+    }
+}
+
+/// Validates that a replay cursor fits in PostgreSQL BIGINT (`SA3-05`).
+pub fn replay_cursor_to_i64(last_acked_branch_sequence: u64) -> Result<i64, AppError> {
+    i64::try_from(last_acked_branch_sequence).map_err(|_| AppError::BadRequest {
+        code: "ERR_INVALID_REPLAY_REQUEST",
+        message: format!(
+            "last_acked_branch_sequence {last_acked_branch_sequence} exceeds i64::MAX"
+        ),
+    })
+}
+
+/// Per-connection rate limiter for ephemeral cursor frames (`SA3-06`).
+pub struct CursorRateLimiter {
+    window_start: Instant,
+    count: u32,
+    max_per_second: u32,
+}
+
+impl CursorRateLimiter {
+    pub fn new(max_per_second: u32) -> Self {
+        Self {
+            window_start: Instant::now(),
+            count: 0,
+            max_per_second: max_per_second.max(1),
+        }
+    }
+
+    pub fn allow(&mut self, now: Instant) -> bool {
+        if now.duration_since(self.window_start) >= Duration::from_secs(1) {
+            self.window_start = now;
+            self.count = 0;
+        }
+        if self.count >= self.max_per_second {
+            false
+        } else {
+            self.count += 1;
+            true
+        }
+    }
+}
+
+async fn sleep_or_cancel(cancel_rx: &mut watch::Receiver<bool>, delay: Duration) -> bool {
+    if *cancel_rx.borrow() {
+        return true;
+    }
+    tokio::select! {
+        _ = cancel_rx.changed() => true,
+        _ = tokio::time::sleep(delay) => *cancel_rx.borrow(),
+    }
+}
+
+async fn run_pubsub_supervisor(
+    branch_id: Uuid,
+    redis_url: String,
+    instance_id: Uuid,
+    room: Arc<BranchRoom>,
+    room_tx: broadcast::Sender<Vec<u8>>,
+    mut cancel_rx: watch::Receiver<bool>,
+) {
+    let durable_ch = format!("tessera:branch:{branch_id}:durable");
+    let ephemeral_ch = format!("tessera:branch:{branch_id}:ephemeral");
+    let mut backoff = Duration::from_millis(500);
+    let max_backoff = Duration::from_secs(15);
+
+    'outer: loop {
+        if *cancel_rx.borrow() {
+            break;
+        }
+
+        let connect_fut = async {
+            let client = redis::Client::open(redis_url.as_str()).map_err(|e| e.to_string())?;
+            let mut pubsub = client
+                .get_async_pubsub()
+                .await
+                .map_err(|e| e.to_string())?;
+            pubsub
+                .subscribe(&[durable_ch.as_str(), ephemeral_ch.as_str()])
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<redis::aio::PubSub, String>(pubsub)
+        };
+
+        let pubsub_result = tokio::select! {
+            _ = cancel_rx.changed() => break 'outer,
+            result = connect_fut => result,
+        };
+
+        let mut pubsub = match pubsub_result {
+            Ok(pubsub) => {
+                backoff = Duration::from_millis(500);
+                pubsub
+            }
+            Err(error) => {
+                tracing::warn!(
+                    %branch_id,
+                    error = %error,
+                    backoff_ms = backoff.as_millis(),
+                    "branch Redis Pub/Sub connect/subscribe failed; retrying"
+                );
+                if sleep_or_cancel(&mut cancel_rx, backoff).await {
+                    break 'outer;
+                }
+                backoff = (backoff * 2).min(max_backoff);
+                continue;
+            }
+        };
+
+        tracing::info!(%branch_id, "subscribed to branch Redis Pub/Sub channels");
+        let mut stream = pubsub.on_message();
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel_rx.changed() => {
+                    if *cancel_rx.borrow() || cancel_rx.has_changed().is_err() {
+                        break 'outer;
+                    }
+                }
+                message = stream.next() => {
+                    match message {
+                        Some(msg) => {
+                            let raw = msg.get_payload_bytes();
+                            match route_pubsub_payload(&room, branch_id, instance_id, raw) {
+                                Ok(Some(frame_bytes)) => {
+                                    room.backpressure.record_attempt();
+                                    let _ = room_tx.send(frame_bytes);
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    tracing::warn!(
+                                        %branch_id,
+                                        error = %error,
+                                        "dropping invalid Redis Pub/Sub payload"
+                                    );
+                                }
+                            }
+                        }
+                        None => {
+                            tracing::warn!(%branch_id, "branch Redis Pub/Sub stream ended; reconnecting");
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if sleep_or_cancel(&mut cancel_rx, backoff).await {
+            break;
+        }
+        backoff = (backoff * 2).min(max_backoff);
+    }
+
+    tracing::debug!(%branch_id, "branch Redis Pub/Sub supervisor stopped");
+}
+
+fn route_pubsub_payload(
+    room: &BranchRoom,
+    expected_branch_id: Uuid,
+    self_instance_id: Uuid,
+    raw: &[u8],
+) -> Result<Option<Vec<u8>>, AppError> {
+    let Some(frame_bytes) = unwrap_pubsub_envelope(self_instance_id, raw) else {
+        return Ok(None);
+    };
+    let frame = decode_frame(&frame_bytes).map_err(|e| AppError::BadRequest {
+        code: "ERR_INVALID_WS_FRAME",
+        message: format!("invalid Redis Pub/Sub WS frame: {e}"),
+    })?;
+    handle_remote_pubsub_frame(room, expected_branch_id, &frame)?;
+    Ok(Some(frame_bytes))
+}
+
+/// Applies an already-validated remote frame to the in-memory room state before it is
+/// forwarded to local subscribers:
+/// - durable `CrdtUpdate` -> decode `WsEvent`, decode `yrs::Update`, apply to `room.doc`
+///   and advance `applied_sequence = max(applied_sequence, frame.branch_sequence)` (`AUDIT-P0-05`).
+/// - `BranchUpdated` with `requires_full_reload = true` -> mark room for DB rehydration (`AUDIT-P0-06`).
+fn handle_remote_pubsub_frame(
+    room: &BranchRoom,
+    expected_branch_id: Uuid,
+    frame: &WsFrame,
+) -> Result<(), AppError> {
+    match frame.header.message_type {
+        WsMessageType::CrdtUpdate => {
+            let event: WsEvent = serde_json::from_slice(&frame.payload).map_err(|e| {
+                AppError::BadRequest {
+                    code: "ERR_INVALID_CRDT_EVENT",
+                    message: format!("invalid remote CrdtUpdate payload: {e}"),
+                }
+            })?;
+            let WsEvent::CrdtUpdate {
+                branch_id,
+                update_bytes,
+                ..
+            } = event
+            else {
+                return Err(AppError::BadRequest {
+                    code: "ERR_INVALID_CRDT_EVENT",
+                    message: "remote CrdtUpdate frame payload is not a CrdtUpdate event".into(),
+                });
+            };
+            if branch_id != expected_branch_id {
+                return Err(AppError::Forbidden {
+                    code: "ERR_WS_TICKET_BRANCH_MISMATCH",
+                    message: "remote CRDT update branch_id does not match Pub/Sub channel".into(),
+                });
+            }
+            let update = Update::decode_v1(&update_bytes).map_err(|e| AppError::BadRequest {
+                code: "ERR_INVALID_YRS_UPDATE",
+                message: format!("failed to decode remote Yrs update: {e}"),
+            })?;
+            let mut state = room.doc.write().unwrap_or_else(|p| p.into_inner());
+            {
+                let mut ytxn = state.doc.transact_mut();
+                ytxn.apply_update(update).map_err(|e| {
+                    AppError::BadRequest {
+                        code: "ERR_INVALID_YRS_UPDATE",
+                        message: format!("failed to apply remote Yrs update: {e}"),
+                    }
+                })?;
+            }
+            state.applied_sequence = state
+                .applied_sequence
+                .max(frame.header.branch_sequence);
+            state.last_active_at = Instant::now();
+            Ok(())
+        }
+        WsMessageType::BranchUpdated => {
+            let event: WsEvent = serde_json::from_slice(&frame.payload).map_err(|e| {
+                AppError::BadRequest {
+                    code: "ERR_INVALID_BRANCH_UPDATED_EVENT",
+                    message: format!("invalid remote BranchUpdated payload: {e}"),
+                }
+            })?;
+            let WsEvent::BranchUpdated {
+                branch_id,
+                requires_full_reload,
+                ..
+            } = event
+            else {
+                return Err(AppError::BadRequest {
+                    code: "ERR_INVALID_BRANCH_UPDATED_EVENT",
+                    message: "remote BranchUpdated frame payload is not a BranchUpdated event"
+                        .into(),
+                });
+            };
+            if branch_id != expected_branch_id {
+                return Err(AppError::Forbidden {
+                    code: "ERR_WS_TICKET_BRANCH_MISMATCH",
+                    message: "remote BranchUpdated branch_id does not match Pub/Sub channel".into(),
+                });
+            }
+            if requires_full_reload {
+                room.mark_needs_rehydrate();
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -727,16 +1889,49 @@ pub async fn ws_branch_handler(
         });
     }
 
-    // Resolve scene_id once under RLS
-    let mut tx = begin_tenant_tx(&state.db, ticket_payload.org_id, ticket_payload.user_id).await?;
-    let (scene_id,): (Uuid,) = sqlx::query_as(
-        "SELECT scene_id FROM scene_branches WHERE org_id = $1 AND id = $2",
+    // Resolve scene_id + workspace role under RLS (`AUDIT-P1-08`).
+    let mut tx =
+        begin_tenant_tx(&state.db, ticket_payload.org_id, ticket_payload.user_id).await?;
+    let org_role_str: Option<String> = sqlx::query_scalar(
+        "SELECT role::text
+         FROM organization_members
+         WHERE org_id = $1 AND user_id = $2 AND status = 'ACTIVE'
+         LIMIT 1",
     )
     .bind(ticket_payload.org_id)
-    .bind(branch_id)
-    .fetch_one(&mut *tx)
+    .bind(ticket_payload.user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let org_role = match org_role_str.as_deref() {
+        Some("ORG_OWNER") => OrgRole::OrgOwner,
+        Some("ORG_ADMIN") => OrgRole::OrgAdmin,
+        _ => OrgRole::Member,
+    };
+    let claims_like = JwtClaims {
+        sub: ticket_payload.user_id,
+        org_id: ticket_payload.org_id,
+        session_id: ticket_payload.session_id,
+        org_role,
+        can_approve_release: false,
+        mfa_verified: false,
+        mfa_verified_at: None,
+        iat: 0,
+        exp: 0,
+    };
+    let (scene_id, _workspace_id, role) = crate::auth::rbac::require_branch_workspace_role(
+        &mut tx,
+        &claims_like,
+        branch_id,
+        &[
+            WorkspaceRole::Admin,
+            WorkspaceRole::TechArtist,
+            WorkspaceRole::Reviewer,
+            WorkspaceRole::Viewer,
+        ],
+    )
     .await?;
     tx.commit().await?;
+    let can_mutate = role != WorkspaceRole::Viewer;
 
     // Rehydrate authoritative Yrs::Doc once before upgrading so errors surface cleanly
     state
@@ -750,6 +1945,10 @@ pub async fn ws_branch_handler(
         )
         .await?;
 
+    let ws = ws
+        .max_message_size(MAX_FRAME_BYTES)
+        .max_frame_size(MAX_FRAME_BYTES);
+
     Ok(ws.on_upgrade(move |socket| {
         handle_ws_connection(
             socket,
@@ -760,37 +1959,65 @@ pub async fn ws_branch_handler(
             ticket_payload.user_id,
             ticket_payload.session_id,
             ticket_payload.display_name,
+            can_mutate,
         )
     }))
 }
 
-fn send_ack(direct_tx: &mpsc::UnboundedSender<Vec<u8>>, ack: &FrameAck, correlation_id: u64) {
+fn send_ack(
+    direct_tx: &mpsc::Sender<Vec<u8>>,
+    ack: &FrameAck,
+    correlation_id: u64,
+) -> Result<(), ()> {
     let Ok(payload) = serde_json::to_vec(ack) else {
-        return;
+        return Ok(());
     };
-    if let Ok(frame) =
-        WsFrame::new_reliable(WsMessageType::FrameAck, ack.acked_message_id, correlation_id, ack.branch_sequence, payload, false)
-    {
-        if let Ok(wire) = encode_frame(&frame) {
-            let _ = direct_tx.send(wire);
-        }
-    }
+    let Ok(frame) = WsFrame::new_reliable(
+        WsMessageType::FrameAck,
+        ack.acked_message_id,
+        correlation_id,
+        ack.branch_sequence,
+        payload,
+        false,
+    ) else {
+        return Ok(());
+    };
+    let Ok(wire) = encode_frame(&frame) else {
+        return Ok(());
+    };
+    direct_tx.try_send(wire).map(|_| ()).map_err(|_| ())
 }
 
-fn send_direct_event(
-    direct_tx: &mpsc::UnboundedSender<Vec<u8>>,
+fn build_direct_event_wire(
     message_type: WsMessageType,
     message_id: u64,
     branch_sequence: u64,
     event: &WsEvent,
-) -> Result<(), String> {
+) -> Result<Vec<u8>, String> {
     let payload = serde_json::to_vec(event).map_err(|e| e.to_string())?;
     let frame =
         WsFrame::new_reliable(message_type, message_id, 0, branch_sequence, payload, false)
             .map_err(|e| e.to_string())?;
-    let wire = encode_frame(&frame).map_err(|e| e.to_string())?;
-    let _ = direct_tx.send(wire);
-    Ok(())
+    encode_frame(&frame).map_err(|e| e.to_string())
+}
+
+fn send_direct_bytes(direct_tx: &mpsc::Sender<Vec<u8>>, wire: Vec<u8>) -> Result<(), ()> {
+    direct_tx.try_send(wire).map(|_| ()).map_err(|_| ())
+}
+
+fn error_ack(
+    message_id: u64,
+    client_op_id: Option<Uuid>,
+    error_code: &str,
+) -> FrameAck {
+    FrameAck {
+        acked_message_id: message_id,
+        client_op_id,
+        branch_sequence: 0,
+        accepted: false,
+        error_code: Some(error_code.to_string()),
+        fencing_token: None,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -803,29 +2030,53 @@ async fn handle_ws_connection(
     user_id: Uuid,
     session_id: Uuid,
     display_name: String,
+    can_mutate: bool,
 ) {
     state.ws_hub.ensure_pubsub_subscriber(branch_id).await;
     let room = state.ws_hub.get_or_create_room(branch_id);
+    room.mark_subscriber_joined();
     let mut room_rx = room.tx.subscribe();
-    let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (direct_tx, mut direct_rx) = mpsc::channel::<Vec<u8>>(256);
+    let (close_tx, mut close_rx) = mpsc::channel::<()>(1);
     let (mut ws_tx, mut ws_rx) = socket.split();
+    let mut cursor_limiter = CursorRateLimiter::new(MAX_CURSOR_FRAMES_PER_SECOND);
 
+    let room_for_send = room.clone();
     let send_task = tokio::spawn(async move {
         loop {
             tokio::select! {
-                Some(direct_bytes) = direct_rx.recv() => {
-                    if ws_tx.send(Message::Binary(direct_bytes.into())).await.is_err() {
-                        break;
+                direct_message = direct_rx.recv() => {
+                    match direct_message {
+                        Some(direct_bytes) => {
+                            if ws_tx.send(Message::Binary(direct_bytes.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
                     }
                 }
-                Ok(room_bytes) = room_rx.recv() => {
-                    if ws_tx.send(Message::Binary(room_bytes.into())).await.is_err() {
-                        break;
+                room_message = room_rx.recv() => {
+                    match room_message {
+                        Ok(room_bytes) => {
+                            if ws_tx.send(Message::Binary(room_bytes.into())).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                            room_for_send.backpressure.record_dropped();
+                            tracing::warn!(
+                                branch_id = %branch_id,
+                                skipped,
+                                "WS broadcast receiver lagged; closing slow connection for replay resync"
+                            );
+                            break;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
                     }
                 }
-                else => break,
             }
         }
+        let _ = close_tx.try_send(());
     });
 
     // Presence join broadcast
@@ -845,446 +2096,663 @@ async fn handle_ws_connection(
         )
         .await;
 
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        if let Message::Binary(raw) = msg {
-            if WsHub::reject_raw_glb_payload(&raw).is_err() {
-                break;
+    'conn: loop {
+        let next_message = tokio::select! {
+            _ = close_rx.recv() => break 'conn,
+            message = ws_rx.next() => message,
+        };
+        let Some(Ok(msg)) = next_message else {
+            break 'conn;
+        };
+        let Message::Binary(raw) = msg else {
+            if matches!(msg, Message::Close(_)) {
+                break 'conn;
             }
-            let Ok(frame) = decode_frame(&raw) else {
-                continue;
-            };
-            let msg_id = frame.header.message_id;
+            continue;
+        };
 
-            match frame.header.message_type {
-                WsMessageType::CursorMovement => {
-                    let _ = state.ws_hub.handle_ephemeral_frame(branch_id, &frame).await;
-                }
-                WsMessageType::CrdtUpdate => {
-                    if let Ok(WsEvent::CrdtUpdate {
-                        client_op_id,
-                        payload_hash,
-                        update_bytes,
-                        lock_proofs,
-                        ..
-                    }) = serde_json::from_slice::<WsEvent>(&frame.payload)
-                    {
-                        match state
-                            .ws_hub
-                            .process_crdt_update(
-                                &state.db,
-                                org_id,
-                                scene_id,
-                                branch_id,
-                                user_id,
-                                session_id,
-                                msg_id,
-                                client_op_id,
-                                &payload_hash,
-                                &update_bytes,
-                                &lock_proofs,
-                            )
-                            .await
-                        {
-                            Ok(commit) => {
-                                send_ack(&direct_tx, &commit.ack, frame.header.correlation_id);
-                            }
-                            Err(err) => {
-                                send_ack(
-                                    &direct_tx,
-                                    &FrameAck {
-                                        acked_message_id: msg_id,
-                                        client_op_id: Some(client_op_id),
-                                        branch_sequence: 0,
-                                        accepted: false,
-                                        error_code: Some(err.code().to_string()),
-                                    },
-                                    frame.header.correlation_id,
-                                );
-                            }
+        if WsHub::reject_raw_glb_payload(&raw).is_err() {
+            break 'conn;
+        }
+        let Ok(frame) = decode_frame(&raw) else {
+            continue;
+        };
+        let msg_id = frame.header.message_id;
+
+        let is_durable_type = matches!(
+            frame.header.message_type,
+            WsMessageType::CrdtUpdate
+                | WsMessageType::AcquireNodeLock
+                | WsMessageType::RenewNodeLock
+                | WsMessageType::ReleaseNodeLock
+                | WsMessageType::ReplayFromSequence
+        );
+        if is_durable_type && (frame.header.flags & frame_flags::RELIABLE) == 0 {
+            if send_ack(
+                &direct_tx,
+                &error_ack(msg_id, None, "ERR_INVALID_FRAME_FLAGS"),
+                frame.header.correlation_id,
+            )
+            .is_err()
+            {
+                break 'conn;
+            }
+            continue;
+        }
+        if frame.header.message_type == WsMessageType::CursorMovement
+            && (frame.header.flags & frame_flags::EPHEMERAL) == 0
+        {
+            tracing::warn!(%branch_id, "dropping CursorMovement frame without EPHEMERAL flag");
+            continue;
+        }
+
+        match frame.header.message_type {
+            WsMessageType::CursorMovement => {
+                match WsHub::validate_ephemeral_cursor_frame(
+                    branch_id, user_id, session_id, &frame,
+                ) {
+                    Ok(sanitized) => {
+                        if !cursor_limiter.allow(Instant::now()) {
+                            tracing::warn!(
+                                %branch_id,
+                                user_id = %user_id,
+                                "cursor frame rate limit exceeded; dropping frame"
+                            );
+                            continue;
                         }
-                    } else {
-                        send_ack(
-                            &direct_tx,
-                            &FrameAck {
-                                acked_message_id: msg_id,
-                                client_op_id: None,
-                                branch_sequence: 0,
-                                accepted: false,
-                                error_code: Some("ERR_INVALID_CRDT_EVENT".to_string()),
-                            },
-                            frame.header.correlation_id,
+                        let _ = state
+                            .ws_hub
+                            .handle_ephemeral_frame(branch_id, &sanitized)
+                            .await;
+                    }
+                    Err(error) => {
+                        tracing::debug!(
+                            %branch_id,
+                            error = %error,
+                            "dropping invalid ephemeral cursor frame"
                         );
                     }
                 }
-                WsMessageType::AcquireNodeLock => {
-                    match serde_json::from_slice::<AcquireNodeLockRequest>(&frame.payload) {
-                        Ok(req) if req.branch_id == branch_id => {
-                            match acquire_node_lock(
-                                &state.db,
-                                org_id,
-                                scene_id,
-                                branch_id,
-                                &req.node_uuid_path,
-                                user_id,
-                                session_id,
-                                req.acquire_request_id,
-                            )
-                            .await
+            }
+            WsMessageType::CrdtUpdate => {
+                if !can_mutate {
+                    if send_ack(
+                        &direct_tx,
+                        &error_ack(msg_id, None, "ERR_FORBIDDEN_READ_ONLY"),
+                        frame.header.correlation_id,
+                    )
+                    .is_err()
+                    {
+                        break 'conn;
+                    }
+                    continue;
+                }
+                if let Ok(WsEvent::CrdtUpdate {
+                    branch_id: event_branch,
+                    client_op_id,
+                    payload_hash,
+                    update_bytes,
+                    lock_proofs,
+                }) = serde_json::from_slice::<WsEvent>(&frame.payload)
+                {
+                    if event_branch != branch_id {
+                        if send_ack(
+                            &direct_tx,
+                            &error_ack(
+                                msg_id,
+                                Some(client_op_id),
+                                "ERR_INVALID_CRDT_EVENT",
+                            ),
+                            frame.header.correlation_id,
+                        )
+                        .is_err()
+                        {
+                            break 'conn;
+                        }
+                        continue;
+                    }
+                    match state
+                        .ws_hub
+                        .process_crdt_update(
+                            &state.db,
+                            org_id,
+                            scene_id,
+                            branch_id,
+                            user_id,
+                            session_id,
+                            msg_id,
+                            client_op_id,
+                            &payload_hash,
+                            &update_bytes,
+                            &lock_proofs,
+                        )
+                        .await
+                    {
+                        Ok(commit) => {
+                            if send_ack(&direct_tx, &commit.ack, frame.header.correlation_id)
+                                .is_err()
                             {
-                                Ok(lock) => {
-                                    send_ack(
-                                        &direct_tx,
-                                        &FrameAck {
-                                            acked_message_id: msg_id,
-                                            client_op_id: Some(req.acquire_request_id),
-                                            branch_sequence: lock.fencing_token,
-                                            accepted: true,
-                                            error_code: None,
-                                        },
-                                        frame.header.correlation_id,
-                                    );
-                                    state
-                                        .ws_hub
-                                        .publish_durable_event(
+                                break 'conn;
+                            }
+                        }
+                        Err(err) => {
+                            if send_ack(
+                                &direct_tx,
+                                &error_ack(msg_id, Some(client_op_id), err.code()),
+                                frame.header.correlation_id,
+                            )
+                            .is_err()
+                            {
+                                break 'conn;
+                            }
+                        }
+                    }
+                } else if send_ack(
+                    &direct_tx,
+                    &error_ack(msg_id, None, "ERR_INVALID_CRDT_EVENT"),
+                    frame.header.correlation_id,
+                )
+                .is_err()
+                {
+                    break 'conn;
+                }
+            }
+            WsMessageType::AcquireNodeLock => {
+                if !can_mutate {
+                    if send_ack(
+                        &direct_tx,
+                        &error_ack(msg_id, None, "ERR_FORBIDDEN_READ_ONLY"),
+                        frame.header.correlation_id,
+                    )
+                    .is_err()
+                    {
+                        break 'conn;
+                    }
+                    continue;
+                }
+                match serde_json::from_slice::<AcquireNodeLockRequest>(&frame.payload) {
+                    Ok(req) if req.branch_id == branch_id => {
+                        match acquire_node_lock(
+                            &state.db,
+                            org_id,
+                            scene_id,
+                            branch_id,
+                            &req.node_uuid_path,
+                            user_id,
+                            session_id,
+                            req.acquire_request_id,
+                        )
+                        .await
+                        {
+                            Ok(lock) => {
+                                if send_ack(
+                                    &direct_tx,
+                                    &FrameAck {
+                                        acked_message_id: msg_id,
+                                        client_op_id: Some(req.acquire_request_id),
+                                        branch_sequence: 0,
+                                        accepted: true,
+                                        error_code: None,
+                                        fencing_token: Some(lock.fencing_token),
+                                    },
+                                    frame.header.correlation_id,
+                                )
+                                .is_err()
+                                {
+                                    break 'conn;
+                                }
+                                state
+                                    .ws_hub
+                                    .publish_durable_event(
+                                        branch_id,
+                                        WsMessageType::NodeLockAcquired,
+                                        lock.fencing_token,
+                                        0,
+                                        &WsEvent::NodeLockAcquired {
                                             branch_id,
-                                            WsMessageType::NodeLockAcquired,
-                                            lock.fencing_token,
-                                            0,
-                                            &WsEvent::NodeLockAcquired {
+                                            node_uuid_path: lock.node_uuid_path,
+                                            holder_user_id: lock.holder_user_id,
+                                            holder_session_id: lock.holder_session_id,
+                                            acquire_request_id: lock.acquire_request_id,
+                                            fencing_token: lock.fencing_token,
+                                            expires_at_epoch_ms: lock
+                                                .expires_at
+                                                .timestamp_millis()
+                                                .max(0)
+                                                as u64,
+                                        },
+                                    )
+                                    .await;
+                            }
+                            Err(err) => {
+                                if send_ack(
+                                    &direct_tx,
+                                    &error_ack(
+                                        msg_id,
+                                        Some(req.acquire_request_id),
+                                        err.code(),
+                                    ),
+                                    frame.header.correlation_id,
+                                )
+                                .is_err()
+                                {
+                                    break 'conn;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if send_ack(
+                            &direct_tx,
+                            &error_ack(msg_id, None, "ERR_INVALID_LOCK_REQUEST"),
+                            frame.header.correlation_id,
+                        )
+                        .is_err()
+                        {
+                            break 'conn;
+                        }
+                    }
+                }
+            }
+            WsMessageType::RenewNodeLock => {
+                if !can_mutate {
+                    if send_ack(
+                        &direct_tx,
+                        &error_ack(msg_id, None, "ERR_FORBIDDEN_READ_ONLY"),
+                        frame.header.correlation_id,
+                    )
+                    .is_err()
+                    {
+                        break 'conn;
+                    }
+                    continue;
+                }
+                match serde_json::from_slice::<RenewNodeLockRequest>(&frame.payload) {
+                    Ok(req) if req.branch_id == branch_id => {
+                        match renew_node_lock(
+                            &state.db,
+                            org_id,
+                            scene_id,
+                            branch_id,
+                            &req.node_uuid_path,
+                            user_id,
+                            session_id,
+                            req.fencing_token,
+                        )
+                        .await
+                        {
+                            Ok(expires_at) => {
+                                if send_ack(
+                                    &direct_tx,
+                                    &FrameAck {
+                                        acked_message_id: msg_id,
+                                        client_op_id: None,
+                                        branch_sequence: 0,
+                                        accepted: true,
+                                        error_code: None,
+                                        fencing_token: Some(req.fencing_token),
+                                    },
+                                    frame.header.correlation_id,
+                                )
+                                .is_err()
+                                {
+                                    break 'conn;
+                                }
+                                state
+                                    .ws_hub
+                                    .publish_durable_event(
+                                        branch_id,
+                                        WsMessageType::NodeLockRenewed,
+                                        req.fencing_token,
+                                        0,
+                                        &WsEvent::NodeLockRenewed {
+                                            branch_id,
+                                            node_uuid_path: req.node_uuid_path,
+                                            fencing_token: req.fencing_token,
+                                            expires_at_epoch_ms: expires_at
+                                                .timestamp_millis()
+                                                .max(0)
+                                                as u64,
+                                        },
+                                    )
+                                    .await;
+                            }
+                            Err(err) => {
+                                if send_ack(
+                                    &direct_tx,
+                                    &error_ack(msg_id, None, err.code()),
+                                    frame.header.correlation_id,
+                                )
+                                .is_err()
+                                {
+                                    break 'conn;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if send_ack(
+                            &direct_tx,
+                            &error_ack(msg_id, None, "ERR_INVALID_LOCK_REQUEST"),
+                            frame.header.correlation_id,
+                        )
+                        .is_err()
+                        {
+                            break 'conn;
+                        }
+                    }
+                }
+            }
+            WsMessageType::ReleaseNodeLock => {
+                if !can_mutate {
+                    if send_ack(
+                        &direct_tx,
+                        &error_ack(msg_id, None, "ERR_FORBIDDEN_READ_ONLY"),
+                        frame.header.correlation_id,
+                    )
+                    .is_err()
+                    {
+                        break 'conn;
+                    }
+                    continue;
+                }
+                match serde_json::from_slice::<ReleaseNodeLockRequest>(&frame.payload) {
+                    Ok(req) if req.branch_id == branch_id => {
+                        match release_node_lock(
+                            &state.db,
+                            org_id,
+                            scene_id,
+                            branch_id,
+                            &req.node_uuid_path,
+                            user_id,
+                            session_id,
+                            req.fencing_token,
+                        )
+                        .await
+                        {
+                            Ok(()) => {
+                                if send_ack(
+                                    &direct_tx,
+                                    &FrameAck {
+                                        acked_message_id: msg_id,
+                                        client_op_id: None,
+                                        branch_sequence: 0,
+                                        accepted: true,
+                                        error_code: None,
+                                        fencing_token: Some(req.fencing_token),
+                                    },
+                                    frame.header.correlation_id,
+                                )
+                                .is_err()
+                                {
+                                    break 'conn;
+                                }
+                                state
+                                    .ws_hub
+                                    .publish_durable_event(
+                                        branch_id,
+                                        WsMessageType::NodeLockReleased,
+                                        req.fencing_token,
+                                        0,
+                                        &WsEvent::NodeLockReleased {
+                                            branch_id,
+                                            node_uuid_path: req.node_uuid_path,
+                                            fencing_token: req.fencing_token,
+                                        },
+                                    )
+                                    .await;
+                            }
+                            Err(err) => {
+                                if send_ack(
+                                    &direct_tx,
+                                    &error_ack(msg_id, None, err.code()),
+                                    frame.header.correlation_id,
+                                )
+                                .is_err()
+                                {
+                                    break 'conn;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if send_ack(
+                            &direct_tx,
+                            &error_ack(msg_id, None, "ERR_INVALID_LOCK_REQUEST"),
+                            frame.header.correlation_id,
+                        )
+                        .is_err()
+                        {
+                            break 'conn;
+                        }
+                    }
+                }
+            }
+            WsMessageType::ReplayFromSequence => {
+                match serde_json::from_slice::<ReplayFromSequence>(&frame.payload) {
+                    Ok(mut req) if req.branch_id == branch_id => {
+                        if replay_cursor_to_i64(req.last_acked_branch_sequence).is_err() {
+                            if send_ack(
+                                &direct_tx,
+                                &error_ack(msg_id, None, "ERR_INVALID_REPLAY_REQUEST"),
+                                frame.header.correlation_id,
+                            )
+                            .is_err()
+                            {
+                                break 'conn;
+                            }
+                            continue;
+                        }
+                        let mut highest_seq = req.last_acked_branch_sequence;
+                        let mut replay_ok = true;
+
+                        // When starting from sequence 0, send full rehydrated room state first
+                        // if it fits inside the 256 KiB WS frame cap; otherwise advise REST snapshot bootstrap.
+                        if req.last_acked_branch_sequence == 0 {
+                            match state
+                                .ws_hub
+                                .current_room_snapshot(
+                                    &state.db,
+                                    org_id,
+                                    scene_id,
+                                    branch_id,
+                                    user_id,
+                                )
+                                .await
+                            {
+                                Ok((full_state, sequence)) => {
+                                    if !full_state.is_empty() {
+                                        let sha = hex::encode(Sha256::digest(&full_state));
+                                        let evt = WsEvent::CrdtUpdate {
+                                            branch_id,
+                                            client_op_id: Uuid::nil(),
+                                            payload_hash: sha,
+                                            update_bytes: full_state,
+                                            lock_proofs: vec![],
+                                        };
+                                        match build_direct_event_wire(
+                                            WsMessageType::CrdtUpdate,
+                                            msg_id,
+                                            sequence,
+                                            &evt,
+                                        ) {
+                                            Ok(wire) => {
+                                                if send_direct_bytes(&direct_tx, wire).is_err()
+                                                {
+                                                    break 'conn;
+                                                }
+                                                highest_seq = highest_seq.max(sequence);
+                                                req.last_acked_branch_sequence = sequence;
+                                            }
+                                            Err(_) => {
+                                                replay_ok = false;
+                                                if send_ack(
+                                                    &direct_tx,
+                                                    &error_ack(
+                                                        msg_id,
+                                                        None,
+                                                        "ERR_SNAPSHOT_TOO_LARGE_USE_REST",
+                                                    ),
+                                                    frame.header.correlation_id,
+                                                )
+                                                .is_err()
+                                                {
+                                                    break 'conn;
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        highest_seq = highest_seq.max(sequence);
+                                        req.last_acked_branch_sequence = sequence;
+                                    }
+                                }
+                                Err(err) => {
+                                    replay_ok = false;
+                                    if send_ack(
+                                        &direct_tx,
+                                        &error_ack(msg_id, None, err.code()),
+                                        frame.header.correlation_id,
+                                    )
+                                    .is_err()
+                                    {
+                                        break 'conn;
+                                    }
+                                }
+                            }
+                        }
+
+                        if replay_ok {
+                            match state
+                                .ws_hub
+                                .replay_from_sequence(
+                                    &state.db,
+                                    org_id,
+                                    scene_id,
+                                    user_id,
+                                    &req,
+                                )
+                                .await
+                            {
+                                Ok(deltas) => {
+                                    for d in deltas {
+                                        highest_seq = highest_seq.max(d.branch_sequence);
+                                        let evt = WsEvent::CrdtUpdate {
+                                            branch_id,
+                                            client_op_id: d.client_op_id,
+                                            payload_hash: d.payload_hash,
+                                            update_bytes: d.update_bytes,
+                                            lock_proofs: vec![],
+                                        };
+                                        match build_direct_event_wire(
+                                            WsMessageType::CrdtUpdate,
+                                            msg_id,
+                                            d.branch_sequence,
+                                            &evt,
+                                        ) {
+                                            Ok(wire) => {
+                                                if send_direct_bytes(&direct_tx, wire).is_err()
+                                                {
+                                                    break 'conn;
+                                                }
+                                            }
+                                            Err(error) => {
+                                                tracing::warn!(
+                                                    %branch_id,
+                                                    branch_sequence = d.branch_sequence,
+                                                    error = %error,
+                                                    "failed to encode replay delta frame"
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if let Ok(locks) = list_active_node_locks(
+                                        &state.db, org_id, scene_id, branch_id, user_id,
+                                    )
+                                    .await
+                                    {
+                                        for lock in locks {
+                                            let evt = WsEvent::NodeLockAcquired {
                                                 branch_id,
-                                                node_uuid_path: lock.node_uuid_path,
+                                                node_uuid_path: lock.node_uuid_path.clone(),
                                                 holder_user_id: lock.holder_user_id,
                                                 holder_session_id: lock.holder_session_id,
-                                                acquire_request_id: lock.acquire_request_id,
+                                                acquire_request_id: Uuid::nil(),
                                                 fencing_token: lock.fencing_token,
                                                 expires_at_epoch_ms: lock
                                                     .expires_at
                                                     .timestamp_millis()
                                                     .max(0)
                                                     as u64,
-                                            },
-                                        )
-                                        .await;
-                                }
-                                Err(err) => {
-                                    send_ack(
-                                        &direct_tx,
-                                        &FrameAck {
-                                            acked_message_id: msg_id,
-                                            client_op_id: Some(req.acquire_request_id),
-                                            branch_sequence: 0,
-                                            accepted: false,
-                                            error_code: Some(err.code().to_string()),
-                                        },
-                                        frame.header.correlation_id,
-                                    );
-                                }
-                            }
-                        }
-                        _ => {
-                            send_ack(
-                                &direct_tx,
-                                &FrameAck {
-                                    acked_message_id: msg_id,
-                                    client_op_id: None,
-                                    branch_sequence: 0,
-                                    accepted: false,
-                                    error_code: Some("ERR_INVALID_LOCK_REQUEST".to_string()),
-                                },
-                                frame.header.correlation_id,
-                            );
-                        }
-                    }
-                }
-                WsMessageType::RenewNodeLock => {
-                    match serde_json::from_slice::<RenewNodeLockRequest>(&frame.payload) {
-                        Ok(req) if req.branch_id == branch_id => {
-                            match renew_node_lock(
-                                &state.db,
-                                org_id,
-                                scene_id,
-                                branch_id,
-                                &req.node_uuid_path,
-                                user_id,
-                                session_id,
-                                req.fencing_token,
-                            )
-                            .await
-                            {
-                                Ok(expires_at) => {
-                                    send_ack(
+                                            };
+                                            match build_direct_event_wire(
+                                                WsMessageType::NodeLockAcquired,
+                                                lock.fencing_token,
+                                                highest_seq,
+                                                &evt,
+                                            ) {
+                                                Ok(wire) => {
+                                                    if send_direct_bytes(&direct_tx, wire)
+                                                        .is_err()
+                                                    {
+                                                        break 'conn;
+                                                    }
+                                                }
+                                                Err(error) => {
+                                                    tracing::warn!(
+                                                        %branch_id,
+                                                        node = %lock.node_uuid_path,
+                                                        error = %error,
+                                                        "failed to encode active lock replay frame"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if send_ack(
                                         &direct_tx,
                                         &FrameAck {
                                             acked_message_id: msg_id,
                                             client_op_id: None,
-                                            branch_sequence: req.fencing_token,
+                                            branch_sequence: highest_seq,
                                             accepted: true,
                                             error_code: None,
+                                            fencing_token: None,
                                         },
                                         frame.header.correlation_id,
-                                    );
-                                    state
-                                        .ws_hub
-                                        .publish_durable_event(
-                                            branch_id,
-                                            WsMessageType::NodeLockRenewed,
-                                            req.fencing_token,
-                                            0,
-                                            &WsEvent::NodeLockRenewed {
-                                                branch_id,
-                                                node_uuid_path: req.node_uuid_path,
-                                                fencing_token: req.fencing_token,
-                                                expires_at_epoch_ms: expires_at
-                                                    .timestamp_millis()
-                                                    .max(0)
-                                                    as u64,
-                                            },
-                                        )
-                                        .await;
-                                }
-                                Err(err) => {
-                                    send_ack(
-                                        &direct_tx,
-                                        &FrameAck {
-                                            acked_message_id: msg_id,
-                                            client_op_id: None,
-                                            branch_sequence: 0,
-                                            accepted: false,
-                                            error_code: Some(err.code().to_string()),
-                                        },
-                                        frame.header.correlation_id,
-                                    );
-                                }
-                            }
-                        }
-                        _ => {
-                            send_ack(
-                                &direct_tx,
-                                &FrameAck {
-                                    acked_message_id: msg_id,
-                                    client_op_id: None,
-                                    branch_sequence: 0,
-                                    accepted: false,
-                                    error_code: Some("ERR_INVALID_LOCK_REQUEST".to_string()),
-                                },
-                                frame.header.correlation_id,
-                            );
-                        }
-                    }
-                }
-                WsMessageType::ReleaseNodeLock => {
-                    match serde_json::from_slice::<ReleaseNodeLockRequest>(&frame.payload) {
-                        Ok(req) if req.branch_id == branch_id => {
-                            match release_node_lock(
-                                &state.db,
-                                org_id,
-                                scene_id,
-                                branch_id,
-                                &req.node_uuid_path,
-                                user_id,
-                                session_id,
-                                req.fencing_token,
-                            )
-                            .await
-                            {
-                                Ok(()) => {
-                                    send_ack(
-                                        &direct_tx,
-                                        &FrameAck {
-                                            acked_message_id: msg_id,
-                                            client_op_id: None,
-                                            branch_sequence: req.fencing_token,
-                                            accepted: true,
-                                            error_code: None,
-                                        },
-                                        frame.header.correlation_id,
-                                    );
-                                    state
-                                        .ws_hub
-                                        .publish_durable_event(
-                                            branch_id,
-                                            WsMessageType::NodeLockReleased,
-                                            req.fencing_token,
-                                            0,
-                                            &WsEvent::NodeLockReleased {
-                                                branch_id,
-                                                node_uuid_path: req.node_uuid_path,
-                                                fencing_token: req.fencing_token,
-                                            },
-                                        )
-                                        .await;
-                                }
-                                Err(err) => {
-                                    send_ack(
-                                        &direct_tx,
-                                        &FrameAck {
-                                            acked_message_id: msg_id,
-                                            client_op_id: None,
-                                            branch_sequence: 0,
-                                            accepted: false,
-                                            error_code: Some(err.code().to_string()),
-                                        },
-                                        frame.header.correlation_id,
-                                    );
-                                }
-                            }
-                        }
-                        _ => {
-                            send_ack(
-                                &direct_tx,
-                                &FrameAck {
-                                    acked_message_id: msg_id,
-                                    client_op_id: None,
-                                    branch_sequence: 0,
-                                    accepted: false,
-                                    error_code: Some("ERR_INVALID_LOCK_REQUEST".to_string()),
-                                },
-                                frame.header.correlation_id,
-                            );
-                        }
-                    }
-                }
-                WsMessageType::ReplayFromSequence => {
-                    match serde_json::from_slice::<ReplayFromSequence>(&frame.payload) {
-                        Ok(req) if req.branch_id == branch_id => {
-                            let mut highest_seq = req.last_acked_branch_sequence;
-                            let mut replay_ok = true;
-
-                            // When starting from sequence 0, send full rehydrated room state first
-                            // if it fits inside the 256 KiB WS frame cap; otherwise advise REST snapshot bootstrap.
-                            if req.last_acked_branch_sequence == 0 {
-                                let full_state = room.encode_full_state_v1();
-                                if !full_state.is_empty() {
-                                    let sha = hex::encode(Sha256::digest(&full_state));
-                                    let evt = WsEvent::CrdtUpdate {
-                                        branch_id,
-                                        client_op_id: Uuid::nil(),
-                                        payload_hash: sha,
-                                        update_bytes: full_state,
-                                        lock_proofs: vec![],
-                                    };
-                                    if send_direct_event(
-                                        &direct_tx,
-                                        WsMessageType::CrdtUpdate,
-                                        msg_id,
-                                        0,
-                                        &evt,
                                     )
                                     .is_err()
                                     {
-                                        replay_ok = false;
-                                        send_ack(
-                                            &direct_tx,
-                                            &FrameAck {
-                                                acked_message_id: msg_id,
-                                                client_op_id: None,
-                                                branch_sequence: 0,
-                                                accepted: false,
-                                                error_code: Some("ERR_SNAPSHOT_TOO_LARGE_USE_REST".to_string()),
-                                            },
-                                            frame.header.correlation_id,
-                                        );
+                                        break 'conn;
                                     }
                                 }
-                            }
-
-                            if replay_ok {
-                                match state
-                                    .ws_hub
-                                    .replay_from_sequence(&state.db, org_id, scene_id, user_id, &req)
-                                    .await
-                                {
-                                    Ok(deltas) => {
-                                        for d in deltas {
-                                            highest_seq = highest_seq.max(d.branch_sequence);
-                                            let evt = WsEvent::CrdtUpdate {
-                                                branch_id,
-                                                client_op_id: d.client_op_id,
-                                                payload_hash: d.payload_hash,
-                                                update_bytes: d.update_bytes,
-                                                lock_proofs: vec![],
-                                            };
-                                            let _ = send_direct_event(
-                                                &direct_tx,
-                                                WsMessageType::CrdtUpdate,
-                                                msg_id,
-                                                d.branch_sequence,
-                                                &evt,
-                                            );
-                                        }
-                                        if let Ok(locks) = list_active_node_locks(
-                                            &state.db, org_id, scene_id, branch_id, user_id,
-                                        )
-                                        .await
-                                        {
-                                            for lock in locks {
-                                                let evt = WsEvent::NodeLockAcquired {
-                                                    branch_id,
-                                                    node_uuid_path: lock.node_uuid_path,
-                                                    holder_user_id: lock.holder_user_id,
-                                                    holder_session_id: lock.holder_session_id,
-                                                    acquire_request_id: Uuid::nil(),
-                                                    fencing_token: lock.fencing_token,
-                                                    expires_at_epoch_ms: lock
-                                                        .expires_at
-                                                        .timestamp_millis()
-                                                        .max(0)
-                                                        as u64,
-                                                };
-                                                let _ = send_direct_event(
-                                                    &direct_tx,
-                                                    WsMessageType::NodeLockAcquired,
-                                                    lock.fencing_token,
-                                                    highest_seq,
-                                                    &evt,
-                                                );
-                                            }
-                                        }
-                                        send_ack(
-                                            &direct_tx,
-                                            &FrameAck {
-                                                acked_message_id: msg_id,
-                                                client_op_id: None,
-                                                branch_sequence: highest_seq,
-                                                accepted: true,
-                                                error_code: None,
-                                            },
-                                            frame.header.correlation_id,
-                                        );
-                                    }
-                                    Err(err) => {
-                                        send_ack(
-                                            &direct_tx,
-                                            &FrameAck {
-                                                acked_message_id: msg_id,
-                                                client_op_id: None,
-                                                branch_sequence: 0,
-                                                accepted: false,
-                                                error_code: Some(err.code().to_string()),
-                                            },
-                                            frame.header.correlation_id,
-                                        );
+                                Err(err) => {
+                                    if send_ack(
+                                        &direct_tx,
+                                        &error_ack(msg_id, None, err.code()),
+                                        frame.header.correlation_id,
+                                    )
+                                    .is_err()
+                                    {
+                                        break 'conn;
                                     }
                                 }
                             }
                         }
-                        _ => {
-                            send_ack(
-                                &direct_tx,
-                                &FrameAck {
-                                    acked_message_id: msg_id,
-                                    client_op_id: None,
-                                    branch_sequence: 0,
-                                    accepted: false,
-                                    error_code: Some("ERR_INVALID_REPLAY_REQUEST".to_string()),
-                                },
-                                frame.header.correlation_id,
-                            );
+                    }
+                    _ => {
+                        if send_ack(
+                            &direct_tx,
+                            &error_ack(msg_id, None, "ERR_INVALID_REPLAY_REQUEST"),
+                            frame.header.correlation_id,
+                        )
+                        .is_err()
+                        {
+                            break 'conn;
                         }
                     }
                 }
-                _ => {}
             }
+            _ => {}
         }
     }
 
@@ -1305,4 +2773,385 @@ async fn handle_ws_connection(
         .await;
 
     send_task.abort();
+    room.mark_subscriber_left();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use shared_protocol::rest::Vec3;
+    use yrs::{GetString, MapPrelim, StateVector, Text};
+
+    fn clone_doc(base: &Doc) -> Doc {
+        let state = base
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let doc = Doc::new();
+        {
+            let upd = Update::decode_v1(&state).unwrap();
+            let mut txn = doc.transact_mut();
+            txn.apply_update(upd).unwrap();
+        }
+        doc
+    }
+
+    fn delta_since(base: &Doc, next: &Doc) -> Vec<u8> {
+        let sv = base.transact().state_vector();
+        next.transact().encode_state_as_update_v1(&sv)
+    }
+
+    fn build_scene_doc() -> Doc {
+        let doc = Doc::new();
+        let root = doc.get_or_insert_map("scene");
+        {
+            let mut txn = doc.transact_mut();
+            let nodes = root.insert(&mut txn, "nodes", MapPrelim::default());
+            let n1 = nodes.insert(&mut txn, "node-a", MapPrelim::default());
+            n1.insert(&mut txn, "name", "A");
+            let n2 = nodes.insert(&mut txn, "node-b", MapPrelim::default());
+            n2.insert(&mut txn, "name", "B");
+            root.insert(&mut txn, "active_asset_version_id", Any::Null);
+        }
+        doc
+    }
+
+    #[test]
+    fn extract_touched_node_paths_detects_added_modified_deleted_and_ignores_non_node_edits() {
+        let base = build_scene_doc();
+
+        // Modify node-a
+        let modified = clone_doc(&base);
+        {
+            let root = modified.get_or_insert_map("scene");
+            let mut txn = modified.transact_mut();
+            let Out::YMap(nodes) = root.get(&txn, "nodes").unwrap() else {
+                panic!("scene.nodes must be a map");
+            };
+            let Out::YMap(node_a) = nodes.get(&txn, "node-a").unwrap() else {
+                panic!("node-a must be a map");
+            };
+            node_a.insert(&mut txn, "name", "A-tweaked");
+        }
+        let delta = delta_since(&base, &modified);
+        let touched = extract_touched_node_paths(&base, &delta).unwrap();
+        assert_eq!(
+            touched.into_iter().collect::<Vec<_>>(),
+            vec!["node-a".to_string()]
+        );
+
+        // Add node-c
+        let added = clone_doc(&base);
+        {
+            let root = added.get_or_insert_map("scene");
+            let mut txn = added.transact_mut();
+            let Out::YMap(nodes) = root.get(&txn, "nodes").unwrap() else {
+                panic!("scene.nodes must be a map");
+            };
+            let n3 = nodes.insert(&mut txn, "node-c", MapPrelim::default());
+            n3.insert(&mut txn, "name", "C");
+        }
+        let delta = delta_since(&base, &added);
+        let touched = extract_touched_node_paths(&base, &delta).unwrap();
+        assert_eq!(
+            touched.into_iter().collect::<Vec<_>>(),
+            vec!["node-c".to_string()]
+        );
+
+        // Delete node-b
+        let deleted = clone_doc(&base);
+        {
+            let root = deleted.get_or_insert_map("scene");
+            let mut txn = deleted.transact_mut();
+            let Out::YMap(nodes) = root.get(&txn, "nodes").unwrap() else {
+                panic!("scene.nodes must be a map");
+            };
+            nodes.remove(&mut txn, "node-b");
+        }
+        let delta = delta_since(&base, &deleted);
+        let touched = extract_touched_node_paths(&base, &delta).unwrap();
+        assert_eq!(
+            touched.into_iter().collect::<Vec<_>>(),
+            vec!["node-b".to_string()]
+        );
+
+        // Non-node edit (environment / active asset version) leaves touched set empty
+        let env_edit = clone_doc(&base);
+        {
+            let root = env_edit.get_or_insert_map("scene");
+            let mut txn = env_edit.transact_mut();
+            root.insert(&mut txn, "active_asset_version_id", "asset-version-1");
+            let env = root.insert(&mut txn, "environment", MapPrelim::default());
+            env.insert(&mut txn, "preset", "studio");
+        }
+        let delta = delta_since(&base, &env_edit);
+        let touched = extract_touched_node_paths(&base, &delta).unwrap();
+        assert!(touched.is_empty());
+    }
+
+    #[test]
+    fn branch_room_epoch_reload_replaces_doc_and_advances_sequence_and_epoch() {
+        let room = BranchRoom::new();
+        let initial_epoch = room.epoch();
+
+        let doc1 = Doc::new();
+        {
+            let txt = doc1.get_or_insert_text("scene_log");
+            let mut txn = doc1.transact_mut();
+            txt.insert(&mut txn, 0, "first");
+        }
+        let bytes1 = doc1
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        room.replace_doc_from_update(&bytes1, 3).unwrap();
+
+        assert_eq!(room.applied_sequence(), 3);
+        assert_eq!(room.epoch(), initial_epoch + 1);
+        {
+            let state = room.doc.read().unwrap();
+            let txt = state.doc.get_or_insert_text("scene_log");
+            assert_eq!(txt.get_string(&state.doc.transact()), "first");
+        }
+
+        let doc2 = Doc::new();
+        {
+            let txt = doc2.get_or_insert_text("scene_log");
+            let mut txn = doc2.transact_mut();
+            txt.insert(&mut txn, 0, "second");
+        }
+        let bytes2 = doc2
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        room.replace_doc_from_update(&bytes2, 9).unwrap();
+
+        assert_eq!(room.applied_sequence(), 9);
+        assert_eq!(room.epoch(), initial_epoch + 2);
+        {
+            let state = room.doc.read().unwrap();
+            let txt = state.doc.get_or_insert_text("scene_log");
+            assert_eq!(txt.get_string(&state.doc.transact()), "second");
+        }
+    }
+
+    #[test]
+    fn remote_crdt_update_frame_is_applied_to_branch_room_doc() {
+        let room = BranchRoom::new();
+        let branch_id = Uuid::new_v4();
+
+        let doc = Doc::new();
+        {
+            let txt = doc.get_or_insert_text("scene_log");
+            let mut txn = doc.transact_mut();
+            txt.insert(&mut txn, 0, "from-peer");
+        }
+        let update_bytes = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let payload_hash = hex::encode(Sha256::digest(&update_bytes));
+        let event = WsEvent::CrdtUpdate {
+            branch_id,
+            client_op_id: Uuid::new_v4(),
+            payload_hash,
+            update_bytes,
+            lock_proofs: vec![],
+        };
+        let payload = serde_json::to_vec(&event).unwrap();
+        let frame =
+            WsFrame::new_reliable(WsMessageType::CrdtUpdate, 7, 0, 4, payload, false).unwrap();
+
+        handle_remote_pubsub_frame(&room, branch_id, &frame).unwrap();
+        assert_eq!(room.applied_sequence(), 4);
+        {
+            let state = room.doc.read().unwrap();
+            let txt = state.doc.get_or_insert_text("scene_log");
+            assert_eq!(txt.get_string(&state.doc.transact()), "from-peer");
+        }
+    }
+
+    #[test]
+    fn remote_pubsub_route_rejects_undecodable_payloads() {
+        let room = BranchRoom::new();
+        let branch_id = Uuid::new_v4();
+        let self_id = Uuid::new_v4();
+        let other_id = Uuid::new_v4();
+
+        // Raw garbage is rejected by decode_frame before forwarding.
+        assert!(route_pubsub_payload(&room, branch_id, self_id, b"not-a-frame").is_err());
+
+        // Self-originated envelope is dropped silently.
+        let raw = wrap_pubsub_envelope(self_id, b"anything");
+        assert!(route_pubsub_payload(&room, branch_id, self_id, &raw)
+            .unwrap()
+            .is_none());
+
+        // A valid frame wrapped by another instance is decoded and returned for forwarding.
+        let doc = Doc::new();
+        {
+            let txt = doc.get_or_insert_text("scene_log");
+            let mut txn = doc.transact_mut();
+            txt.insert(&mut txn, 0, "peer-2");
+        }
+        let update_bytes = doc
+            .transact()
+            .encode_state_as_update_v1(&StateVector::default());
+        let event = WsEvent::CrdtUpdate {
+            branch_id,
+            client_op_id: Uuid::new_v4(),
+            payload_hash: hex::encode(Sha256::digest(&update_bytes)),
+            update_bytes,
+            lock_proofs: vec![],
+        };
+        let frame = WsFrame::new_reliable(
+            WsMessageType::CrdtUpdate,
+            1,
+            0,
+            2,
+            serde_json::to_vec(&event).unwrap(),
+            false,
+        )
+        .unwrap();
+        let wire = encode_frame(&frame).unwrap();
+        let raw = wrap_pubsub_envelope(other_id, &wire);
+        let forwarded = route_pubsub_payload(&room, branch_id, self_id, &raw)
+            .unwrap()
+            .expect("valid remote frame must be forwarded");
+        assert_eq!(forwarded, wire);
+        assert_eq!(room.applied_sequence(), 2);
+    }
+
+    #[test]
+    fn ephemeral_cursor_validation_rejects_oversize_and_non_cursor_and_overwrites_identity() {
+        let branch_id = Uuid::new_v4();
+        let auth_user = Uuid::new_v4();
+        let auth_session = Uuid::new_v4();
+        let spoof_user = Uuid::new_v4();
+        let spoof_session = Uuid::new_v4();
+
+        let valid_event = WsEvent::CursorMovement {
+            branch_id,
+            user_id: spoof_user,
+            session_id: spoof_session,
+            position: Vec3 {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+            target: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        };
+        let valid_frame = WsFrame::new_ephemeral(
+            WsMessageType::CursorMovement,
+            1,
+            0,
+            serde_json::to_vec(&valid_event).unwrap(),
+        )
+        .unwrap();
+        let sanitized = WsHub::validate_ephemeral_cursor_frame(
+            branch_id, auth_user, auth_session, &valid_frame,
+        )
+        .unwrap();
+        let sanitized_event: WsEvent = serde_json::from_slice(&sanitized.payload).unwrap();
+        match sanitized_event {
+            WsEvent::CursorMovement {
+                user_id,
+                session_id,
+                ..
+            } => {
+                assert_eq!(user_id, auth_user);
+                assert_eq!(session_id, auth_session);
+            }
+            _ => panic!("expected CursorMovement"),
+        }
+
+        // Oversized (> 2 KiB) payload is rejected.
+        let oversize = WsFrame::new_ephemeral(
+            WsMessageType::CursorMovement,
+            2,
+            0,
+            vec![b' '; MAX_EPHEMERAL_CURSOR_PAYLOAD_BYTES + 1],
+        )
+        .unwrap();
+        let err = WsHub::validate_ephemeral_cursor_frame(
+            branch_id, auth_user, auth_session, &oversize,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "ERR_EPHEMERAL_PAYLOAD_TOO_LARGE");
+
+        // Non-CursorMovement JSON is rejected.
+        let user_joined = WsEvent::UserJoined {
+            branch_id,
+            user_id: spoof_user,
+            session_id: spoof_session,
+            display_name: "spoof".into(),
+        };
+        let non_cursor = WsFrame::new_ephemeral(
+            WsMessageType::CursorMovement,
+            3,
+            0,
+            serde_json::to_vec(&user_joined).unwrap(),
+        )
+        .unwrap();
+        let err = WsHub::validate_ephemeral_cursor_frame(
+            branch_id, auth_user, auth_session, &non_cursor,
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "ERR_INVALID_CURSOR_EVENT");
+
+        // Wrong branch_id is rejected.
+        let wrong_branch_event = WsEvent::CursorMovement {
+            branch_id: Uuid::new_v4(),
+            user_id: auth_user,
+            session_id: auth_session,
+            position: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            target: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        };
+        let wrong_branch = WsFrame::new_ephemeral(
+            WsMessageType::CursorMovement,
+            4,
+            0,
+            serde_json::to_vec(&wrong_branch_event).unwrap(),
+        )
+        .unwrap();
+        assert!(WsHub::validate_ephemeral_cursor_frame(
+            branch_id, auth_user, auth_session, &wrong_branch,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn replay_rejects_sequence_above_i64_max() {
+        assert_eq!(
+            replay_cursor_to_i64(0).unwrap(),
+            0
+        );
+        assert_eq!(
+            replay_cursor_to_i64(i64::MAX as u64).unwrap(),
+            i64::MAX
+        );
+        let err = replay_cursor_to_i64(i64::MAX as u64 + 1).unwrap_err();
+        assert_eq!(err.code(), "ERR_INVALID_REPLAY_REQUEST");
+        let err = replay_cursor_to_i64(u64::MAX).unwrap_err();
+        assert_eq!(err.code(), "ERR_INVALID_REPLAY_REQUEST");
+    }
+
+    #[test]
+    fn cursor_rate_limiter_caps_frames_per_second() {
+        let mut limiter = CursorRateLimiter::new(60);
+        let now = Instant::now();
+        for _ in 0..60 {
+            assert!(limiter.allow(now));
+        }
+        assert!(!limiter.allow(now));
+        assert!(limiter.allow(now + Duration::from_secs(1)));
+    }
 }

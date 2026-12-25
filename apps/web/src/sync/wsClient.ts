@@ -51,6 +51,52 @@ export interface ReconciliationResult {
   newAckCursor: number;
 }
 
+export type SentFrameKind = "CrdtUpdate" | "Lock" | "Replay";
+
+export interface SentFrameInfo {
+  kind: SentFrameKind;
+  clientOpId?: string;
+}
+
+const TERMINAL_REJECTION_CODES: Record<
+  string,
+  { status: "ROLLED_BACK" | "PAYLOAD_MISMATCH"; reason: string }
+> = {
+  ERR_STALE_FENCING_TOKEN: {
+    status: "ROLLED_BACK",
+    reason: "Node lock expired or acquired by another collaborator during offline window",
+  },
+  ERR_IDEMPOTENCY_PAYLOAD_MISMATCH: {
+    status: "PAYLOAD_MISMATCH",
+    reason: "Server rejected reused client_op_id with differing payload_hash (HTTP 409)",
+  },
+  ERR_PAYLOAD_HASH_MISMATCH: {
+    status: "PAYLOAD_MISMATCH",
+    reason: "Declared SHA-256 payload_hash did not match uploaded CRDT update bytes",
+  },
+  ERR_INVALID_YRS_UPDATE: {
+    status: "ROLLED_BACK",
+    reason: "Server rejected malformed Yrs v1 CRDT update bytes",
+  },
+  ERR_BRANCH_RELEASE_LOCKED: {
+    status: "ROLLED_BACK",
+    reason: "Branch is release-locked; CRDT writes are forbidden by server",
+  },
+  ERR_INVALID_CRDT_EVENT: {
+    status: "ROLLED_BACK",
+    reason: "Server rejected invalid CRDT event envelope",
+  },
+  ERR_FORBIDDEN_READ_ONLY: {
+    status: "ROLLED_BACK",
+    reason: "Session has read-only access; CRDT writes are forbidden by server",
+  },
+};
+
+/** Root-level scene paths (e.g. `scene/environment`) are not backed by node locks. */
+export function isRootSceneKeyPath(nodeUuidPath: string): boolean {
+  return nodeUuidPath === "scene" || nodeUuidPath.startsWith("scene/");
+}
+
 const textEncoder = new TextEncoder();
 
 /**
@@ -59,17 +105,35 @@ const textEncoder = new TextEncoder();
  */
 export class TesseraSyncEngine {
   readonly db: OfflineSyncDb;
+  /** Frames awaiting a `FrameAck`, keyed by stringified `message_id` (`AUDIT-P1-17`). */
+  readonly sentFrames = new Map<string, SentFrameInfo>();
   private nextMessageId = 1n;
   private lastCursorEmitMs = 0;
+  private ackQueue: Promise<void> = Promise.resolve();
 
   constructor(db = new OfflineSyncDb()) {
     this.db = db;
   }
 
-  private allocMessageId(): bigint {
+  /** Single monotonic `message_id` allocator shared by engine and live WS client (`SA7-11`). */
+  allocMessageId(): bigint {
     const id = this.nextMessageId;
     this.nextMessageId += 1n;
     return id;
+  }
+
+  trackSentFrame(messageId: bigint | number, info: SentFrameInfo): string {
+    const key = String(messageId);
+    this.sentFrames.set(key, info);
+    if (this.sentFrames.size > 4096) {
+      const oldest = this.sentFrames.keys().next().value;
+      if (oldest !== undefined) this.sentFrames.delete(oldest);
+    }
+    return key;
+  }
+
+  getSentFrame(messageId: bigint | number): SentFrameInfo | undefined {
+    return this.sentFrames.get(String(messageId));
   }
 
   /**
@@ -87,15 +151,17 @@ export class TesseraSyncEngine {
       local_state_vector: uint8ToBase64(stateVector),
       last_acked_branch_sequence: ackCursor,
     };
-
-    return encodeBinaryFrame({
+    const messageId = this.allocMessageId();
+    const frame = encodeBinaryFrame({
       flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
       messageType: "ReplayFromSequence",
-      messageId: this.allocMessageId(),
+      messageId,
       correlationId: 0n,
       branchSequence: BigInt(ackCursor),
       payload: textEncoder.encode(JSON.stringify(payloadObj)),
     });
+    this.trackSentFrame(messageId, { kind: "Replay" });
+    return frame;
   }
 
   /**
@@ -138,8 +204,23 @@ export class TesseraSyncEngine {
 
   /**
    * Builds a durable `RELIABLE | ACK_REQUIRED` binary frame for a queued offline CRDT op.
+   * Root-level edits and lock-less ops transmit empty `lock_proofs` (never fabricated token 0).
    */
   buildDurableOpFrame(op: PendingOperationRecord): Uint8Array {
+    const lockProofs: NodeLockProof[] =
+      op.lock_proofs && op.lock_proofs.length > 0
+        ? op.lock_proofs.map((p) => ({
+            node_uuid_path: p.node_uuid_path,
+            fencing_token: p.fencing_token,
+          }))
+        : op.last_known_fencing_token > 0 && !isRootSceneKeyPath(op.node_uuid_path)
+          ? [
+              {
+                node_uuid_path: op.node_uuid_path,
+                fencing_token: op.last_known_fencing_token,
+              },
+            ]
+          : [];
     const evt: WsEvent = {
       event: "CrdtUpdate",
       data: {
@@ -147,32 +228,39 @@ export class TesseraSyncEngine {
         client_op_id: op.client_op_id,
         payload_hash: op.payload_hash,
         update_bytes: uint8ToBase64(op.update_bytes),
-        lock_proofs: [
-          {
-            node_uuid_path: op.node_uuid_path,
-            fencing_token: op.last_known_fencing_token,
-          },
-        ],
+        lock_proofs: lockProofs,
       },
     };
-    return encodeBinaryFrame({
+    const messageId = this.allocMessageId();
+    const frame = encodeBinaryFrame({
       flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
       messageType: "CrdtUpdate",
-      messageId: this.allocMessageId(),
+      messageId,
       correlationId: 0n,
       branchSequence: 0n,
       payload: textEncoder.encode(JSON.stringify(evt)),
     });
+    this.trackSentFrame(messageId, { kind: "CrdtUpdate", clientOpId: op.client_op_id });
+    return frame;
   }
 
   /**
-   * Reconciles server ACKs after reconnect flush:
-   * - Accepted ops are removed from `pending_operations_queue` and advance `server_ack_cursor`.
-   * - `ERR_STALE_FENCING_TOKEN` triggers **selective rollback** ONLY on that specific node/op,
-   *   preserving all other valid edits in IndexedDB.
-   * - `ERR_IDEMPOTENCY_PAYLOAD_MISMATCH` marks the op as conflicted without retrying.
+   * Serializes ACK reconciliation through a promise queue so concurrent frames
+   * never race read-modify-write updates to IndexedDB (`SA7-12`).
    */
-  async reconcileServerAcks(
+  reconcileServerAcks(
+    branchId: string,
+    acks: FrameAck[]
+  ): Promise<ReconciliationResult> {
+    const run = this.ackQueue.then(() => this.reconcileServerAcksNow(branchId, acks));
+    this.ackQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private async reconcileServerAcksNow(
     branchId: string,
     acks: FrameAck[]
   ): Promise<ReconciliationResult> {
@@ -180,38 +268,54 @@ export class TesseraSyncEngine {
     const rolledBack: SelectiveRollbackNotice[] = [];
 
     for (const ack of acks) {
-      if (!ack.client_op_id) continue;
+      const key = String(ack.acked_message_id);
+      const tracked = this.sentFrames.get(key);
+      this.sentFrames.delete(key);
+
+      // Correlate by tracked frame kind; fall back to ACK shape for direct engine calls.
+      const kind: SentFrameKind =
+        tracked?.kind ??
+        (ack.client_op_id
+          ? "CrdtUpdate"
+          : typeof ack.fencing_token === "number"
+            ? "Lock"
+            : "Replay");
+      const clientOpId = ack.client_op_id ?? tracked?.clientOpId ?? null;
 
       if (ack.accepted) {
-        await this.db.removePendingOp(ack.client_op_id);
-        await this.db.updateServerAckCursor(branchId, ack.branch_sequence);
-        ackedCount += 1;
-      } else if (ack.error_code === "ERR_STALE_FENCING_TOKEN") {
-        const updated = await this.db.markPendingOpRolledBack(
-          ack.client_op_id,
-          "ROLLED_BACK",
-          "Node lock expired or acquired by another collaborator during offline window"
-        );
-        rolledBack.push({
-          clientOpId: ack.client_op_id,
-          nodeUuidPath: updated?.node_uuid_path ?? "unknown_node",
-          errorCode: "ERR_STALE_FENCING_TOKEN",
-          message: `Selective rollback applied to '${updated?.node_uuid_path ?? ack.client_op_id}' (stale fencing token).`,
-          occurredAtMs: Date.now(),
-        });
-      } else if (ack.error_code === "ERR_IDEMPOTENCY_PAYLOAD_MISMATCH") {
-        const updated = await this.db.markPendingOpRolledBack(
-          ack.client_op_id,
-          "PAYLOAD_MISMATCH",
-          "Server rejected reused client_op_id with differing payload_hash (HTTP 409)"
-        );
-        rolledBack.push({
-          clientOpId: ack.client_op_id,
-          nodeUuidPath: updated?.node_uuid_path ?? "unknown_node",
-          errorCode: "ERR_IDEMPOTENCY_PAYLOAD_MISMATCH",
-          message: `Idempotency payload mismatch on op ${ack.client_op_id}.`,
-          occurredAtMs: Date.now(),
-        });
+        // Lock ACKs never own pending CRDT ops or advance the branch sequence cursor.
+        if (kind !== "Lock" && clientOpId) {
+          await this.db.removePendingOp(clientOpId);
+          ackedCount += 1;
+        }
+        if ((kind === "CrdtUpdate" || kind === "Replay") && ack.branch_sequence > 0) {
+          await this.db.updateServerAckCursor(branchId, ack.branch_sequence);
+        }
+        continue;
+      }
+
+      const terminal = ack.error_code ? TERMINAL_REJECTION_CODES[ack.error_code] : undefined;
+      if (!terminal || !clientOpId) continue;
+
+      const updated = await this.db.markPendingOpRolledBack(
+        clientOpId,
+        terminal.status,
+        `${terminal.reason} [${ack.error_code}]`
+      );
+      rolledBack.push({
+        clientOpId,
+        nodeUuidPath: updated?.node_uuid_path ?? "unknown_node",
+        errorCode: ack.error_code!,
+        message: `Selective rollback applied to '${updated?.node_uuid_path ?? clientOpId}' (${ack.error_code}).`,
+        occurredAtMs: Date.now(),
+      });
+    }
+
+    if (rolledBack.length > 0) {
+      try {
+        await this.db.pruneTerminalOps(branchId);
+      } catch {
+        // Bounded tombstone pruning is best-effort; reconciliation result stands.
       }
     }
 
@@ -225,7 +329,12 @@ export type LiveWsConnectionState = "DISCONNECTED" | "CONNECTING" | "CONNECTED" 
 export interface LiveWsHandlers {
   onStateChange?: (state: LiveWsConnectionState) => void;
   onEvent?: (event: WsEvent, frame: BinaryWsFrame) => void;
-  onAck?: (ack: FrameAck, frame: BinaryWsFrame) => void;
+  onAck?: (
+    ack: FrameAck,
+    frame: BinaryWsFrame,
+    kind?: SentFrameKind,
+    lockNodeUuidPath?: string
+  ) => void;
   onSnapshotBootstrap?: (snapshot: BranchSnapshotResponse) => void;
   onSelectiveRollback?: (notices: SelectiveRollbackNotice[]) => void;
   onReconnected?: () => void;
@@ -248,14 +357,16 @@ export class LiveBranchWsClient {
   private socket: WebSocket | null = null;
   private branchId: string | null = null;
   private state: LiveWsConnectionState = "DISCONNECTED";
-  private nextMsgId = 100n;
   private handlers: LiveWsHandlers;
   private readonly heldLocks = new Map<string, number>();
+  private readonly sentLockNodes = new Map<string, string>();
   private lockHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private reconnectAttempt = 0;
   private intentionalDisconnect = false;
   private hasConnectedOnce = false;
+  /** Monotonic generation guard for ticket awaits / dual-socket prevention (`SA7-02`). */
+  private generation = 0;
 
   constructor(handlers: LiveWsHandlers = {}, engine = new TesseraSyncEngine()) {
     this.handlers = handlers;
@@ -335,9 +446,7 @@ export class LiveBranchWsClient {
   }
 
   private allocId(): bigint {
-    const id = this.nextMsgId;
-    this.nextMsgId += 1n;
-    return id;
+    return this.engine.allocMessageId();
   }
 
   /** Fetches the full rehydrated Yrs state + active node locks via REST bootstrap endpoint. */
@@ -365,6 +474,7 @@ export class LiveBranchWsClient {
 
   private async openSocket(branchId: string): Promise<boolean> {
     this.clearReconnectTimer();
+    const gen = ++this.generation;
     this.setState("CONNECTING");
 
     let ticket: string;
@@ -372,11 +482,21 @@ export class LiveBranchWsClient {
       const res = await apiClient.issueWsTicket({ branch_id: branchId });
       ticket = res.ticket;
     } catch (err) {
+      // Stale connect attempts must never mutate state or schedule reconnects.
+      if (gen !== this.generation || this.intentionalDisconnect) {
+        return false;
+      }
       this.setState("ERROR");
       this.handlers.onError?.(
         err instanceof Error ? err.message : "Failed to issue one-time WS ticket"
       );
       this.scheduleReconnect();
+      return false;
+    }
+
+    // Guard the ticket-await race (`AUDIT-P1-27` / `SA7-02`): if a newer connect or
+    // disconnect happened while awaiting the single-use ticket, abandon it.
+    if (gen !== this.generation || this.intentionalDisconnect || this.branchId !== branchId) {
       return false;
     }
 
@@ -386,42 +506,64 @@ export class LiveBranchWsClient {
       ws.binaryType = "arraybuffer";
       this.socket = ws;
       let settled = false;
+      const settle = (value: boolean) => {
+        if (settled) return;
+        settled = true;
+        resolve(value);
+      };
 
       ws.onopen = () => {
+        if (gen !== this.generation || this.socket !== ws) {
+          settle(false);
+          try {
+            ws.close();
+          } catch {
+            // ignore stale close errors
+          }
+          return;
+        }
         const wasReconnect = this.hasConnectedOnce;
         this.hasConnectedOnce = true;
         this.reconnectAttempt = 0;
         this.setState("CONNECTED");
-        if (!settled) {
-          settled = true;
-          resolve(true);
-        }
+        settle(true);
         if (wasReconnect) {
           this.handlers.onReconnected?.();
         }
-        void this.sendReplayAndFlushPending(ws, branchId);
+        void this.sendReplayAndFlushPending(ws, branchId, gen);
       };
 
       ws.onmessage = (ev: MessageEvent) => {
+        if (gen !== this.generation || this.socket !== ws) return;
         if (!(ev.data instanceof ArrayBuffer)) return;
         try {
           const decoded = decodeBinaryFrame(new Uint8Array(ev.data));
           const jsonText = textDecoder.decode(decoded.payload);
           if (decoded.messageType === "FrameAck") {
             const ack = JSON.parse(jsonText) as FrameAck;
-            this.handlers.onAck?.(ack, decoded);
+            const sentInfo = this.engine.getSentFrame(ack.acked_message_id);
+            const lockNodeKey = String(ack.acked_message_id);
+            const lockNode = this.sentLockNodes.get(lockNodeKey);
+            if (lockNode) this.sentLockNodes.delete(lockNodeKey);
+            this.handlers.onAck?.(ack, decoded, sentInfo?.kind, lockNode);
             if (!ack.accepted && ack.error_code === "ERR_SNAPSHOT_TOO_LARGE_USE_REST") {
               void this.bootstrapFromRestSnapshot(branchId);
             } else {
               void this.engine
                 .reconcileServerAcks(branchId, [ack])
                 .then((res) => {
+                  if (gen !== this.generation || this.socket !== ws) return;
                   if (res.rolledBack.length > 0) {
                     this.handlers.onSelectiveRollback?.(res.rolledBack);
                   }
                 })
-                .catch(() => {
-                  // IndexedDB unavailable in restricted environments
+                .catch((err) => {
+                  if (gen !== this.generation || this.socket !== ws) return;
+                  this.handlers.onError?.(
+                    err instanceof Error
+                      ? err.message
+                      : "Failed to reconcile server ACK in IndexedDB"
+                  );
                 });
             }
           } else {
@@ -436,58 +578,72 @@ export class LiveBranchWsClient {
       };
 
       ws.onerror = () => {
+        if (gen !== this.generation || this.socket !== ws) return;
         this.setState("ERROR");
-        if (!settled) {
-          settled = true;
-          resolve(false);
-        }
+        settle(false);
       };
 
       ws.onclose = () => {
+        if (gen !== this.generation) {
+          settle(false);
+          return;
+        }
         if (this.socket === ws) {
           this.socket = null;
+          this.sentLockNodes.clear();
           this.setState("DISCONNECTED");
           if (!this.intentionalDisconnect) {
             this.scheduleReconnect();
           }
         }
-        if (!settled) {
-          settled = true;
-          resolve(false);
-        }
+        settle(false);
       };
     });
   }
 
-  private async sendReplayAndFlushPending(ws: WebSocket, branchId: string): Promise<void> {
+  private async sendReplayAndFlushPending(
+    ws: WebSocket,
+    branchId: string,
+    gen: number
+  ): Promise<void> {
     try {
+      if (gen !== this.generation || this.socket !== ws) return;
       const handshake = await this.engine.buildReplayHandshakeFrame(branchId);
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(handshake);
+      if (gen !== this.generation || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
+        return;
       }
+      ws.send(handshake);
       const pendingOps = await this.engine.db.listPendingOps(branchId);
       for (const op of pendingOps) {
         if (op.status !== "PENDING") continue;
-        if (ws.readyState !== WebSocket.OPEN) break;
+        if (gen !== this.generation || this.socket !== ws || ws.readyState !== WebSocket.OPEN) {
+          break;
+        }
         ws.send(this.engine.buildDurableOpFrame(op));
       }
-    } catch {
-      // Non-fatal if IndexedDB unavailable in restricted context
+    } catch (err) {
+      if (gen !== this.generation || this.socket !== ws) return;
+      this.handlers.onError?.(
+        err instanceof Error ? err.message : "Failed to replay pending ops on reconnect"
+      );
     }
   }
 
   disconnect(): void {
     this.intentionalDisconnect = true;
+    this.generation += 1;
     this.clearReconnectTimer();
     this.stopLockHeartbeatLoop();
     this.heldLocks.clear();
+    this.sentLockNodes.clear();
     if (this.socket) {
+      const active = this.socket;
+      this.socket = null;
       try {
-        this.socket.close();
+        active.close();
       } catch {
         // ignore close errors
       }
-      this.socket = null;
     }
     this.branchId = null;
     this.setState("DISCONNECTED");
@@ -506,33 +662,44 @@ export class LiveBranchWsClient {
       node_uuid_path: nodeUuidPath,
       acquire_request_id: acquireRequestId,
     };
+    const messageId = this.allocId();
     const frame = encodeBinaryFrame({
       flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
       messageType: "AcquireNodeLock",
-      messageId: this.allocId(),
+      messageId,
       correlationId: 0n,
       branchSequence: 0n,
       payload: textEncoder.encode(JSON.stringify(req)),
     });
-    return this.sendRaw(frame);
+    const sent = this.sendRaw(frame);
+    if (sent) {
+      this.engine.trackSentFrame(messageId, { kind: "Lock" });
+      this.sentLockNodes.set(String(messageId), nodeUuidPath);
+    }
+    return sent;
   }
 
-  sendRenewNodeLock(nodeUuidPath: string, fencingToken: number): boolean {
+  private sendRenewNodeLock(nodeUuidPath: string, fencingToken: number): boolean {
     if (!this.branchId) return false;
     const req: RenewNodeLockRequest = {
       branch_id: this.branchId,
       node_uuid_path: nodeUuidPath,
       fencing_token: fencingToken,
     };
+    const messageId = this.allocId();
     const frame = encodeBinaryFrame({
       flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
       messageType: "RenewNodeLock",
-      messageId: this.allocId(),
+      messageId,
       correlationId: 0n,
       branchSequence: 0n,
       payload: textEncoder.encode(JSON.stringify(req)),
     });
-    return this.sendRaw(frame);
+    const sent = this.sendRaw(frame);
+    if (sent) {
+      this.engine.trackSentFrame(messageId, { kind: "Lock" });
+    }
+    return sent;
   }
 
   sendReleaseNodeLock(nodeUuidPath: string, fencingToken: number): boolean {
@@ -542,15 +709,20 @@ export class LiveBranchWsClient {
       node_uuid_path: nodeUuidPath,
       fencing_token: fencingToken,
     };
+    const messageId = this.allocId();
     const frame = encodeBinaryFrame({
       flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
       messageType: "ReleaseNodeLock",
-      messageId: this.allocId(),
+      messageId,
       correlationId: 0n,
       branchSequence: 0n,
       payload: textEncoder.encode(JSON.stringify(req)),
     });
-    return this.sendRaw(frame);
+    const sent = this.sendRaw(frame);
+    if (sent) {
+      this.engine.trackSentFrame(messageId, { kind: "Lock" });
+    }
+    return sent;
   }
 
   sendCursorMovement(userId: string, sessionId: string, position: Vec3, target: Vec3): boolean {
@@ -583,14 +755,19 @@ export class LiveBranchWsClient {
         lock_proofs: lockProofs,
       },
     };
+    const messageId = this.allocId();
     const frame = encodeBinaryFrame({
       flags: FRAME_FLAGS.RELIABLE | FRAME_FLAGS.ACK_REQUIRED,
       messageType: "CrdtUpdate",
-      messageId: this.allocId(),
+      messageId,
       correlationId: 0n,
       branchSequence: 0n,
       payload: textEncoder.encode(JSON.stringify(evt)),
     });
-    return this.sendRaw(frame);
+    const sent = this.sendRaw(frame);
+    if (sent) {
+      this.engine.trackSentFrame(messageId, { kind: "CrdtUpdate", clientOpId });
+    }
+    return sent;
   }
 }

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { FRAME_FLAGS, type WsEvent } from "../types/protocol";
 import { decodeBinaryFrame, encodeBinaryFrame } from "./binaryFrame";
 import { base64ToUint8, LiveBranchWsClient, uint8ToBase64 } from "./wsClient";
-import { YjsSceneBinding } from "./yjsSceneBinding";
+import { YjsSceneBinding, MAX_UNDO_STACK, type LocalYjsUpdateEvent } from "./yjsSceneBinding";
 
 describe("YjsSceneBinding (Granular CRDT Scene Graph & Per-User UndoManager)", () => {
   it("supports primitives, lights, grouping, CSG, rename, visibility, duplicate, and soft delete", () => {
@@ -184,5 +184,127 @@ describe("YjsSceneBinding (Granular CRDT Scene Graph & Per-User UndoManager)", (
 
     client.disconnect();
     expect(client.getHeldLocksSnapshot()).toHaveLength(0);
+  });
+
+  it("replaces local state with an authoritative snapshot and resets UndoManager (AUDIT-P0-06 / SA7-05)", () => {
+    const local = new YjsSceneBinding({ branchId: "branch-a" });
+    const oldId = local.addPrimitiveNode("box", { name: "Old Local Box" });
+    expect(local.canUndo()).toBe(true);
+
+    const server = new YjsSceneBinding({ branchId: "branch-b" });
+    const remoteId = server.addPrimitiveNode("sphere", { name: "Authoritative Sphere" });
+    server.setEnvironment({ exposure: 2.25, gridVisible: false });
+    const authoritativeSnapshot = server.encodeFullStateV1();
+
+    let changeEvents = 0;
+    const observed = new YjsSceneBinding({
+      branchId: "branch-a",
+      onChange: () => {
+        changeEvents += 1;
+      },
+    });
+    const staleLocalId = observed.addPrimitiveNode("box", { name: "Stale Local" });
+    expect(observed.canUndo()).toBe(true);
+    changeEvents = 0;
+
+    observed.replaceWithRemoteState(authoritativeSnapshot);
+
+    expect(changeEvents).toBe(1);
+    const idsAfterReplace = observed.getNodesSnapshot().map((n) => n.id);
+    expect(idsAfterReplace).toEqual([remoteId]);
+    expect(idsAfterReplace).not.toContain(staleLocalId);
+    expect(idsAfterReplace).not.toContain(oldId);
+    expect(observed.getEnvironment().exposure).toBe(2.25);
+    expect(observed.getEnvironment().gridVisible).toBe(false);
+    expect(observed.canUndo()).toBe(false);
+    expect(observed.canRedo()).toBe(false);
+
+    // New local edits should undo cleanly without resurrecting pre-replacement nodes.
+    const newLocalId = observed.addPrimitiveNode("box", { name: "Post-replace Local" });
+    expect(observed.canUndo()).toBe(true);
+    expect(observed.undo()).toBe(true);
+    const afterUndoIds = observed.getNodesSnapshot().map((n) => n.id);
+    expect(afterUndoIds).toContain(remoteId);
+    expect(afterUndoIds).not.toContain(newLocalId);
+    expect(afterUndoIds).not.toContain(staleLocalId);
+
+    observed.destroy();
+    server.destroy();
+    local.destroy();
+  });
+
+  it("tags branchId and touchedRootKeys for root-level edits (SA7-14)", () => {
+    const events: LocalYjsUpdateEvent[] = [];
+    const binding = new YjsSceneBinding({
+      branchId: "branch-alpha",
+      onLocalUpdate: (evt) => events.push(evt),
+    });
+
+    binding.setEnvironment({ exposure: 1.75 });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.branchId).toBe("branch-alpha");
+    expect(events[0]?.touchedRootKeys).toContain("environment");
+    expect(events[0]?.touchedNodeIds).toEqual([]);
+
+    events.length = 0;
+    binding.setActiveAssetVersionId("av-42");
+    expect(events).toHaveLength(1);
+    expect(events[0]?.branchId).toBe("branch-alpha");
+    expect(events[0]?.touchedRootKeys).toContain("active_asset_version_id");
+    expect(events[0]?.touchedNodeIds).toEqual([]);
+
+    binding.setBranchId("branch-beta");
+    events.length = 0;
+    const nodeId = binding.addPrimitiveNode("box", { name: "Beta Box" });
+    expect(events).toHaveLength(1);
+    expect(events[0]?.branchId).toBe("branch-beta");
+    expect(events[0]?.touchedNodeIds).toEqual([nodeId]);
+    expect(events[0]?.touchedRootKeys).not.toContain("environment");
+
+    binding.destroy();
+  });
+
+  it("caps the undo stack to MAX_UNDO_STACK entries (SA7-21)", () => {
+    const binding = new YjsSceneBinding();
+    const id = binding.addPrimitiveNode("box", { name: "Drag Target" });
+    binding.stopCapturing();
+    for (let i = 0; i < MAX_UNDO_STACK + 40; i += 1) {
+      binding.updateNodePosition(id, [i + 1, 0, 0]);
+      binding.stopCapturing();
+    }
+    expect(binding.undoManager.undoStack.length).toBe(MAX_UNDO_STACK);
+    expect(binding.canUndo()).toBe(true);
+    binding.destroy();
+  });
+
+  it("coalesces drag-loop local updates via beginGesture/endGesture (SA7-21)", () => {
+    const events: LocalYjsUpdateEvent[] = [];
+    const binding = new YjsSceneBinding({
+      branchId: "branch-gesture",
+      onLocalUpdate: (evt) => events.push(evt),
+    });
+    const id = binding.addPrimitiveNode("box", { name: "Dragged" });
+    binding.stopCapturing();
+    expect(events).toHaveLength(1);
+    events.length = 0;
+
+    binding.beginGesture();
+    for (let i = 0; i < 5; i += 1) {
+      binding.updateNodePosition(id, [i + 1, 0, 0]);
+    }
+    expect(events).toHaveLength(0);
+
+    binding.endGesture();
+    expect(events).toHaveLength(1);
+    expect(events[0]?.branchId).toBe("branch-gesture");
+    expect(events[0]?.touchedNodeIds).toEqual([id]);
+    expect(events[0]?.isUndoRedo).toBe(false);
+
+    const peer = new YjsSceneBinding();
+    peer.applyRemoteUpdate(binding.encodeFullStateV1());
+    expect(peer.getNodesSnapshot().find((n) => n.id === id)?.transform[0]).toBe(5);
+
+    peer.destroy();
+    binding.destroy();
   });
 });

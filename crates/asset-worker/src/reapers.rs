@@ -5,7 +5,7 @@
 //!   archives to MinIO WORM bucket (`MINIO_BUCKET_WORM`), and records `audit_hash_checkpoints`.
 
 use crate::error::WorkerError;
-use crate::s3::WorkerS3Client;
+use crate::s3::{WorkerS3Client, WORM_DEFAULT_RETENTION_DAYS};
 use crate::worker::begin_worker_org_tx;
 use base64::Engine;
 use ed25519_dalek::pkcs8::DecodePrivateKey;
@@ -21,7 +21,7 @@ pub const LOCK_REAPER_INTERVAL_SECONDS: u64 = 3;
 pub const OUTBOX_RELAY_INTERVAL_MS: u64 = 1000;
 pub const AUDIT_CHECKPOINT_INTERVAL_SECONDS: u64 = 15 * 60;
 
-fn is_production_env() -> bool {
+pub fn is_production_env() -> bool {
     for var in ["TESSERA_ENV", "APP_ENV", "RUST_ENV"] {
         if let Ok(val) = std::env::var(var) {
             let norm = val.trim().to_ascii_lowercase();
@@ -85,10 +85,42 @@ pub fn load_worm_signing_key_from_values(
     }
 }
 
+/// Explicit key-resolution policy (`SA5-18`): release builds fail closed when the WORM
+/// signing key env var is missing unless `ALLOW_DEV_WORM_KEY=true` is set for non-production
+/// development. Production always fails closed when the key is missing.
+pub fn load_worm_signing_key_with_policy(
+    is_prod: bool,
+    is_release_build: bool,
+    allow_dev_key: bool,
+    key_raw: Option<&str>,
+) -> Result<SigningKey, WorkerError> {
+    let has_key = key_raw.map(str::trim).is_some_and(|s| !s.is_empty());
+    if !has_key && (is_prod || is_release_build) && !allow_dev_key {
+        return Err(WorkerError::Internal(
+            "WORM_CHECKPOINT_ED25519_PRIVATE_KEY_PEM must be set in production/release builds (set ALLOW_DEV_WORM_KEY=true only for non-production development)"
+                .into(),
+        ));
+    }
+    load_worm_signing_key_from_values(is_prod, key_raw)
+}
+
 /// Loads the WORM checkpoint Ed25519 signing key from environment variables.
 pub fn load_worm_signing_key_from_env() -> Result<SigningKey, WorkerError> {
     let raw = std::env::var("WORM_CHECKPOINT_ED25519_PRIVATE_KEY_PEM").ok();
-    load_worm_signing_key_from_values(is_production_env(), raw.as_deref())
+    let allow_dev_key = std::env::var("ALLOW_DEV_WORM_KEY")
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "true" | "1" | "yes"
+            )
+        })
+        .unwrap_or(false);
+    load_worm_signing_key_with_policy(
+        is_production_env(),
+        !cfg!(debug_assertions),
+        allow_dev_key,
+        raw.as_deref(),
+    )
 }
 
 /// Computes a binary SHA-256 Merkle Root hex digest over ordered hex leaf hashes.
@@ -117,8 +149,136 @@ pub fn compute_merkle_root_hex(leaves: &[String]) -> String {
     hex::encode(&level[0])
 }
 
+/// Canonical domain-separated WORM checkpoint signing payload (`SA5-18`).
+pub fn worm_signature_payload(
+    org_id: Uuid,
+    start_chain_sequence: i64,
+    end_chain_sequence: i64,
+    merkle_root: &str,
+) -> String {
+    format!(
+        "tessera-worm-v1:{org_id}:{start_chain_sequence}:{end_chain_sequence}:{merkle_root}"
+    )
+}
+
+/// Signs the domain-separated WORM checkpoint payload, returning `(payload, signature_b64)`.
+pub fn sign_worm_checkpoint(
+    signing_key: &SigningKey,
+    org_id: Uuid,
+    start_chain_sequence: i64,
+    end_chain_sequence: i64,
+    merkle_root: &str,
+) -> (String, String) {
+    let payload =
+        worm_signature_payload(org_id, start_chain_sequence, end_chain_sequence, merkle_root);
+    let sig = signing_key.sign(payload.as_bytes());
+    let signature_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+    (payload, signature_b64)
+}
+
+/// Marks an outbox event `FAILED` with exponential retry backoff.
+async fn mark_outbox_event_failed(
+    pool: &PgPool,
+    org_id: Uuid,
+    event_id: Uuid,
+    error_message: &str,
+) -> Result<(), WorkerError> {
+    let mut tx = begin_worker_org_tx(pool, org_id).await?;
+    sqlx::query(
+        "UPDATE outbox_events
+         SET status = 'FAILED',
+             last_error = $1,
+             next_retry_at = NOW() + make_interval(
+                 secs => LEAST(300.0, 5.0 * power(2.0, LEAST(attempt_count, 6)::double precision))
+             )
+         WHERE org_id = $2 AND id = $3 AND status = 'PROCESSING'",
+    )
+    .bind(error_message)
+    .bind(org_id)
+    .bind(event_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+struct ClaimedOutboxEvent {
+    event_id: Uuid,
+    org_id: Uuid,
+    aggregate_type: String,
+    aggregate_id: Uuid,
+    event_type: String,
+    payload: serde_json::Value,
+}
+
+async fn process_outbox_event(
+    pool: &PgPool,
+    redis: &ConnectionManager,
+    event: ClaimedOutboxEvent,
+) -> Result<bool, WorkerError> {
+    let ClaimedOutboxEvent {
+        event_id,
+        org_id,
+        aggregate_type,
+        aggregate_id,
+        event_type,
+        payload,
+    } = event;
+    let envelope = serde_json::json!({
+        "event_id": event_id,
+        "org_id": org_id,
+        "aggregate_type": aggregate_type,
+        "aggregate_id": aggregate_id,
+        "event_type": event_type,
+        "payload": payload,
+    });
+    let raw = match serde_json::to_string(&envelope) {
+        Ok(raw) => raw,
+        Err(err) => {
+            let msg = format!("serialize outbox envelope: {err}");
+            tracing::error!(%event_id, %org_id, error = %msg, "outbox envelope serialization failed; scheduling retry");
+            mark_outbox_event_failed(pool, org_id, event_id, &msg).await?;
+            return Ok(false);
+        }
+    };
+
+    let channel = format!("tessera:org:{org_id}:outbox");
+    let mut rconn = redis.clone();
+    let pub_res: Result<i64, _> = rconn.publish(&channel, &raw).await;
+
+    match pub_res {
+        Ok(_) => {
+            let mut tx = begin_worker_org_tx(pool, org_id).await?;
+            let res = sqlx::query(
+                "UPDATE outbox_events
+                 SET status = 'PUBLISHED', published_at = NOW()
+                 WHERE org_id = $1 AND id = $2 AND status = 'PROCESSING'",
+            )
+            .bind(org_id)
+            .bind(event_id)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(res.rows_affected() == 1)
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            tracing::error!(
+                %event_id,
+                %org_id,
+                error = %err,
+                "outbox Redis publish failed; marking FAILED with backoff"
+            );
+            mark_outbox_event_failed(pool, org_id, event_id, &msg).await?;
+            Ok(false)
+        }
+    }
+}
+
 /// Claims pending `outbox_events` ordered by `(created_at, branch_sequence)`,
 /// publishes them to Redis Pub/Sub channels, and marks them `PUBLISHED`.
+/// Per-event failures are isolated and recorded with backoff so the rest of the batch
+/// continues (`AUDIT-P1-22` / `SA5-04`).
 pub async fn run_outbox_relay_once(
     pool: &PgPool,
     redis: &ConnectionManager,
@@ -133,60 +293,63 @@ pub async fn run_outbox_relay_once(
     .await?;
 
     let mut published = 0usize;
-    let mut rconn = redis.clone();
-
     for (event_id, org_id, aggregate_type, aggregate_id, event_type, payload) in rows {
-        let envelope = serde_json::json!({
-            "event_id": event_id,
-            "org_id": org_id,
-            "aggregate_type": aggregate_type,
-            "aggregate_id": aggregate_id,
-            "event_type": event_type,
-            "payload": payload,
-        });
-        let raw = serde_json::to_string(&envelope)
-            .map_err(|e| WorkerError::Internal(format!("serialize outbox envelope: {e}")))?;
-
-        let channel = format!("tessera:org:{org_id}:outbox");
-        let pub_res: Result<i64, _> = rconn.publish(&channel, &raw).await;
-
-        let mut tx = begin_worker_org_tx(pool, org_id).await?;
-        match pub_res {
-            Ok(_) => {
-                sqlx::query(
-                    "UPDATE outbox_events
-                     SET status = 'PUBLISHED', published_at = NOW()
-                     WHERE org_id = $1 AND id = $2",
-                )
-                .bind(org_id)
-                .bind(event_id)
-                .execute(&mut *tx)
-                .await?;
-                published += 1;
-            }
+        let event = ClaimedOutboxEvent {
+            event_id,
+            org_id,
+            aggregate_type,
+            aggregate_id,
+            event_type,
+            payload,
+        };
+        let event_id = event.event_id;
+        let org_id = event.org_id;
+        match process_outbox_event(pool, redis, event).await {
+            Ok(true) => published += 1,
+            Ok(false) => {}
             Err(err) => {
-                sqlx::query(
-                    "UPDATE outbox_events
-                     SET status = 'FAILED',
-                         last_error = $1,
-                         next_retry_at = NOW() + INTERVAL '10 seconds'
-                     WHERE org_id = $2 AND id = $3",
-                )
-                .bind(err.to_string())
-                .bind(org_id)
-                .bind(event_id)
-                .execute(&mut *tx)
-                .await?;
+                tracing::error!(
+                    %event_id,
+                    %org_id,
+                    error = %err,
+                    "outbox event processing failed; continuing with remaining batch"
+                );
             }
         }
-        tx.commit().await?;
     }
 
     Ok(published)
 }
 
+async fn write_lock_expired_outbox_fallback(
+    pool: &PgPool,
+    org_id: Uuid,
+    branch_id: Uuid,
+    node_uuid_path: &str,
+    fencing_token: i64,
+) -> Result<(), WorkerError> {
+    let mut tx = begin_worker_org_tx(pool, org_id).await?;
+    sqlx::query(
+        "INSERT INTO outbox_events (org_id, aggregate_type, aggregate_id, event_type, payload)
+         VALUES ($1, 'scene_branch', $2, 'NodeLockExpired', $3)",
+    )
+    .bind(org_id)
+    .bind(branch_id)
+    .bind(serde_json::json!({
+        "org_id": org_id,
+        "branch_id": branch_id,
+        "node_uuid_path": node_uuid_path,
+        "fencing_token": fencing_token as u64,
+    }))
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 /// Scans `idx_partial_node_locks_expires` (every 3s), releases expired node leases,
-/// and publishes binary `NodeLockExpired` frames to Redis Pub/Sub.
+/// and publishes binary `NodeLockExpired` frames to Redis Pub/Sub. Publish failures are
+/// logged and persisted as a fallback `outbox_events` row (`SA5-15`).
 pub async fn run_lock_reaper_once(
     pool: &PgPool,
     redis: &ConnectionManager,
@@ -201,25 +364,84 @@ pub async fn run_lock_reaper_once(
     let count = expired.len();
     let mut rconn = redis.clone();
 
-    for (_org_id, branch_id, node_uuid_path, fencing_token) in expired {
+    for (org_id, branch_id, node_uuid_path, fencing_token) in expired {
         let evt = WsEvent::NodeLockExpired {
             branch_id,
-            node_uuid_path,
+            node_uuid_path: node_uuid_path.clone(),
             fencing_token: fencing_token as u64,
         };
-        if let Ok(payload) = serde_json::to_vec(&evt) {
-            if let Ok(frame) = WsFrame::new_reliable(
-                WsMessageType::NodeLockExpired,
-                fencing_token as u64,
-                0,
-                0,
-                payload,
-                false,
-            ) {
-                if let Ok(wire) = encode_frame(&frame) {
-                    let channel = format!("tessera:branch:{branch_id}:durable");
-                    let _: Result<i64, _> = rconn.publish(channel, wire).await;
-                }
+        let payload = match serde_json::to_vec(&evt) {
+            Ok(payload) => payload,
+            Err(err) => {
+                tracing::error!(
+                    %org_id,
+                    %branch_id,
+                    node = %node_uuid_path,
+                    error = %err,
+                    "failed to serialize NodeLockExpired event"
+                );
+                continue;
+            }
+        };
+        let frame = match WsFrame::new_reliable(
+            WsMessageType::NodeLockExpired,
+            fencing_token as u64,
+            0,
+            0,
+            payload,
+            false,
+        ) {
+            Ok(frame) => frame,
+            Err(err) => {
+                tracing::error!(
+                    %org_id,
+                    %branch_id,
+                    node = %node_uuid_path,
+                    error = %err,
+                    "failed to build NodeLockExpired frame"
+                );
+                continue;
+            }
+        };
+        let wire = match encode_frame(&frame) {
+            Ok(wire) => wire,
+            Err(err) => {
+                tracing::error!(
+                    %org_id,
+                    %branch_id,
+                    node = %node_uuid_path,
+                    error = %err,
+                    "failed to encode NodeLockExpired frame"
+                );
+                continue;
+            }
+        };
+        let channel = format!("tessera:branch:{branch_id}:durable");
+        let publish_res: redis::RedisResult<i64> = rconn.publish(channel, wire).await;
+        if let Err(err) = publish_res {
+            tracing::error!(
+                %org_id,
+                %branch_id,
+                node = %node_uuid_path,
+                error = %err,
+                "lock reaper Redis publish failed; writing outbox fallback"
+            );
+            if let Err(db_err) = write_lock_expired_outbox_fallback(
+                pool,
+                org_id,
+                branch_id,
+                &node_uuid_path,
+                fencing_token,
+            )
+            .await
+            {
+                tracing::error!(
+                    %org_id,
+                    %branch_id,
+                    node = %node_uuid_path,
+                    error = %db_err,
+                    "failed to persist NodeLockExpired outbox fallback"
+                );
             }
         }
     }
@@ -236,9 +458,134 @@ pub struct AuditCheckpointCreated {
     pub worm_object_key: String,
 }
 
+async fn acquire_checkpoint_advisory_lock(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    org_id: Uuid,
+) -> Result<(), WorkerError> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext('audit_checkpoint:' || $1::text))")
+        .bind(org_id.to_string())
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Checkpoints a single organization without holding a database transaction across the
+/// slow S3 WORM PUT: read range + release tx -> WORM PUT -> short tx with advisory lock
+/// and `ON CONFLICT DO NOTHING` insert checking `rows_affected() == 1` (`SA5-11`).
+async fn checkpoint_org_once(
+    pool: &PgPool,
+    s3: &WorkerS3Client,
+    signing_key: &SigningKey,
+    kms_key_id: &str,
+    org_id: Uuid,
+    last_cp_seq: i64,
+) -> Result<Option<AuditCheckpointCreated>, WorkerError> {
+    // Phase 1: read uncheckpointed events under tenant RLS + per-org advisory lock.
+    let mut read_tx = begin_worker_org_tx(pool, org_id).await?;
+    acquire_checkpoint_advisory_lock(&mut read_tx, org_id).await?;
+    let events: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT chain_sequence, event_hash
+         FROM audit_logs
+         WHERE org_id = $1 AND chain_sequence > $2
+         ORDER BY chain_sequence ASC
+         LIMIT 500",
+    )
+    .bind(org_id)
+    .bind(last_cp_seq)
+    .fetch_all(&mut *read_tx)
+    .await?;
+
+    if events.is_empty() {
+        read_tx.commit().await?;
+        return Ok(None);
+    }
+
+    let start_seq = events.first().unwrap().0;
+    let end_seq = events.last().unwrap().0;
+    let event_count = events.len() as i32;
+    let leaf_hashes: Vec<String> = events.iter().map(|(_, h)| h.trim().to_string()).collect();
+    let merkle_root = compute_merkle_root_hex(&leaf_hashes);
+
+    let (_signature_payload, signature_b64) =
+        sign_worm_checkpoint(signing_key, org_id, start_seq, end_seq, &merkle_root);
+
+    let worm_object_key = format!(
+        "{}/checkpoints/seq_{:012}_{:012}.json",
+        org_id, start_seq, end_seq
+    );
+    let anchor_doc = serde_json::to_vec_pretty(&serde_json::json!({
+        "org_id": org_id,
+        "start_chain_sequence": start_seq,
+        "end_chain_sequence": end_seq,
+        "event_count": event_count,
+        "merkle_root": merkle_root,
+        "kms_key_id": kms_key_id,
+        "signature_b64": signature_b64,
+    }))
+    .map_err(|e| WorkerError::Internal(e.to_string()))?;
+
+    // Release the read transaction (and advisory xact lock) BEFORE the S3 PUT.
+    read_tx.commit().await?;
+
+    // Phase 2: archive signed anchor to WORM with COMPLIANCE retention outside any DB tx.
+    let worm_version_id = s3
+        .put_object_with_worm_retention(
+            &s3.buckets.worm,
+            &worm_object_key,
+            anchor_doc,
+            "application/json",
+            WORM_DEFAULT_RETENTION_DAYS,
+        )
+        .await?;
+
+    // Phase 3: short tx with advisory lock + idempotent insert.
+    let mut insert_tx = begin_worker_org_tx(pool, org_id).await?;
+    acquire_checkpoint_advisory_lock(&mut insert_tx, org_id).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO audit_hash_checkpoints (
+            org_id, start_chain_sequence, end_chain_sequence, event_count,
+            merkle_root, kms_key_id, signature_b64,
+            worm_bucket, worm_object_key, worm_version_id
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        ON CONFLICT (org_id, start_chain_sequence, end_chain_sequence) DO NOTHING",
+    )
+    .bind(org_id)
+    .bind(start_seq)
+    .bind(end_seq)
+    .bind(event_count)
+    .bind(&merkle_root)
+    .bind(kms_key_id)
+    .bind(&signature_b64)
+    .bind(&s3.buckets.worm)
+    .bind(&worm_object_key)
+    .bind(&worm_version_id)
+    .execute(&mut *insert_tx)
+    .await?;
+    insert_tx.commit().await?;
+
+    if inserted.rows_affected() != 1 {
+        tracing::warn!(
+            %org_id,
+            start_seq,
+            end_seq,
+            "audit checkpoint already recorded by concurrent worker; skipping duplicate"
+        );
+        return Ok(None);
+    }
+
+    Ok(Some(AuditCheckpointCreated {
+        org_id,
+        start_chain_sequence: start_seq,
+        end_chain_sequence: end_seq,
+        merkle_root,
+        worm_object_key,
+    }))
+}
+
 /// Computes per-organization SHA-256 Merkle Roots over uncheckpointed `audit_logs`,
-/// signs each root with Ed25519, archives the canonical JSON proof into `MINIO_BUCKET_WORM`,
-/// and records the anchor in `audit_hash_checkpoints`.
+/// signs each domain-separated root with Ed25519, archives the canonical JSON proof into
+/// `MINIO_BUCKET_WORM` with Object Lock retention, and records the anchor in
+/// `audit_hash_checkpoints`. Per-org errors are isolated (`SA5-11`).
 pub async fn run_audit_checkpointer_once(
     pool: &PgPool,
     s3: &WorkerS3Client,
@@ -254,81 +601,17 @@ pub async fn run_audit_checkpointer_once(
 
     let mut created = Vec::new();
     for (org_id, last_cp_seq, _head_seq) in orgs {
-        let mut tx = begin_worker_org_tx(pool, org_id).await?;
-        let events: Vec<(i64, String)> = sqlx::query_as(
-            "SELECT chain_sequence, event_hash
-             FROM audit_logs
-             WHERE org_id = $1 AND chain_sequence > $2
-             ORDER BY chain_sequence ASC
-             LIMIT 500",
-        )
-        .bind(org_id)
-        .bind(last_cp_seq)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        if events.is_empty() {
-            tx.commit().await?;
-            continue;
+        match checkpoint_org_once(pool, s3, signing_key, kms_key_id, org_id, last_cp_seq).await {
+            Ok(Some(cp)) => created.push(cp),
+            Ok(None) => {}
+            Err(err) => {
+                tracing::error!(
+                    %org_id,
+                    error = %err,
+                    "audit checkpoint failed for org; continuing remaining orgs"
+                );
+            }
         }
-
-        let start_seq = events.first().unwrap().0;
-        let end_seq = events.last().unwrap().0;
-        let event_count = events.len() as i32;
-        let leaf_hashes: Vec<String> = events.iter().map(|(_, h)| h.trim().to_string()).collect();
-        let merkle_root = compute_merkle_root_hex(&leaf_hashes);
-
-        let sig = signing_key.sign(merkle_root.as_bytes());
-        let signature_b64 = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
-
-        let worm_object_key = format!(
-            "{}/checkpoints/seq_{:012}_{:012}.json",
-            org_id, start_seq, end_seq
-        );
-        let anchor_doc = serde_json::to_vec_pretty(&serde_json::json!({
-            "org_id": org_id,
-            "start_chain_sequence": start_seq,
-            "end_chain_sequence": end_seq,
-            "event_count": event_count,
-            "merkle_root": merkle_root,
-            "kms_key_id": kms_key_id,
-            "signature_b64": signature_b64,
-        }))
-        .map_err(|e| WorkerError::Internal(e.to_string()))?;
-
-        let worm_version_id = s3
-            .put_object(&s3.buckets.worm, &worm_object_key, anchor_doc, "application/json")
-            .await?;
-
-        sqlx::query(
-            "INSERT INTO audit_hash_checkpoints (
-                org_id, start_chain_sequence, end_chain_sequence, event_count,
-                merkle_root, kms_key_id, signature_b64,
-                worm_bucket, worm_object_key, worm_version_id
-            ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-            ON CONFLICT (org_id, start_chain_sequence, end_chain_sequence) DO NOTHING",
-        )
-        .bind(org_id)
-        .bind(start_seq)
-        .bind(end_seq)
-        .bind(event_count)
-        .bind(&merkle_root)
-        .bind(kms_key_id)
-        .bind(&signature_b64)
-        .bind(&s3.buckets.worm)
-        .bind(&worm_object_key)
-        .bind(&worm_version_id)
-        .execute(&mut *tx)
-        .await?;
-
-        tx.commit().await?;
-        created.push(AuditCheckpointCreated {
-            org_id,
-            start_chain_sequence: start_seq,
-            end_chain_sequence: end_seq,
-            merkle_root,
-            worm_object_key,
-        });
     }
 
     Ok(created)
@@ -372,5 +655,55 @@ mod tests {
                 .to_bytes(),
             expected.to_bytes()
         );
+    }
+
+    #[test]
+    fn release_build_key_resolution_fails_closed_unless_explicit_dev_opt_in() {
+        // Release build without key fails closed.
+        assert!(load_worm_signing_key_with_policy(false, true, false, None).is_err());
+        // Even production + explicit dev opt-in stays fail-closed.
+        assert!(load_worm_signing_key_with_policy(true, false, true, None).is_err());
+        // Release non-production with explicit opt-in can still use the dev key.
+        assert!(load_worm_signing_key_with_policy(false, true, true, None).is_ok());
+        // Debug non-production keeps deterministic dev fallback.
+        assert!(load_worm_signing_key_with_policy(false, false, false, None).is_ok());
+    }
+
+    #[test]
+    fn worm_signature_domain_separation_changes_with_org_and_start_sequence() {
+        let signing_key = SigningKey::from_bytes(&[0x33u8; 32]);
+        let org_a = Uuid::parse_str("11111111-1111-1111-1111-111111111111").unwrap();
+        let org_b = Uuid::parse_str("22222222-2222-2222-2222-222222222222").unwrap();
+        let root = "a".repeat(64);
+
+        let (payload_a, sig_a) =
+            sign_worm_checkpoint(&signing_key, org_a, 1, 10, &root);
+        let (payload_org_b, sig_org_b) =
+            sign_worm_checkpoint(&signing_key, org_b, 1, 10, &root);
+        let (payload_start_2, sig_start_2) =
+            sign_worm_checkpoint(&signing_key, org_a, 2, 10, &root);
+        let (payload_again, sig_again) =
+            sign_worm_checkpoint(&signing_key, org_a, 1, 10, &root);
+
+        assert_eq!(
+            payload_a,
+            format!("tessera-worm-v1:{org_a}:1:10:{root}")
+        );
+        assert_ne!(payload_a, payload_org_b);
+        assert_ne!(payload_org_b, payload_start_2);
+        assert_ne!(sig_a, sig_org_b);
+        assert_ne!(sig_a, sig_start_2);
+        assert_eq!(payload_a, payload_again);
+        assert_eq!(sig_a, sig_again);
+
+        // Signature verifies against the domain-separated payload, NOT raw merkle_root.
+        let signature = ed25519_dalek::Signature::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(&sig_a)
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(signing_key.verify(payload_a.as_bytes(), &signature).is_ok());
+        assert!(signing_key.verify(root.as_bytes(), &signature).is_err());
     }
 }

@@ -53,16 +53,32 @@ export class BinaryFrameError extends Error {
 const KNOWN_FLAGS_MASK =
   FRAME_FLAGS.RELIABLE | FRAME_FLAGS.EPHEMERAL | FRAME_FLAGS.ACK_REQUIRED;
 
-function validateFlags(flags: number): void {
+export function validateFlags(flags: number): void {
   if ((flags & ~KNOWN_FLAGS_MASK) !== 0) {
     throw new BinaryFrameError("ERR_INVALID_FLAGS", `Unknown flags: 0x${flags.toString(16)}`);
   }
-  const reliable = (flags & FRAME_FLAGS.RELIABLE) !== 0;
-  const ephemeral = (flags & FRAME_FLAGS.EPHEMERAL) !== 0;
-  if (reliable && ephemeral) {
+  // Reject empty flags: every frame must declare a delivery mode.
+  if (flags === 0) {
     throw new BinaryFrameError(
       "ERR_INVALID_FLAGS",
-      "RELIABLE and EPHEMERAL flags are mutually exclusive"
+      "Flags must declare a delivery mode (RELIABLE or EPHEMERAL)"
+    );
+  }
+  const reliable = (flags & FRAME_FLAGS.RELIABLE) !== 0;
+  const ephemeral = (flags & FRAME_FLAGS.EPHEMERAL) !== 0;
+  const ackRequired = (flags & FRAME_FLAGS.ACK_REQUIRED) !== 0;
+  // Must set exactly one of RELIABLE or EPHEMERAL (rejects both-set and neither-set).
+  if (reliable === ephemeral) {
+    throw new BinaryFrameError(
+      "ERR_INVALID_FLAGS",
+      "RELIABLE and EPHEMERAL flags are mutually exclusive and one must be set"
+    );
+  }
+  // Ephemeral frames are best-effort and cannot demand durable ACK tracking.
+  if (ephemeral && ackRequired) {
+    throw new BinaryFrameError(
+      "ERR_INVALID_FLAGS",
+      "EPHEMERAL frames cannot set ACK_REQUIRED"
     );
   }
 }

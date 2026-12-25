@@ -11,8 +11,9 @@ pub mod rest;
 pub mod ws;
 
 pub use ws::{
-    decode_frame, encode_frame, frame_flags, ProtocolError, WsFrame, WsFrameHeader, WsMessageType,
-    FRAME_HEADER_BYTES, MAX_FRAME_BYTES, PROTOCOL_MAGIC, PROTOCOL_VERSION,
+    decode_frame, encode_frame, frame_flags, is_js_safe_u64, ProtocolError, WsFrame, WsFrameHeader,
+    WsMessageType, FRAME_HEADER_BYTES, MAX_FRAME_BYTES, MAX_SAFE_JS_INTEGER, PROTOCOL_MAGIC,
+    PROTOCOL_VERSION,
 };
 
 use tsify::Tsify;
@@ -36,6 +37,18 @@ pub fn export_typescript_declarations() -> String {
         rest::RefreshTokenResponse::DECL,
         rest::IssueWsTicketRequest::DECL,
         rest::IssueWsTicketResponse::DECL,
+        // 1a. Session Management
+        rest::SessionDto::DECL,
+        rest::SessionListResponse::DECL,
+        rest::SessionRevokeRequest::DECL,
+        rest::SessionRevokeResponse::DECL,
+        // 1b. Password Reset
+        rest::PasswordResetRequest::DECL,
+        rest::PasswordResetResponse::DECL,
+        rest::PasswordResetVerifyRequest::DECL,
+        rest::PasswordResetTokenValidatedResponse::DECL,
+        rest::PasswordResetCompleteRequest::DECL,
+        rest::PasswordResetCompleteResponse::DECL,
         // 2. Organizations
         rest::OrgTier::DECL,
         rest::OrgStatus::DECL,
@@ -147,8 +160,12 @@ pub fn export_typescript_declarations() -> String {
         FRAME_HEADER_BYTES
     ));
     out.push_str(&format!(
-        "export const MAX_FRAME_BYTES = {} as const;\n\n",
+        "export const MAX_FRAME_BYTES = {} as const;\n",
         MAX_FRAME_BYTES
+    ));
+    out.push_str(&format!(
+        "export const MAX_SAFE_JS_INTEGER = {} as const;\n\n",
+        MAX_SAFE_JS_INTEGER
     ));
     out.push_str("export const FRAME_FLAGS = {\n");
     out.push_str(&format!("  RELIABLE: {},\n", frame_flags::RELIABLE));

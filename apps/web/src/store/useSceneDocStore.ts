@@ -10,10 +10,18 @@ import {
   type OfflineOpItem,
   type RemoteCursor,
 } from "../sandbox/fixtures";
-import { generateUuidV7, OfflineSyncDb, sha256Hex } from "../sync/indexedDb";
+import {
+  generateUuidV7,
+  OfflineSyncDb,
+  sha256Hex,
+  TESSERA_IDB_NAME,
+  type PendingOperationRecord,
+} from "../sync/indexedDb";
 import {
   base64ToUint8,
+  isRootSceneKeyPath,
   LiveBranchWsClient,
+  TesseraSyncEngine,
   type LiveWsConnectionState,
   type SelectiveRollbackNotice,
 } from "../sync/wsClient";
@@ -22,6 +30,7 @@ import {
   YjsSceneBinding,
   type CsgSpec,
   type LightSpec,
+  type LocalYjsUpdateEvent,
   type MaterialSpec,
   type MeshEditOp,
   type NodeKind,
@@ -34,6 +43,11 @@ import {
 import type { NodeLockProof } from "../types/protocol";
 import { useAuthStore } from "./useAuthStore";
 import { useGovernanceStore } from "./useGovernanceStore";
+
+export type SceneNodeLock = NodeLockBadge & {
+  pending?: boolean;
+  holderUserId?: string;
+};
 
 export interface SceneGraphNode {
   id: string;
@@ -52,7 +66,7 @@ export interface SceneGraphNode {
   glbNodePath: string | null;
   meshOps: MeshEditOp[] | null;
   visible: boolean;
-  lockedBy: NodeLockBadge | null;
+  lockedBy: SceneNodeLock | null;
 }
 
 export interface CollaboratorPresence {
@@ -74,7 +88,7 @@ function colorForUser(userId: string): string {
 
 function materializeTree(
   rawNodes: SceneNodeData[],
-  locks: Record<string, NodeLockBadge>
+  locks: Record<string, SceneNodeLock>
 ): SceneGraphNode[] {
   const byId = new Map<string, SceneNodeData>();
   const childrenByParent = new Map<string | null, SceneNodeData[]>();
@@ -149,83 +163,346 @@ function materializeTree(
   return ordered;
 }
 
-const offlineDb = new OfflineSyncDb();
+// ---------------------------------------------------------------------------
+// Module-level live sync state (isolated per branch via connectToken generation)
+// ---------------------------------------------------------------------------
+
 const LIVE_SESSION_ID = crypto.randomUUID();
+let offlineDbUserId: string | null = null;
+let offlineDb: OfflineSyncDb = new OfflineSyncDb(TESSERA_IDB_NAME, null);
+
+function resolveOfflineDb(): OfflineSyncDb {
+  const userId = useAuthStore.getState().currentUser?.id ?? null;
+  if (userId !== offlineDbUserId) {
+    offlineDbUserId = userId;
+    offlineDb = new OfflineSyncDb(TESSERA_IDB_NAME, userId);
+  }
+  return offlineDb;
+}
+
 let liveWsClientInstance: LiveBranchWsClient | null = null;
-let locksMap: Record<string, NodeLockBadge> = { ...SANDBOX_INITIAL_LOCKS };
-
+let locksMap: Record<string, SceneNodeLock> = { ...SANDBOX_INITIAL_LOCKS };
 let storeReady = false;
+let connectToken = 0;
+let reloadCounter = 0;
+let stateVectorTimer: ReturnType<typeof setTimeout> | null = null;
+let stateVectorTimerBranch: string | null = null;
+let lastPersistToastMs = 0;
 
-const sceneBinding = new YjsSceneBinding({
-  onChange: (rawNodes, env) => {
-    if (!storeReady) return;
-    useSceneDocStore.setState({
-      nodes: materializeTree(rawNodes, locksMap),
-      environment: env,
-      canUndo: sceneBinding.canUndo(),
-      canRedo: sceneBinding.canRedo(),
-    });
-  },
-  onLocalUpdate: ({ update, touchedNodeIds }) => {
-    if (!storeReady) return;
-    const state = useSceneDocStore.getState();
-    const branchId = useGovernanceStore.getState().activeBranchId;
+function showPersistError(message: string): void {
+  const now = Date.now();
+  if (now - lastPersistToastMs < 1000) return;
+  lastPersistToastMs = now;
+  useAuthStore.getState().showToast(message);
+}
 
-    void sha256Hex(update)
-      .then(async (payloadHash) => {
-        const clientOpId = generateUuidV7();
-        const lockProofs: NodeLockProof[] = [];
-        for (const nodeId of touchedNodeIds) {
-          const token = liveWsClientInstance?.getHeldLockToken(nodeId);
-          if (token !== undefined) {
-            lockProofs.push({ node_uuid_path: nodeId, fencing_token: token });
-          }
-        }
+function clearStateVectorTimer(): void {
+  if (stateVectorTimer !== null) {
+    clearTimeout(stateVectorTimer);
+    stateVectorTimer = null;
+  }
+  stateVectorTimerBranch = null;
+}
 
-        if (state.isOffline) {
-          const firstNode = touchedNodeIds[0] ?? "scene";
-          const firstToken = liveWsClientInstance?.getHeldLockToken(firstNode) ?? 0;
-          try {
-            await offlineDb.enqueuePendingOp({
-              branch_id: branchId,
-              node_uuid_path: firstNode,
-              last_known_fencing_token: firstToken,
-              update_bytes: update,
-              client_op_id: clientOpId,
-            });
-          } catch {
-            // Restricted environments without IndexedDB
-          }
-          const queued: OfflineOpItem = {
-            clientOpId,
-            nodeUuidPath: firstNode,
-            fencingToken: firstToken,
-            payloadHash: `${payloadHash.slice(0, 8)}...${payloadHash.slice(-4)}`,
-            status: "PENDING",
-            reason: null,
-            createdAt: new Date().toISOString().slice(11, 19),
-          };
-          useSceneDocStore.setState((s) => ({ offlineOps: [...s.offlineOps, queued] }));
-          return;
-        }
-
-        if (liveWsClientInstance && useSceneDocStore.getState().liveWsState === "CONNECTED") {
-          liveWsClientInstance.sendCrdtUpdate(clientOpId, payloadHash, update, lockProofs);
-        } else {
-          useSceneDocStore.setState((s) => ({ serverAckCursor: s.serverAckCursor + 1 }));
-        }
-      })
-      .catch(() => {
-        // Ignore SubtleCrypto failure in non-secure contexts
+function scheduleStateVectorPersist(branchId: string): void {
+  if (!branchId) return;
+  stateVectorTimerBranch = branchId;
+  if (stateVectorTimer !== null) {
+    clearTimeout(stateVectorTimer);
+  }
+  stateVectorTimer = setTimeout(() => {
+    stateVectorTimer = null;
+    const targetBranch = stateVectorTimerBranch;
+    stateVectorTimerBranch = null;
+    if (!targetBranch) return;
+    const binding = sceneBinding;
+    void resolveOfflineDb()
+      .saveStateVector(targetBranch, binding.encodeStateVectorV1())
+      .catch((err) => {
+        showPersistError(
+          err instanceof Error
+            ? `Gagal menyimpan state vector ke IndexedDB: ${err.message}`
+            : "Gagal menyimpan state vector ke IndexedDB."
+        );
       });
-  },
-});
+  }, 250);
+}
 
+function pendingRecordToItem(op: PendingOperationRecord): OfflineOpItem {
+  return {
+    clientOpId: op.client_op_id,
+    nodeUuidPath: op.node_uuid_path,
+    fencingToken: op.last_known_fencing_token,
+    payloadHash: `${op.payload_hash.slice(0, 8)}...${op.payload_hash.slice(-4)}`,
+    status: op.status,
+    reason: op.rollback_reason,
+    createdAt: new Date(op.created_at_ms).toISOString().slice(11, 19),
+  };
+}
+
+function lockProofsForRecord(op: PendingOperationRecord): NodeLockProof[] {
+  if (op.lock_proofs && op.lock_proofs.length > 0) {
+    return op.lock_proofs.map((p) => ({
+      node_uuid_path: p.node_uuid_path,
+      fencing_token: p.fencing_token,
+    }));
+  }
+  if (op.last_known_fencing_token > 0 && !isRootSceneKeyPath(op.node_uuid_path)) {
+    return [
+      {
+        node_uuid_path: op.node_uuid_path,
+        fencing_token: op.last_known_fencing_token,
+      },
+    ];
+  }
+  return [];
+}
+
+function handleBindingChange(rawNodes: SceneNodeData[], env: SceneEnvironmentData): void {
+  if (!storeReady) return;
+  useSceneDocStore.setState({
+    nodes: materializeTree(rawNodes, locksMap),
+    environment: env,
+    canUndo: sceneBinding.canUndo(),
+    canRedo: sceneBinding.canRedo(),
+  });
+}
+
+async function handleLocalUpdate(evt: LocalYjsUpdateEvent): Promise<void> {
+  if (!storeReady) return;
+  const auth = useAuthStore.getState();
+  const docState = useSceneDocStore.getState();
+  const isLiveMode = auth.connectionMode === "LIVE_BACKEND";
+  const isLive = isLiveMode && Boolean(apiClient.getAccessToken());
+  // Pure demo/online sandbox edits remain local-only; live edits and explicit
+  // offline queues are persisted durably before any WS transmission.
+  if (!isLiveMode && !docState.isOffline) return;
+
+  const branchId = evt.branchId || useGovernanceStore.getState().activeBranchId;
+  if (!branchId) return;
+
+  const bindingAtEmit = sceneBinding;
+  const tokenAtEmit = connectToken;
+
+  const primaryNodeId = evt.touchedNodeIds[0] ?? null;
+  const primaryRootKey = evt.touchedRootKeys[0] ?? null;
+  const isRootOnly = primaryNodeId === null && primaryRootKey !== null;
+  const primaryPath = primaryNodeId
+    ? primaryNodeId
+    : primaryRootKey
+      ? `scene/${primaryRootKey}`
+      : "scene";
+
+  // Never fabricate optimistic fencing tokens: only include locks with an
+  // authoritative server-delivered token (`SA7-09`). Root edits send no proofs.
+  const lockProofs: NodeLockProof[] = [];
+  if (!isRootOnly) {
+    for (const nodeId of evt.touchedNodeIds) {
+      const token = liveWsClientInstance?.getHeldLockToken(nodeId);
+      if (typeof token === "number" && token > 0) {
+        lockProofs.push({ node_uuid_path: nodeId, fencing_token: token });
+      }
+    }
+  }
+  const primaryToken = isRootOnly
+    ? 0
+    : primaryNodeId
+      ? (liveWsClientInstance?.getHeldLockToken(primaryNodeId) ?? 0)
+      : 0;
+
+  const clientOpId = generateUuidV7();
+  const db = resolveOfflineDb();
+
+  let persisted: PendingOperationRecord | null = null;
+  let persistError: string | null = null;
+  try {
+    persisted = await db.enqueuePendingOp({
+      branch_id: branchId,
+      node_uuid_path: primaryPath,
+      last_known_fencing_token: primaryToken,
+      update_bytes: evt.update,
+      client_op_id: clientOpId,
+      ...(lockProofs.length > 0 ? { lock_proofs: lockProofs } : {}),
+    });
+  } catch (err) {
+    persistError = err instanceof Error ? err.message : String(err);
+    showPersistError(`Gagal menyimpan edit ke IndexedDB: ${persistError}`);
+  }
+
+  // Abort silently if branch/binding switched or logout occurred mid-persist.
+  if (sceneBinding !== bindingAtEmit || tokenAtEmit !== connectToken) {
+    return;
+  }
+  if ((useGovernanceStore.getState().activeBranchId || branchId) !== branchId) {
+    return;
+  }
+
+  let payloadHash = persisted?.payload_hash ?? "";
+  if (!payloadHash) {
+    try {
+      payloadHash = await sha256Hex(evt.update);
+    } catch {
+      payloadHash = "";
+    }
+    if (sceneBinding !== bindingAtEmit || tokenAtEmit !== connectToken) return;
+  }
+
+  const queued: OfflineOpItem = {
+    clientOpId,
+    nodeUuidPath: primaryPath,
+    fencingToken: primaryToken,
+    payloadHash: payloadHash
+      ? `${payloadHash.slice(0, 8)}...${payloadHash.slice(-4)}`
+      : "(hash unavailable)",
+    status: "PENDING",
+    reason: persistError ? `IndexedDB error: ${persistError}` : null,
+    createdAt: new Date().toISOString().slice(11, 19),
+  };
+  useSceneDocStore.setState((s) => ({
+    offlineOps: [...s.offlineOps.filter((op) => op.clientOpId !== clientOpId), queued],
+  }));
+
+  const stateNow = useSceneDocStore.getState();
+  const canSendNow =
+    isLive &&
+    !stateNow.isOffline &&
+    Boolean(payloadHash) &&
+    liveWsClientInstance !== null &&
+    stateNow.liveWsState === "CONNECTED";
+
+  if (canSendNow) {
+    // Persist-then-send: remove from IDB/UI only when accepted CRDT ACK arrives.
+    liveWsClientInstance!.sendCrdtUpdate(
+      clientOpId,
+      payloadHash,
+      evt.update,
+      lockProofs
+    );
+  }
+  scheduleStateVectorPersist(branchId);
+}
+
+function createSceneBinding(branchId = ""): YjsSceneBinding {
+  return new YjsSceneBinding({
+    branchId,
+    onChange: (rawNodes, env) => handleBindingChange(rawNodes, env),
+    onLocalUpdate: (evt) => {
+      void handleLocalUpdate(evt);
+    },
+  });
+}
+
+let sceneBinding: YjsSceneBinding = createSceneBinding();
 // Seed initial sandbox graph so Landing / Preview / Sandbox renders cleanly without emitting WS updates
 sceneBinding.seedNodes(SANDBOX_SCENE_NODES, SANDBOX_ASSET_VER_ID);
 
 export function getActiveYjsBinding(): YjsSceneBinding {
   return sceneBinding;
+}
+
+async function refreshPendingOpsFromDb(branchId: string, token: number): Promise<void> {
+  try {
+    const ops = await resolveOfflineDb().listPendingOps(branchId);
+    if (token !== connectToken) return;
+    useSceneDocStore.setState({ offlineOps: ops.map(pendingRecordToItem) });
+  } catch (err) {
+    if (token !== connectToken) return;
+    showPersistError(
+      err instanceof Error
+        ? `Gagal membaca antrian IndexedDB: ${err.message}`
+        : "Gagal membaca antrian IndexedDB."
+    );
+  }
+}
+
+/**
+ * Fetches a fresh authoritative REST snapshot, replaces the local Y.Doc entirely
+ * (`replaceWithRemoteState`), and replays only still-PENDING IndexedDB ops.
+ * Used for selective rollback (`SA7-05`) and `BranchUpdated { requires_full_reload }`.
+ */
+async function reloadAuthoritativeState(branchId: string, token: number): Promise<void> {
+  const reloadId = ++reloadCounter;
+  try {
+    const snapshot = await apiClient.getBranchSnapshot(branchId);
+    if (token !== connectToken || reloadId !== reloadCounter) return;
+    const binding = sceneBinding;
+    binding.setBranchId(branchId);
+    const updateBytes = snapshot.state_update_b64
+      ? base64ToUint8(snapshot.state_update_b64)
+      : new Uint8Array();
+    binding.replaceWithRemoteState(updateBytes);
+
+    const currentUser = useAuthStore.getState().currentUser;
+    const nextLocks: Record<string, SceneNodeLock> = {};
+    for (const lock of snapshot.active_locks) {
+      const isMine = Boolean(currentUser && lock.holder_user_id === currentUser.id);
+      nextLocks[lock.node_uuid_path] = {
+        displayName: isMine
+          ? (currentUser?.displayName.split(" ")[0] ?? "You")
+          : lock.holder_user_id.slice(0, 6),
+        fencingToken: lock.fencing_token,
+        color: isMine ? "#F2542D" : colorForUser(lock.holder_user_id),
+        pending: false,
+        holderUserId: lock.holder_user_id,
+      };
+      if (isMine) {
+        liveWsClientInstance?.trackHeldLock(lock.node_uuid_path, lock.fencing_token);
+      }
+    }
+    locksMap = nextLocks;
+    useSceneDocStore.setState({
+      nodes: materializeTree(binding.getNodesSnapshot(), locksMap),
+      environment: binding.getEnvironment(),
+      serverAckCursor: snapshot.branch_sequence,
+      canUndo: binding.canUndo(),
+      canRedo: binding.canRedo(),
+    });
+
+    const db = resolveOfflineDb();
+    await Promise.allSettled([
+      db.saveLocalSnapshot({
+        branch_id: branchId,
+        snapshot_bytes: binding.encodeFullStateV1(),
+        server_ack_cursor: snapshot.branch_sequence,
+        updated_at_ms: Date.now(),
+      }),
+      db.saveStateVector(branchId, binding.encodeStateVectorV1()),
+    ]);
+
+    const remaining = (await db.listPendingOps(branchId)).filter(
+      (op) => op.status === "PENDING"
+    );
+    if (token !== connectToken || sceneBinding !== binding) return;
+
+    const client = liveWsClientInstance;
+    for (const op of remaining) {
+      if (token !== connectToken || sceneBinding !== binding) break;
+      // Re-apply surviving local pending edits on top of the authoritative snapshot.
+      binding.applyRemoteUpdate(op.update_bytes);
+      if (
+        client &&
+        useSceneDocStore.getState().liveWsState === "CONNECTED" &&
+        !useSceneDocStore.getState().isOffline
+      ) {
+        client.sendCrdtUpdate(
+          op.client_op_id,
+          op.payload_hash,
+          op.update_bytes,
+          lockProofsForRecord(op)
+        );
+      }
+    }
+    scheduleStateVectorPersist(branchId);
+  } catch (err) {
+    if (token !== connectToken) return;
+    useAuthStore
+      .getState()
+      .showToast(
+        err instanceof Error
+          ? err.message
+          : "Gagal memuat ulang snapshot authoritative dari server."
+      );
+  }
 }
 
 export interface SceneDocState {
@@ -238,7 +515,6 @@ export interface SceneDocState {
   selectedNodeIds: string[];
   canUndo: boolean;
   canRedo: boolean;
-  nextFencingToken: number;
   remoteCursors: RemoteCursor[];
   collaborators: CollaboratorPresence[];
   isOffline: boolean;
@@ -248,6 +524,8 @@ export interface SceneDocState {
 
   connectLiveBranchWs: (branchId: string) => Promise<void>;
   disconnectLiveBranchWs: () => void;
+  resetForLogout: () => void;
+  hydrateSandboxScene: () => void;
   sendLiveCursor: (pos: [number, number, number]) => void;
   setActiveGlb: (url: string | null, fileName: string | null) => void;
   selectNode: (id: string, additive?: boolean) => void;
@@ -295,7 +573,6 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
   selectedNodeIds: ["root/chassis/spoiler_rear"],
   canUndo: false,
   canRedo: false,
-  nextFencingToken: 49,
   remoteCursors: SANDBOX_REMOTE_CURSORS,
   collaborators: [],
   isOffline: false,
@@ -310,13 +587,52 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
     ) {
       return;
     }
-    liveWsClientInstance?.disconnect();
+
+    // Generation guard: any prior connect/disconnect becomes stale (`SA7-02`).
+    const token = ++connectToken;
+    clearStateVectorTimer();
+
+    if (liveWsClientInstance) {
+      const prevClient = liveWsClientInstance;
+      liveWsClientInstance = null;
+      prevClient.disconnect();
+    }
+
+    // Per-branch Y.Doc isolation: destroy the previous binding and create a fresh
+    // one so branch A's nodes/undo history can never leak into branch B (`AUDIT-P1-26`).
+    const prevBinding = sceneBinding;
+    const nextBinding = createSceneBinding(branchId);
+    sceneBinding = nextBinding;
+    prevBinding.destroy();
+
+    locksMap = {};
+    useSceneDocStore.setState({
+      liveWsState: "CONNECTING",
+      nodes: materializeTree(nextBinding.getNodesSnapshot(), locksMap),
+      environment: nextBinding.getEnvironment(),
+      canUndo: false,
+      canRedo: false,
+      remoteCursors: [],
+      collaborators: [],
+      rollbackBanner: null,
+      offlineOps: [],
+      serverAckCursor: 0,
+    });
+
+    if (token !== connectToken) return;
+
+    const db = resolveOfflineDb();
+    const engine = new TesseraSyncEngine(db);
+    let client: LiveBranchWsClient | null = null;
+
+    const isCurrent = () => token === connectToken && sceneBinding === nextBinding;
 
     const applyActiveLock = (
       nodeUuidPath: string,
       holderUserId: string,
       fencingToken: number
     ) => {
+      if (!isCurrent()) return;
       const currentUser = useAuthStore.getState().currentUser;
       const members = useGovernanceStore.getState().members;
       const memberName =
@@ -324,61 +640,148 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
           ? currentUser.displayName.split(" ")[0]
           : members.find((m) => m.user_id === holderUserId)?.displayName.split(" ")[0];
       const displayName = memberName ?? holderUserId.slice(0, 6);
-      const color = holderUserId === currentUser?.id ? "#F2542D" : colorForUser(holderUserId);
+      const isMine = holderUserId === currentUser?.id;
       locksMap = {
         ...locksMap,
-        [nodeUuidPath]: { displayName, fencingToken, color },
+        [nodeUuidPath]: {
+          displayName,
+          fencingToken,
+          color: isMine ? "#F2542D" : colorForUser(holderUserId),
+          pending: false,
+          holderUserId,
+        },
       };
-      if (holderUserId === currentUser?.id) {
-        liveWsClientInstance?.trackHeldLock(nodeUuidPath, fencingToken);
+      if (isMine) {
+        client?.trackHeldLock(nodeUuidPath, fencingToken);
       }
-      set({ nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap) });
+      set({ nodes: materializeTree(nextBinding.getNodesSnapshot(), locksMap) });
+    };
+
+    const confirmOwnLock = (nodeUuidPath: string, fencingToken: number) => {
+      if (!isCurrent()) return;
+      const currentUser = useAuthStore.getState().currentUser;
+      if (!currentUser) return;
+      const me = currentUser.displayName.split(" ")[0] ?? "You";
+      locksMap = {
+        ...locksMap,
+        [nodeUuidPath]: {
+          displayName: me,
+          fencingToken,
+          color: "#F2542D",
+          pending: false,
+          holderUserId: currentUser.id,
+        },
+      };
+      client?.trackHeldLock(nodeUuidPath, fencingToken);
+      set({ nodes: materializeTree(nextBinding.getNodesSnapshot(), locksMap) });
     };
 
     const clearLock = (nodeUuidPath: string) => {
+      if (!isCurrent()) return;
+      if (!(nodeUuidPath in locksMap)) return;
       const next = { ...locksMap };
       delete next[nodeUuidPath];
       locksMap = next;
-      liveWsClientInstance?.untrackHeldLock(nodeUuidPath);
-      set({ nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap) });
+      client?.untrackHeldLock(nodeUuidPath);
+      set({ nodes: materializeTree(nextBinding.getNodesSnapshot(), locksMap) });
     };
 
-    const client = new LiveBranchWsClient(
+    client = new LiveBranchWsClient(
       {
-        onStateChange: (liveWsState) => set({ liveWsState }),
+        onStateChange: (liveWsState) => {
+          if (!isCurrent()) return;
+          set({ liveWsState });
+        },
         onSnapshotBootstrap: (snapshot) => {
-          locksMap = {};
+          if (!isCurrent()) return;
+          const updateBytes = snapshot.state_update_b64
+            ? base64ToUint8(snapshot.state_update_b64)
+            : new Uint8Array();
+          nextBinding.replaceWithRemoteState(updateBytes);
+
+          const currentUser = useAuthStore.getState().currentUser;
+          const nextLocks: Record<string, SceneNodeLock> = {};
           for (const lock of snapshot.active_locks) {
-            const currentUser = useAuthStore.getState().currentUser;
-            const displayName =
-              currentUser?.id === lock.holder_user_id
-                ? (currentUser.displayName.split(" ")[0] ?? "You")
-                : lock.holder_user_id.slice(0, 6);
-            locksMap[lock.node_uuid_path] = {
-              displayName,
+            const isMine = Boolean(currentUser && lock.holder_user_id === currentUser.id);
+            nextLocks[lock.node_uuid_path] = {
+              displayName: isMine
+                ? (currentUser?.displayName.split(" ")[0] ?? "You")
+                : lock.holder_user_id.slice(0, 6),
               fencingToken: lock.fencing_token,
-              color:
-                lock.holder_user_id === currentUser?.id
-                  ? "#F2542D"
-                  : colorForUser(lock.holder_user_id),
+              color: isMine ? "#F2542D" : colorForUser(lock.holder_user_id),
+              pending: false,
+              holderUserId: lock.holder_user_id,
             };
+            if (isMine) {
+              client?.trackHeldLock(lock.node_uuid_path, lock.fencing_token);
+            }
           }
-          if (snapshot.state_update_b64) {
-            sceneBinding.applyRemoteUpdate(base64ToUint8(snapshot.state_update_b64));
-          }
+          locksMap = nextLocks;
           set({
+            nodes: materializeTree(nextBinding.getNodesSnapshot(), locksMap),
+            environment: nextBinding.getEnvironment(),
             serverAckCursor: snapshot.branch_sequence,
+            canUndo: nextBinding.canUndo(),
+            canRedo: nextBinding.canRedo(),
             remoteCursors: [],
-            nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap),
           });
+          set({ collaborators: [] });
+
+          void db
+            .saveLocalSnapshot({
+              branch_id: branchId,
+              snapshot_bytes: nextBinding.encodeFullStateV1(),
+              server_ack_cursor: snapshot.branch_sequence,
+              updated_at_ms: Date.now(),
+            })
+            .catch((err) => {
+              showPersistError(
+                err instanceof Error
+                  ? `Gagal menyimpan snapshot lokal: ${err.message}`
+                  : "Gagal menyimpan snapshot lokal."
+              );
+            });
+          void db.saveStateVector(branchId, nextBinding.encodeStateVectorV1()).catch((err) => {
+            showPersistError(
+              err instanceof Error
+                ? `Gagal menyimpan state vector: ${err.message}`
+                : "Gagal menyimpan state vector."
+            );
+          });
+          void refreshPendingOpsFromDb(branchId, token);
         },
         onEvent: (evt) => {
+          if (!isCurrent()) return;
           if (evt.event === "NodeLockAcquired") {
             applyActiveLock(
               evt.data.node_uuid_path,
               evt.data.holder_user_id,
               evt.data.fencing_token
             );
+          } else if (evt.event === "NodeLockRenewed") {
+            const path = evt.data.node_uuid_path;
+            const existing = locksMap[path];
+            const currentUser = useAuthStore.getState().currentUser;
+            if (existing) {
+              locksMap = {
+                ...locksMap,
+                [path]: {
+                  ...existing,
+                  fencingToken: evt.data.fencing_token,
+                  pending: false,
+                },
+              };
+              if (
+                existing.holderUserId === currentUser?.id ||
+                existing.pending ||
+                client?.getHeldLockToken(path) === evt.data.fencing_token
+              ) {
+                client?.trackHeldLock(path, evt.data.fencing_token);
+              }
+              set({ nodes: materializeTree(nextBinding.getNodesSnapshot(), locksMap) });
+            } else if (client?.getHeldLockToken(path) === evt.data.fencing_token) {
+              client?.trackHeldLock(path, evt.data.fencing_token);
+            }
           } else if (evt.event === "NodeLockReleased" || evt.event === "NodeLockExpired") {
             clearLock(evt.data.node_uuid_path);
           } else if (evt.event === "UserJoined") {
@@ -433,51 +836,244 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
             });
           } else if (evt.event === "CrdtUpdate") {
             if (evt.data.update_bytes) {
-              sceneBinding.applyRemoteUpdate(base64ToUint8(evt.data.update_bytes));
+              nextBinding.applyRemoteUpdate(base64ToUint8(evt.data.update_bytes));
+              scheduleStateVectorPersist(branchId);
             }
-            set((s) => ({ serverAckCursor: s.serverAckCursor + 1 }));
+          } else if (evt.event === "BranchUpdated") {
+            const data = evt.data as typeof evt.data & {
+              requires_full_reload?: boolean;
+              branch_sequence?: number;
+            };
+            if (data.branch_id && data.branch_id !== branchId) return;
+            if (data.requires_full_reload === true) {
+              // Merge / release epoch change: full authoritative reload (`AUDIT-P0-06`).
+              void reloadAuthoritativeState(branchId, token);
+            }
           }
         },
-        onAck: (ack) => {
-          if (ack.accepted && ack.branch_sequence > 0) {
+        onAck: (ack, _frame, kind, lockNodeUuidPath) => {
+          if (!isCurrent()) return;
+          const effectiveKind: "CrdtUpdate" | "Lock" | "Replay" | undefined =
+            kind ??
+            (ack.client_op_id
+              ? "CrdtUpdate"
+              : typeof ack.fencing_token === "number"
+                ? "Lock"
+                : undefined);
+
+          if (effectiveKind === "Lock") {
+            if (lockNodeUuidPath) {
+              if (
+                ack.accepted &&
+                typeof ack.fencing_token === "number" &&
+                ack.fencing_token > 0
+              ) {
+                confirmOwnLock(lockNodeUuidPath, ack.fencing_token);
+              } else if (!ack.accepted) {
+                const existing = locksMap[lockNodeUuidPath];
+                if (existing?.pending) {
+                  const next = { ...locksMap };
+                  delete next[lockNodeUuidPath];
+                  locksMap = next;
+                  set({ nodes: materializeTree(nextBinding.getNodesSnapshot(), locksMap) });
+                }
+                useAuthStore
+                  .getState()
+                  .showToast(
+                    `Permintaan lock ditolak server (${ack.error_code ?? "ERR_LOCK_REJECTED"}).`
+                  );
+              }
+            }
+            // NEVER advance server_ack_cursor from lock ACKs (`AUDIT-P1-17`).
+            return;
+          }
+
+          if (!ack.accepted) return;
+
+          if (ack.client_op_id) {
+            set((s) => ({
+              offlineOps: s.offlineOps.filter((op) => op.clientOpId !== ack.client_op_id),
+            }));
+          }
+          if (
+            (effectiveKind === "CrdtUpdate" || effectiveKind === "Replay") &&
+            ack.branch_sequence > 0
+          ) {
             set((s) => ({
               serverAckCursor: Math.max(s.serverAckCursor, ack.branch_sequence),
             }));
+            scheduleStateVectorPersist(branchId);
           }
         },
         onSelectiveRollback: (notices) => {
+          if (!isCurrent()) return;
           const first = notices[0];
           if (!first) return;
-          set((s) => ({
-            rollbackBanner: first,
-            offlineOps: [
-              ...s.offlineOps,
-              ...notices.map((n) => ({
+          set((s) => {
+            const merged = new Map(s.offlineOps.map((op) => [op.clientOpId, op]));
+            for (const n of notices) {
+              const existing = merged.get(n.clientOpId);
+              merged.set(n.clientOpId, {
                 clientOpId: n.clientOpId,
                 nodeUuidPath: n.nodeUuidPath,
-                fencingToken: 0,
-                payloadHash: n.errorCode,
-                status: "ROLLED_BACK" as const,
+                fencingToken: existing?.fencingToken ?? 0,
+                payloadHash: existing?.payloadHash ?? n.errorCode,
+                status:
+                  n.errorCode === "ERR_IDEMPOTENCY_PAYLOAD_MISMATCH" ||
+                  n.errorCode === "ERR_PAYLOAD_HASH_MISMATCH"
+                    ? "PAYLOAD_MISMATCH"
+                    : "ROLLED_BACK",
                 reason: n.message,
-                createdAt: new Date(n.occurredAtMs).toISOString().slice(11, 19),
-              })),
-            ],
-          }));
+                createdAt:
+                  existing?.createdAt ?? new Date(n.occurredAtMs).toISOString().slice(11, 19),
+              });
+            }
+            return {
+              rollbackBanner: first,
+              offlineOps: Array.from(merged.values()),
+            };
+          });
+          void reloadAuthoritativeState(branchId, token);
+        },
+        onReconnected: () => {
+          if (!isCurrent()) return;
+          scheduleStateVectorPersist(branchId);
+          void refreshPendingOpsFromDb(branchId, token);
+        },
+        onError: (reason) => {
+          if (!isCurrent()) return;
+          useAuthStore.getState().showToast(reason);
         },
       },
-      undefined
+      engine
     );
 
     liveWsClientInstance = client;
     // Fetch REST snapshot bootstrap first so full scene state & active locks appear immediately
     await client.bootstrapFromRestSnapshot(branchId);
+    if (token !== connectToken) {
+      client.disconnect();
+      return;
+    }
     await client.connect(branchId);
+    if (token !== connectToken) {
+      client.disconnect();
+    }
   },
 
   disconnectLiveBranchWs: () => {
-    liveWsClientInstance?.disconnect();
+    connectToken += 1;
+    clearStateVectorTimer();
+    const prevClient = liveWsClientInstance;
     liveWsClientInstance = null;
-    set({ liveWsState: "DISCONNECTED", collaborators: [] });
+    prevClient?.disconnect();
+    locksMap = {};
+    set({
+      liveWsState: "DISCONNECTED",
+      collaborators: [],
+      remoteCursors: [],
+      rollbackBanner: null,
+      offlineOps: [],
+      nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap),
+    });
+  },
+
+  resetForLogout: () => {
+    connectToken += 1;
+    clearStateVectorTimer();
+    const prevClient = liveWsClientInstance;
+    liveWsClientInstance = null;
+    prevClient?.disconnect();
+
+    const prevBinding = sceneBinding;
+    const freshBinding = createSceneBinding("");
+    sceneBinding = freshBinding;
+    prevBinding.destroy();
+    locksMap = {};
+
+    const prevGlb = get().activeGlbUrl;
+    if (prevGlb && prevGlb.startsWith("blob:")) {
+      try {
+        URL.revokeObjectURL(prevGlb);
+      } catch {
+        // ignore revoke errors
+      }
+    }
+
+    set({
+      liveWsState: "DISCONNECTED",
+      activeGlbUrl: null,
+      activeGlbFileName: null,
+      nodes: materializeTree(freshBinding.getNodesSnapshot(), locksMap),
+      environment: freshBinding.getEnvironment(),
+      selectedNodeId: "",
+      selectedNodeIds: [],
+      canUndo: false,
+      canRedo: false,
+      remoteCursors: [],
+      collaborators: [],
+      isOffline: false,
+      serverAckCursor: 0,
+      offlineOps: [],
+      rollbackBanner: null,
+    });
+
+    // Clear the last-active tenant DB and the current-user namespaced DB so logout
+    // always purges offline queues even if auth state changed first (`SA7-06`).
+    const dbsToClear = new Map<string, OfflineSyncDb>();
+    dbsToClear.set(offlineDb.dbName, offlineDb);
+    const currentUserId = useAuthStore.getState().currentUser?.id ?? null;
+    if (currentUserId) {
+      const userDb = new OfflineSyncDb(TESSERA_IDB_NAME, currentUserId);
+      dbsToClear.set(userDb.dbName, userDb);
+    }
+    if (offlineDbUserId) {
+      const trackedUserDb = new OfflineSyncDb(TESSERA_IDB_NAME, offlineDbUserId);
+      dbsToClear.set(trackedUserDb.dbName, trackedUserDb);
+    }
+    offlineDbUserId = null;
+    offlineDb = new OfflineSyncDb(TESSERA_IDB_NAME, null);
+    for (const db of dbsToClear.values()) {
+      void db.clearAll().catch((err) => {
+        showPersistError(
+          err instanceof Error
+            ? `Gagal membersihkan IndexedDB offline saat logout: ${err.message}`
+            : "Gagal membersihkan IndexedDB offline saat logout."
+        );
+      });
+    }
+  },
+
+  hydrateSandboxScene: () => {
+    connectToken += 1;
+    clearStateVectorTimer();
+    const prevClient = liveWsClientInstance;
+    liveWsClientInstance = null;
+    prevClient?.disconnect();
+
+    const prevBinding = sceneBinding;
+    const freshBinding = createSceneBinding("");
+    sceneBinding = freshBinding;
+    prevBinding.destroy();
+    freshBinding.seedNodes(SANDBOX_SCENE_NODES, SANDBOX_ASSET_VER_ID);
+    locksMap = { ...SANDBOX_INITIAL_LOCKS };
+    set({
+      liveWsState: "DISCONNECTED",
+      activeGlbUrl: null,
+      activeGlbFileName: null,
+      nodes: materializeTree(freshBinding.getNodesSnapshot(), locksMap),
+      environment: freshBinding.getEnvironment(),
+      selectedNodeId: "root/chassis/spoiler_rear",
+      selectedNodeIds: ["root/chassis/spoiler_rear"],
+      canUndo: false,
+      canRedo: false,
+      remoteCursors: SANDBOX_REMOTE_CURSORS,
+      collaborators: [],
+      isOffline: false,
+      serverAckCursor: 1428,
+      offlineOps: SANDBOX_OFFLINE_OPS,
+      rollbackBanner: null,
+    });
   },
 
   sendLiveCursor: (pos) => {
@@ -520,47 +1116,83 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
     }),
 
   toggleNodeLock: (id) => {
-    const me = useAuthStore.getState().currentUser?.displayName.split(" ")[0] ?? "You";
+    const auth = useAuthStore.getState();
+    const currentUser = auth.currentUser;
+    const me = currentUser?.displayName.split(" ")[0] ?? "You";
     const target = get().nodes.find((n) => n.id === id);
     if (!target) return;
-    if (target.lockedBy && target.lockedBy.displayName !== me) {
-      useAuthStore
-        .getState()
-        .showToast(
-          `Node terkunci oleh ${target.lockedBy.displayName} (fencing token #${target.lockedBy.fencingToken}).`
-        );
+
+    const existing = locksMap[id] ?? null;
+    const isMine = existing
+      ? existing.holderUserId
+        ? existing.holderUserId === currentUser?.id
+        : existing.displayName === me
+      : false;
+
+    if (existing && !isMine) {
+      auth.showToast(
+        `Node terkunci oleh ${existing.displayName} (fencing token #${existing.fencingToken}).`
+      );
       return;
     }
-    if (target.lockedBy && target.lockedBy.displayName === me) {
-      if (liveWsClientInstance && get().liveWsState === "CONNECTED") {
-        liveWsClientInstance.sendReleaseNodeLock(id, target.lockedBy.fencingToken);
+
+    if (existing && isMine) {
+      if (existing.pending) {
+        const next = { ...locksMap };
+        delete next[id];
+        locksMap = next;
+        set({ nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap) });
+        auth.showToast(`Permintaan lock pada ${target.name} dibatalkan.`);
+        return;
+      }
+      if (
+        liveWsClientInstance &&
+        get().liveWsState === "CONNECTED" &&
+        existing.fencingToken > 0
+      ) {
+        liveWsClientInstance.sendReleaseNodeLock(id, existing.fencingToken);
         liveWsClientInstance.untrackHeldLock(id);
       }
       const next = { ...locksMap };
       delete next[id];
       locksMap = next;
       set({ nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap) });
-      useAuthStore.getState().showToast(`Lock pada ${target.name} dilepas.`);
+      auth.showToast(`Lock pada ${target.name} dilepas.`);
       return;
     }
-    const token = get().nextFencingToken;
-    if (liveWsClientInstance && get().liveWsState === "CONNECTED") {
-      liveWsClientInstance.sendAcquireNodeLock(id, crypto.randomUUID());
+
+    if (!liveWsClientInstance || get().liveWsState !== "CONNECTED" || !currentUser) {
+      auth.showToast(
+        `Lock node memerlukan koneksi WebSocket live (${target.name}).`
+      );
+      return;
+    }
+
+    const acquireRequestId = crypto.randomUUID();
+    const sent = liveWsClientInstance.sendAcquireNodeLock(id, acquireRequestId);
+    if (!sent) {
+      auth.showToast(`Gagal mengirim permintaan lock untuk ${target.name}.`);
+      return;
     }
     locksMap = {
       ...locksMap,
-      [id]: { displayName: me, fencingToken: token, color: "#F2542D" },
+      [id]: {
+        displayName: me,
+        fencingToken: 0,
+        color: "#F2542D",
+        pending: true,
+        holderUserId: currentUser.id,
+      },
     };
-    set({
-      nextFencingToken: token + 1,
-      nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap),
-    });
-    useAuthStore.getState().showToast(`Lock diperoleh pada ${target.name} (token #${token}).`);
+    set({ nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap) });
+    auth.showToast(
+      `Meminta lock pada ${target.name} — menunggu fencing token dari server...`
+    );
   },
 
   acquireLockIfFree: (id) => {
     const target = get().nodes.find((n) => n.id === id);
-    if (!target || target.lockedBy) return;
+    if (!target || locksMap[id]) return;
     get().toggleNodeLock(id);
   },
 
@@ -721,38 +1353,62 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
     })),
 
   flushOfflineQueue: () => {
-    const branchId = useGovernanceStore.getState().activeBranchId;
-    if (liveWsClientInstance && get().liveWsState === "CONNECTED") {
-      void offlineDb
-        .listPendingOps(branchId)
-        .then((ops) => {
-          for (const op of ops) {
-            if (op.status !== "PENDING") continue;
-            liveWsClientInstance?.sendCrdtUpdate(
-              op.client_op_id,
-              op.payload_hash,
-              op.update_bytes,
-              [
-                {
-                  node_uuid_path: op.node_uuid_path,
-                  fencing_token: op.last_known_fencing_token,
-                },
-              ]
-            );
-          }
-        })
-        .catch(() => {
-          // ignore IDB errors
-        });
+    const branchId =
+      sceneBinding.getBranchId() || useGovernanceStore.getState().activeBranchId;
+    const client = liveWsClientInstance;
+    if (!client || get().liveWsState !== "CONNECTED") {
+      useAuthStore
+        .getState()
+        .showToast(
+          "Tidak dapat flush antrian: WebSocket belum terhubung. Operasi tetap tersimpan di IndexedDB."
+        );
+      return;
     }
-    set((s) => {
-      const pendingCount = s.offlineOps.filter((o) => o.status === "PENDING").length;
-      return {
-        isOffline: false,
-        serverAckCursor: s.serverAckCursor + pendingCount,
-        offlineOps: s.offlineOps.filter((o) => o.status !== "PENDING"),
-      };
-    });
+    if (!branchId) {
+      useAuthStore.getState().showToast("Branch aktif belum tersedia untuk flush antrian.");
+      return;
+    }
+
+    const token = connectToken;
+    const db = resolveOfflineDb();
+    void db
+      .listPendingOps(branchId)
+      .then((ops) => {
+        if (token !== connectToken || liveWsClientInstance !== client) return;
+        const pending = ops.filter((op) => op.status === "PENDING");
+        let sent = 0;
+        for (const op of pending) {
+          if (get().liveWsState !== "CONNECTED") break;
+          const ok = client.sendCrdtUpdate(
+            op.client_op_id,
+            op.payload_hash,
+            op.update_bytes,
+            lockProofsForRecord(op)
+          );
+          if (ok) sent += 1;
+        }
+        if (sent > 0) {
+          set({ isOffline: false });
+          useAuthStore
+            .getState()
+            .showToast(`Mengirim ${sent} operasi tertunda; menunggu ACK server.`);
+        } else if (pending.length === 0) {
+          set({ isOffline: false });
+        } else {
+          useAuthStore
+            .getState()
+            .showToast("Gagal mengirim antrian operasi (WebSocket tidak siap).");
+        }
+        // UI queue and server_ack_cursor are only cleared/advanced by accepted ACKs.
+        scheduleStateVectorPersist(branchId);
+      })
+      .catch((err) => {
+        showPersistError(
+          err instanceof Error
+            ? `Gagal membaca antrian IndexedDB: ${err.message}`
+            : "Gagal membaca antrian IndexedDB."
+        );
+      });
   },
 }));
 

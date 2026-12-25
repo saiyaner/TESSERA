@@ -15,6 +15,7 @@ import type {
   CreateOrganizationRequest,
   CreateSceneRequest,
   CreateWorkspaceRequest,
+  GuestReviewBootstrapDto,
   GuestShareLinkDto,
   InitiateUploadRequest,
   InitiateUploadResponse,
@@ -26,18 +27,50 @@ import type {
   MfaEnrollResponse,
   MfaVerifyRequest,
   OrganizationDto,
+  PasswordResetCompleteRequest,
+  PasswordResetCompleteResponse,
+  PasswordResetRequest,
+  PasswordResetResponse,
+  PasswordResetTokenValidatedResponse,
+  PasswordResetVerifyRequest,
   RefreshTokenResponse,
   RegisterRequest,
   ReleaseApprovalDto,
   ReleaseGateEvaluationDto,
   ResolveMergeRequest,
   SceneDto,
+  SessionListResponse,
+  SessionRevokeResponse,
   SetActiveAssetVersionRequest,
   SpatialAnnotationDto,
   UpdateAnnotationRequest,
   UpdateSceneRequest,
   WorkspaceDto,
 } from "../types/protocol";
+
+const AUTH_REFRESH_LOCK_NAME = "tessera_auth_refresh";
+const AUTH_BROADCAST_CHANNEL = "tessera_auth";
+const TOKEN_SHARE_FRESH_MS = 15_000;
+const UPLOAD_TIMEOUT_MS = 60_000;
+const UPLOAD_MAX_ATTEMPTS = 3;
+
+interface AuthBroadcastMessage {
+  type: "access-token";
+  token: string;
+  at: number;
+}
+
+interface LockManagerLike {
+  request<T>(
+    name: string,
+    options: { mode?: "exclusive" | "shared" },
+    callback: () => Promise<T>
+  ): Promise<T>;
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 const DEFAULT_API_BASE = "http://localhost:8080/api/v1";
 const DEFAULT_WS_BASE = "ws://localhost:8080/ws/v1";
@@ -67,6 +100,11 @@ export class ApiClientError extends Error {
 class TesseraApiClient {
   private accessToken: string | null = null;
   private refreshPromise: Promise<string | null> | null = null;
+  private onAuthLost: (() => void) | null = null;
+  private authLostNotified = false;
+  private authChannel: BroadcastChannel | null = null;
+  private lastBroadcastToken: string | null = null;
+  private lastBroadcastAt = 0;
 
   getAccessToken(): string | null {
     return this.accessToken;
@@ -74,6 +112,74 @@ class TesseraApiClient {
 
   setAccessToken(token: string | null): void {
     this.accessToken = token;
+    if (token) {
+      this.authLostNotified = false;
+    }
+  }
+
+  /**
+   * Registers a listener invoked when a rotating refresh attempt fails after a 401,
+   * so `useAuthStore` exits live mode instead of silently falling back to fixtures.
+   */
+  setOnAuthLost(callback: (() => void) | null): void {
+    this.onAuthLost = callback;
+  }
+
+  private notifyAuthLost(): void {
+    if (this.authLostNotified) return;
+    this.authLostNotified = true;
+    try {
+      this.onAuthLost?.();
+    } catch {
+      // Never let an auth listener exception break request cleanup.
+    }
+  }
+
+  private ensureAuthChannel(): BroadcastChannel | null {
+    if (this.authChannel) return this.authChannel;
+    if (typeof BroadcastChannel === "undefined") {
+      return null;
+    }
+    try {
+      const channel = new BroadcastChannel(AUTH_BROADCAST_CHANNEL);
+      channel.onmessage = (event: MessageEvent) => {
+        const msg = event.data as Partial<AuthBroadcastMessage> | null;
+        if (
+          msg &&
+          msg.type === "access-token" &&
+          typeof msg.token === "string" &&
+          msg.token.length > 0
+        ) {
+          this.accessToken = msg.token;
+          this.authLostNotified = false;
+          this.lastBroadcastToken = msg.token;
+          this.lastBroadcastAt = typeof msg.at === "number" ? msg.at : Date.now();
+        }
+      };
+      // Node's BroadcastChannel exposes unref(); avoid keeping test processes alive.
+      const maybeUnref = (channel as unknown as { unref?: () => void }).unref;
+      if (typeof maybeUnref === "function") {
+        maybeUnref.call(channel);
+      }
+      this.authChannel = channel;
+      return channel;
+    } catch {
+      return null;
+    }
+  }
+
+  private broadcastAccessToken(token: string): void {
+    const at = Date.now();
+    this.lastBroadcastToken = token;
+    this.lastBroadcastAt = at;
+    const channel = this.ensureAuthChannel();
+    if (!channel) return;
+    try {
+      const msg: AuthBroadcastMessage = { type: "access-token", token, at };
+      channel.postMessage(msg);
+    } catch {
+      // Cross-tab token sharing is best-effort; lock serialization still protects refresh.
+    }
   }
 
   private async request<T>(
@@ -86,8 +192,9 @@ class TesseraApiClient {
     if (options.body && !headers.has("Content-Type")) {
       headers.set("Content-Type", "application/json");
     }
-    if (this.accessToken) {
-      headers.set("Authorization", `Bearer ${this.accessToken}`);
+    const tokenAtRequest = this.accessToken;
+    if (tokenAtRequest) {
+      headers.set("Authorization", `Bearer ${tokenAtRequest}`);
     }
 
     let response: Response;
@@ -114,7 +221,7 @@ class TesseraApiClient {
       !path.startsWith("/auth/register") &&
       !path.startsWith("/auth/refresh")
     ) {
-      const refreshed = await this.refreshAccessToken();
+      const refreshed = await this.refreshAccessToken(tokenAtRequest);
       if (refreshed) {
         return this.request<T>(path, options, false);
       }
@@ -133,25 +240,80 @@ class TesseraApiClient {
       throw new ApiClientError(response.status, code, message, false);
     }
 
-    if (response.status === 204) {
+    if (response.status === 204 || response.status === 205) {
       return undefined as T;
     }
-    return (await response.json()) as T;
+    if (response.headers.get("content-length") === "0") {
+      try {
+        await response.text();
+      } catch {
+        // Ignore empty-body read failures.
+      }
+      return undefined as T;
+    }
+    const rawText = await response.text();
+    if (!rawText || rawText.trim().length === 0) {
+      return undefined as T;
+    }
+    try {
+      return JSON.parse(rawText) as T;
+    } catch {
+      throw new ApiClientError(
+        response.status,
+        "ERR_INVALID_JSON",
+        "Server returned a malformed JSON response body",
+        false
+      );
+    }
   }
 
-  async refreshAccessToken(): Promise<string | null> {
+  async refreshAccessToken(failedToken?: string | null): Promise<string | null> {
     if (this.refreshPromise) return this.refreshPromise;
     this.refreshPromise = (async () => {
+      const performRefresh = async (): Promise<string | null> => {
+        // Another tab may have already rotated and broadcast a fresh token while
+        // this tab waited on the exclusive cross-tab lock.
+        if (failedToken !== undefined && this.accessToken && this.accessToken !== failedToken) {
+          this.authLostNotified = false;
+          return this.accessToken;
+        }
+        if (
+          failedToken === undefined &&
+          this.accessToken &&
+          this.lastBroadcastToken === this.accessToken &&
+          Date.now() - this.lastBroadcastAt < TOKEN_SHARE_FRESH_MS
+        ) {
+          return this.accessToken;
+        }
+        try {
+          const res = await this.request<RefreshTokenResponse>(
+            "/auth/refresh",
+            { method: "POST" },
+            false
+          );
+          this.accessToken = res.access_token;
+          this.authLostNotified = false;
+          this.broadcastAccessToken(res.access_token);
+          return res.access_token;
+        } catch {
+          this.accessToken = null;
+          this.notifyAuthLost();
+          return null;
+        }
+      };
+
       try {
-        const res = await this.request<RefreshTokenResponse>(
-          "/auth/refresh",
-          { method: "POST" },
-          false
-        );
-        this.accessToken = res.access_token;
-        return res.access_token;
+        const locks =
+          typeof navigator !== "undefined"
+            ? (navigator as Navigator & { locks?: LockManagerLike }).locks
+            : undefined;
+        if (locks && typeof locks.request === "function") {
+          return await locks.request(AUTH_REFRESH_LOCK_NAME, { mode: "exclusive" }, performRefresh);
+        }
+        return await performRefresh();
       } catch {
         this.accessToken = null;
+        this.notifyAuthLost();
         return null;
       } finally {
         this.refreshPromise = null;
@@ -169,7 +331,7 @@ class TesseraApiClient {
       method: "POST",
       body: JSON.stringify(req),
     });
-    this.accessToken = res.access_token;
+    this.setAccessToken(res.access_token);
     return res;
   }
 
@@ -178,8 +340,58 @@ class TesseraApiClient {
       method: "POST",
       body: JSON.stringify(req),
     });
-    this.accessToken = res.access_token;
+    this.setAccessToken(res.access_token);
     return res;
+  }
+
+  async logoutSession(): Promise<SessionRevokeResponse> {
+    return this.request<SessionRevokeResponse>("/auth/sessions", {
+      method: "DELETE",
+      credentials: "include",
+    });
+  }
+
+  async listSessions(): Promise<SessionListResponse> {
+    return this.request<SessionListResponse>("/auth/sessions", { method: "GET" });
+  }
+
+  async requestPasswordReset(email: string): Promise<PasswordResetResponse> {
+    const body: PasswordResetRequest = { email };
+    return this.request<PasswordResetResponse>(
+      "/auth/password-reset/request",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      false
+    );
+  }
+
+  async verifyPasswordReset(token: string): Promise<PasswordResetTokenValidatedResponse> {
+    const body: PasswordResetVerifyRequest = { token };
+    return this.request<PasswordResetTokenValidatedResponse>(
+      "/auth/password-reset/verify",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      false
+    );
+  }
+
+  async completePasswordReset(
+    token: string,
+    newPassword: string
+  ): Promise<PasswordResetCompleteResponse> {
+    const body: PasswordResetCompleteRequest = { token, new_password: newPassword };
+    return this.request<PasswordResetCompleteResponse>(
+      "/auth/password-reset/complete",
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+      false
+    );
   }
 
   async issueWsTicket(req: IssueWsTicketRequest): Promise<IssueWsTicketResponse> {
@@ -402,6 +614,27 @@ class TesseraApiClient {
     });
   }
 
+  async redeemGuestLink(rawToken: string): Promise<GuestReviewBootstrapDto> {
+    const encodedToken = encodeURIComponent(rawToken);
+    try {
+      return await this.request<GuestReviewBootstrapDto>(
+        `/guest-reviews/${encodedToken}/redeem`,
+        { method: "GET" },
+        false
+      );
+    } catch (err) {
+      // Backend route is `/guest-reviews/{token}`; fall back when `/redeem` is absent.
+      if (err instanceof ApiClientError && err.status === 404) {
+        return this.request<GuestReviewBootstrapDto>(
+          `/guest-reviews/${encodedToken}`,
+          { method: "GET" },
+          false
+        );
+      }
+      throw err;
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Domain 7: Presigned Multipart S3 Uploads (`AC-09`)
   // ---------------------------------------------------------------------------
@@ -419,24 +652,121 @@ class TesseraApiClient {
     );
   }
 
-  async uploadPresignedPart(presignedUrl: string, chunk: Uint8Array): Promise<string> {
+  async uploadPresignedPart(
+    presignedUrl: string,
+    chunk: Uint8Array,
+    optionsOrSignal: { signal?: AbortSignal; maxAttempts?: number } | AbortSignal = {}
+  ): Promise<string> {
+    const options =
+      optionsOrSignal &&
+      typeof optionsOrSignal === "object" &&
+      "aborted" in optionsOrSignal
+        ? { signal: optionsOrSignal as AbortSignal }
+        : ((optionsOrSignal as { signal?: AbortSignal; maxAttempts?: number } | null | undefined) ??
+          {});
+    const maxAttempts = Math.max(
+      1,
+      Math.min(5, Math.floor(options.maxAttempts ?? UPLOAD_MAX_ATTEMPTS))
+    );
+    const externalSignal = options.signal;
+    const abortedError = () =>
+      new ApiClientError(0, "ERR_UPLOAD_ABORTED", "Presigned part upload aborted", true);
+
+    if (externalSignal?.aborted) throw abortedError();
+
     const body = new Blob([
       chunk.buffer.slice(chunk.byteOffset, chunk.byteOffset + chunk.byteLength) as ArrayBuffer,
     ]);
-    const res = await fetch(presignedUrl, {
-      method: "PUT",
-      body,
-    });
-    if (!res.ok) {
+    let lastError: ApiClientError | null = null;
+
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (externalSignal?.aborted) throw abortedError();
+
+      const controller = new AbortController();
+      let timedOut = false;
+      const onExternalAbort = () => controller.abort();
+      if (externalSignal) {
+        externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+      }
+      const timer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, UPLOAD_TIMEOUT_MS);
+
+      let res: Response | null = null;
+      try {
+        res = await fetch(presignedUrl, {
+          method: "PUT",
+          body,
+          signal: controller.signal,
+        });
+      } catch (err) {
+        if (externalSignal?.aborted) throw abortedError();
+        const message = timedOut
+          ? "Presigned part upload timed out after 60s"
+          : err instanceof Error
+            ? err.message
+            : "Network error during presigned part upload";
+        lastError = new ApiClientError(
+          0,
+          timedOut ? "ERR_S3_PART_UPLOAD_TIMEOUT" : "ERR_S3_PART_UPLOAD_FAILED",
+          message,
+          true
+        );
+      } finally {
+        clearTimeout(timer);
+        if (externalSignal) {
+          externalSignal.removeEventListener("abort", onExternalAbort);
+        }
+      }
+
+      if (!res) {
+        if (attempt < maxAttempts) {
+          await delay(Math.min(2000, 100 * 2 ** (attempt - 1)));
+          continue;
+        }
+        throw lastError ?? new ApiClientError(0, "ERR_S3_PART_UPLOAD_FAILED", "Presigned part upload failed", true);
+      }
+
+      if (res.ok) {
+        const etag = res.headers.get("ETag") ?? res.headers.get("etag");
+        if (!etag || etag.trim().length === 0) {
+          throw new ApiClientError(
+            res.status,
+            "ERR_S3_PART_ETAG_MISSING",
+            "S3 presigned part upload response did not include an ETag header",
+            false
+          );
+        }
+        return etag.replace(/^"+|"+$/g, "").trim();
+      }
+
+      const status = res.status;
+      if ((status >= 500 || status === 429) && attempt < maxAttempts) {
+        try {
+          await res.body?.cancel();
+        } catch {
+          // Ignore body cancel errors before retry.
+        }
+        lastError = new ApiClientError(
+          status,
+          "ERR_S3_PART_UPLOAD_FAILED",
+          `S3 presigned part upload failed (${status}); retrying`,
+          false
+        );
+        await delay(Math.min(2000, 100 * 2 ** (attempt - 1)));
+        continue;
+      }
+
       throw new ApiClientError(
-        res.status,
+        status,
         "ERR_S3_PART_UPLOAD_FAILED",
-        `S3 presigned part upload failed (${res.status})`,
+        `S3 presigned part upload failed (${status})`,
         false
       );
     }
-    const etag = res.headers.get("ETag") ?? res.headers.get("etag") ?? `"part-uploaded"`;
-    return etag.replace(/^"+|"+$/g, "");
+
+    throw lastError ?? new ApiClientError(0, "ERR_S3_PART_UPLOAD_FAILED", "Presigned part upload failed", true);
   }
 
   async completeUpload(

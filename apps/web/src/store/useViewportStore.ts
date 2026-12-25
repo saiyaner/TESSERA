@@ -139,7 +139,7 @@ export const useViewportStore = create<ViewportState>((set, get) => ({
   editToolParam: 0.35,
   shadingMode: "Lit PBR",
   cameraMode: "Orbit",
-  activeGizmoAxis: "Y",
+  activeGizmoAxis: null,
   snapEnabled: false,
   gridSnapSize: 0.25,
   angleSnapDeg: 15,

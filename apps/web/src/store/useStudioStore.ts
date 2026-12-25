@@ -1,3 +1,4 @@
+import { createStore, useStore } from "zustand";
 import type { TechnicalBudgetSpec } from "../types/protocol";
 import type {
   ActiveSessionItem,
@@ -49,28 +50,41 @@ function getCombinedState(): StudioState {
 }
 
 /**
- * Slim compatibility facade merging `useAuthStore`, `useViewportStore`,
- * `useSceneDocStore`, and `useGovernanceStore`.
+ * Unified reactive snapshot of the four modular stores.
  *
- * Prefer subscribing directly to the targeted store in performance-sensitive
- * 3D viewport and HUD components to avoid unrelated re-renders.
+ * Components that only need a slice should pass a selector:
+ * `useStudioStore((s) => s.activeGizmoAxis)`. This preserves the legacy
+ * `useStudioStore()` full-state API while avoiding whole-app re-renders when a
+ * narrow selector is supplied (`AUDIT-P2-21`).
  */
-function useStudioStoreHook(): StudioState {
-  const auth = useAuthStore();
-  const viewport = useViewportStore();
-  const sceneDoc = useSceneDocStore();
-  const governance = useGovernanceStore();
-  return {
-    ...auth,
-    ...viewport,
-    ...sceneDoc,
-    ...governance,
-  };
+const combinedStore = createStore<StudioState>(() => getCombinedState());
+combinedStore.setState(getCombinedState(), true);
+
+function syncCombinedState(): void {
+  combinedStore.setState(getCombinedState(), true);
 }
 
-export const useStudioStore = Object.assign(useStudioStoreHook, {
-  getState: getCombinedState,
-});
+useAuthStore.subscribe(syncCombinedState);
+useViewportStore.subscribe(syncCombinedState);
+useSceneDocStore.subscribe(syncCombinedState);
+useGovernanceStore.subscribe(syncCombinedState);
+
+interface UseStudioStoreHook {
+  (): StudioState;
+  <T>(selector: (state: StudioState) => T): T;
+  getState: () => StudioState;
+}
+
+function useStudioStoreImpl<T>(selector?: (state: StudioState) => T): T {
+  return useStore(combinedStore, selector ?? ((state) => state as unknown as T));
+}
+
+export const useStudioStore: UseStudioStoreHook = Object.assign(
+  useStudioStoreImpl as UseStudioStoreHook,
+  {
+    getState: () => combinedStore.getState(),
+  }
+);
 
 export function createBudgetSpecFromForm(
   maxPoly: number,

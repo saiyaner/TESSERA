@@ -52,6 +52,21 @@ pub const FRAME_HEADER_BYTES: usize = 34;
 /// Hard maximum total frame size (header + payload) = 256 KiB.
 pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 
+/// Largest integer that can be represented exactly by a JavaScript `number`
+/// (`2^53 - 1 = 9_007_199_254_740_991`).
+///
+/// JSON payload fields typed as `u64` are decoded by JavaScript engines as IEEE-754
+/// doubles, so values above this bound silently lose precision. Wire header fields
+/// remain full `u64` Big-Endian integers; callers should validate any JSON-encoded
+/// sequence/token fields with [`is_js_safe_u64`] before crossing into JS.
+pub const MAX_SAFE_JS_INTEGER: u64 = (1u64 << 53) - 1;
+
+/// Returns `true` if `v` is within JavaScript's safe integer range
+/// (`0..=MAX_SAFE_JS_INTEGER`).
+pub const fn is_js_safe_u64(v: u64) -> bool {
+    v <= MAX_SAFE_JS_INTEGER
+}
+
 /// Bit flags controlling delivery semantics for each WebSocket frame.
 pub mod frame_flags {
     pub const RELIABLE: u8 = 1 << 0;
@@ -227,12 +242,23 @@ impl WsFrame {
 }
 
 fn validate_flags(flags: u8) -> Result<(), ProtocolError> {
+    // Reject any unknown flag bits.
     if (flags & !frame_flags::KNOWN_MASK) != 0 {
+        return Err(ProtocolError::InvalidFlags(flags));
+    }
+    // Reject empty flags: every frame must declare a delivery mode.
+    if flags == 0 {
         return Err(ProtocolError::InvalidFlags(flags));
     }
     let is_reliable = (flags & frame_flags::RELIABLE) != 0;
     let is_ephemeral = (flags & frame_flags::EPHEMERAL) != 0;
-    if is_reliable && is_ephemeral {
+    let ack_required = (flags & frame_flags::ACK_REQUIRED) != 0;
+    // Must set exactly one of RELIABLE or EPHEMERAL (rejects both-set and neither-set).
+    if is_reliable == is_ephemeral {
+        return Err(ProtocolError::InvalidFlags(flags));
+    }
+    // Ephemeral frames are best-effort and cannot demand durable ACK tracking.
+    if is_ephemeral && ack_required {
         return Err(ProtocolError::InvalidFlags(flags));
     }
     Ok(())
@@ -389,12 +415,15 @@ pub struct ReleaseNodeLockRequest {
 }
 
 /// Server acknowledgement for durable `RELIABLE | ACK_REQUIRED` frames.
+/// For lock operations, `branch_sequence` MUST be `0` and `fencing_token` holds the assigned/renewed/released token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct FrameAck {
     pub acked_message_id: u64,
     #[tsify(type = "string | null")]
     pub client_op_id: Option<Uuid>,
     pub branch_sequence: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fencing_token: Option<u64>,
     pub accepted: bool,
     pub error_code: Option<String>,
 }
@@ -489,6 +518,10 @@ pub enum WsEvent {
         branch_id: Uuid,
         #[tsify(type = "string | null")]
         head_snapshot_id: Option<Uuid>,
+        #[serde(default)]
+        branch_sequence: u64,
+        #[serde(default)]
+        requires_full_reload: bool,
         review_status: ReviewStatus,
         is_release_locked: bool,
     },

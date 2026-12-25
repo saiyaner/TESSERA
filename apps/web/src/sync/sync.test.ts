@@ -16,6 +16,7 @@ import {
 import {
   generateUuidV7,
   OfflineSyncDb,
+  offlineDbNameForUser,
   sha256Hex,
 } from "./indexedDb";
 import { base64ToUint8, TesseraSyncEngine } from "./wsClient";
@@ -85,6 +86,40 @@ describe("Binary WebSocket Framing (Big-Endian, 256 KiB Cap)", () => {
     expect(() => rejectRawGlbOnWs(new Uint8Array([0x67, 0x6c, 0x54, 0x46, 0x02]))).toThrow(
       /Raw GLB/
     );
+  });
+
+  it("rejects zero flags and EPHEMERAL|ACK_REQUIRED flag combinations (SA3-20)", () => {
+    const base = {
+      messageType: "CrdtUpdate" as const,
+      messageId: 9n,
+      correlationId: 0n,
+      branchSequence: 0n,
+      payload: new Uint8Array([1]),
+    };
+    expect(() => encodeBinaryFrame({ ...base, flags: 0 })).toThrow(BinaryFrameError);
+    expect(() =>
+      encodeBinaryFrame({
+        ...base,
+        flags: FRAME_FLAGS.EPHEMERAL | FRAME_FLAGS.ACK_REQUIRED,
+      })
+    ).toThrow(/EPHEMERAL/);
+    // Exactly one of RELIABLE or EPHEMERAL must be set; RELIABLE alone is valid.
+    expect(() =>
+      encodeBinaryFrame({ ...base, flags: FRAME_FLAGS.RELIABLE })
+    ).not.toThrow();
+
+    const validEphemeral = encodeBinaryFrame({
+      ...base,
+      messageType: "CursorMovement",
+      flags: FRAME_FLAGS.EPHEMERAL,
+    });
+    const zeroFlags = validEphemeral.slice();
+    zeroFlags[3] = 0;
+    expect(() => decodeBinaryFrame(zeroFlags)).toThrow(BinaryFrameError);
+
+    const ephAck = validEphemeral.slice();
+    ephAck[3] = FRAME_FLAGS.EPHEMERAL | FRAME_FLAGS.ACK_REQUIRED;
+    expect(() => decodeBinaryFrame(ephAck)).toThrow(BinaryFrameError);
   });
 });
 
@@ -226,5 +261,188 @@ describe("IndexedDB v2 Offline Store & Selective Rollback Reconciliation (AC-08)
     );
     expect(c1).not.toBeNull();
     expect(c2Throttled).toBeNull();
+  });
+
+  it("never advances server_ack_cursor from Lock ACKs carrying fencing_token/branch_sequence (AUDIT-P1-17)", async () => {
+    const db = new OfflineSyncDb(`tessera_test_${crypto.randomUUID()}`);
+    const engine = new TesseraSyncEngine(db);
+    const branchId = "22222222-2222-4222-8222-222222222222";
+    await db.saveLocalSnapshot({
+      branch_id: branchId,
+      snapshot_bytes: new Uint8Array([4, 5, 6]),
+      server_ack_cursor: 500,
+      updated_at_ms: Date.now(),
+    });
+
+    const lockMessageId = engine.allocMessageId();
+    engine.trackSentFrame(lockMessageId, { kind: "Lock" });
+    const lockAckResult = await engine.reconcileServerAcks(branchId, [
+      {
+        acked_message_id: Number(lockMessageId),
+        client_op_id: null,
+        branch_sequence: 0,
+        fencing_token: 9999,
+        accepted: true,
+        error_code: null,
+      },
+    ]);
+    expect(lockAckResult.newAckCursor).toBe(500);
+    expect(await db.getServerAckCursor(branchId)).toBe(500);
+
+    // Even a malformed/overloaded lock ACK with a non-zero branch_sequence must not advance.
+    const secondLockId = engine.allocMessageId();
+    engine.trackSentFrame(secondLockId, { kind: "Lock" });
+    const overloadedLockResult = await engine.reconcileServerAcks(branchId, [
+      {
+        acked_message_id: Number(secondLockId),
+        client_op_id: null,
+        branch_sequence: 9999,
+        fencing_token: 9999,
+        accepted: true,
+        error_code: null,
+      },
+    ]);
+    expect(overloadedLockResult.newAckCursor).toBe(500);
+    const preserved = await db.getLocalSnapshot(branchId);
+    expect(preserved?.server_ack_cursor).toBe(500);
+    expect(Array.from(preserved?.snapshot_bytes ?? [])).toEqual([4, 5, 6]);
+
+    // Accepted CRDT ACK still advances cursor normally.
+    const crdtMessageId = engine.allocMessageId();
+    engine.trackSentFrame(crdtMessageId, { kind: "CrdtUpdate" });
+    const crdtResult = await engine.reconcileServerAcks(branchId, [
+      {
+        acked_message_id: Number(crdtMessageId),
+        client_op_id: null,
+        branch_sequence: 501,
+        accepted: true,
+        error_code: null,
+      },
+    ]);
+    expect(crdtResult.newAckCursor).toBe(501);
+    expect(await db.getServerAckCursor(branchId)).toBe(501);
+  });
+
+  it("classifies all terminal rejection codes as rolled back without leaving PENDING ops", async () => {
+    const db = new OfflineSyncDb(`tessera_test_${crypto.randomUUID()}`);
+    const engine = new TesseraSyncEngine(db);
+    const branchId = "33333333-3333-4333-8333-333333333333";
+    const codes = [
+      "ERR_STALE_FENCING_TOKEN",
+      "ERR_IDEMPOTENCY_PAYLOAD_MISMATCH",
+      "ERR_PAYLOAD_HASH_MISMATCH",
+      "ERR_INVALID_YRS_UPDATE",
+      "ERR_BRANCH_RELEASE_LOCKED",
+      "ERR_INVALID_CRDT_EVENT",
+      "ERR_FORBIDDEN_READ_ONLY",
+    ] as const;
+
+    for (let i = 0; i < codes.length; i += 1) {
+      const op = await db.enqueuePendingOp({
+        branch_id: branchId,
+        node_uuid_path: `root/chassis/node_${i}`,
+        last_known_fencing_token: 0,
+        update_bytes: new Uint8Array([i + 1, i + 2]),
+      });
+      const messageId = engine.allocMessageId();
+      engine.trackSentFrame(messageId, { kind: "CrdtUpdate", clientOpId: op.client_op_id });
+      const result = await engine.reconcileServerAcks(branchId, [
+        {
+          acked_message_id: Number(messageId),
+          client_op_id: op.client_op_id,
+          branch_sequence: 0,
+          accepted: false,
+          error_code: codes[i]!,
+        },
+      ]);
+      expect(result.rolledBack).toHaveLength(1);
+      expect(result.rolledBack[0]?.errorCode).toBe(codes[i]);
+      expect(result.newAckCursor).toBe(0);
+    }
+
+    const remaining = await db.listPendingOps(branchId);
+    expect(remaining).toHaveLength(codes.length);
+    expect(remaining.every((op) => op.status !== "PENDING")).toBe(true);
+    expect(
+      remaining.find((op) => op.rollback_reason?.includes("ERR_IDEMPOTENCY_PAYLOAD_MISMATCH"))
+        ?.status
+    ).toBe("PAYLOAD_MISMATCH");
+    expect(
+      remaining.find((op) => op.rollback_reason?.includes("ERR_PAYLOAD_HASH_MISMATCH"))?.status
+    ).toBe("PAYLOAD_MISMATCH");
+    expect(
+      remaining.find((op) => op.rollback_reason?.includes("ERR_STALE_FENCING_TOKEN"))?.status
+    ).toBe("ROLLED_BACK");
+  });
+
+  it("updateServerAckCursor is atomic and preserves snapshot_bytes, pruneTerminalOps bounds tombstones, and clearAll purges all stores (SA7-06, SA7-12, SA7-24)", async () => {
+    const db = new OfflineSyncDb(`tessera_test_${crypto.randomUUID()}`);
+    const branchId = "44444444-4444-4444-8444-444444444444";
+    await db.saveLocalSnapshot({
+      branch_id: branchId,
+      snapshot_bytes: new Uint8Array([9, 8, 7, 6]),
+      server_ack_cursor: 100,
+      updated_at_ms: 1,
+    });
+
+    await Promise.all([
+      db.updateServerAckCursor(branchId, 130),
+      db.updateServerAckCursor(branchId, 120),
+      db.updateServerAckCursor(branchId, 150),
+      db.updateServerAckCursor(branchId, 110),
+    ]);
+    const snapshot = await db.getLocalSnapshot(branchId);
+    expect(snapshot?.server_ack_cursor).toBe(150);
+    expect(Array.from(snapshot?.snapshot_bytes ?? [])).toEqual([9, 8, 7, 6]);
+
+    await db.saveStateVector(branchId, new Uint8Array([1, 2]));
+    await db.saveDraftAnnotation({
+      draft_id: "draft-purge",
+      branch_id: branchId,
+      asset_version_id: "av-purge",
+      title: "Draft",
+      body: "Offline note",
+      severity: "MINOR",
+      position: [0, 1, 0],
+      normal: [0, 1, 0],
+      created_at_ms: Date.now(),
+    });
+
+    for (let i = 0; i < 6; i += 1) {
+      const op = await db.enqueuePendingOp({
+        branch_id: branchId,
+        node_uuid_path: `root/chassis/terminal_${i}`,
+        last_known_fencing_token: 0,
+        update_bytes: new Uint8Array([i, 10]),
+      });
+      await db.markPendingOpRolledBack(op.client_op_id, "ROLLED_BACK", "test terminal");
+    }
+    await db.enqueuePendingOp({
+      branch_id: branchId,
+      node_uuid_path: "root/chassis/still_pending",
+      last_known_fencing_token: 0,
+      update_bytes: new Uint8Array([99, 100]),
+    });
+
+    const pruned = await db.pruneTerminalOps(branchId, 2);
+    expect(pruned).toBe(4);
+    const afterPrune = await db.listPendingOps(branchId);
+    expect(afterPrune.filter((op) => op.status !== "PENDING")).toHaveLength(2);
+    expect(afterPrune.filter((op) => op.status === "PENDING")).toHaveLength(1);
+
+    await db.clearAll();
+    expect(await db.getLocalSnapshot(branchId)).toBeUndefined();
+    expect((await db.getStateVector(branchId)).byteLength).toBe(0);
+    expect(await db.listPendingOps(branchId)).toHaveLength(0);
+    expect(await db.listDraftAnnotations(branchId)).toHaveLength(0);
+  });
+
+  it("namespaces IndexedDB by userId suffix for tenant isolation (SA7-06 / AUDIT-P1-27)", () => {
+    expect(offlineDbNameForUser("user-a")).toBe("tessera_offline_v2:user-a");
+    expect(offlineDbNameForUser(null)).toBe("tessera_offline_v2");
+    const namespaced = new OfflineSyncDb(undefined, "user-a");
+    expect(namespaced.dbName).toBe("tessera_offline_v2:user-a");
+    const base = new OfflineSyncDb();
+    expect(base.dbName).toBe("tessera_offline_v2");
   });
 });

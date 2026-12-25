@@ -95,7 +95,7 @@ pub async fn build_geometry_compressed_artifact(
     scene_id: Uuid,
     branch_id: Uuid,
     asset_version_id: Uuid,
-    raw_bytes: &[u8],
+    raw_bytes: Vec<u8>,
     metrics: &SanitizedAssetMetrics,
 ) -> Result<GeneratedArtifact, WorkerError> {
     let (atype, db_name, codec) = select_geometry_artifact(metrics);
@@ -110,7 +110,7 @@ pub async fn build_geometry_compressed_artifact(
         db_name,
         &filename,
         "model/gltf-binary",
-        raw_bytes.to_vec(),
+        raw_bytes,
         Some(codec.to_string()),
         None,
         serde_json::json!({
