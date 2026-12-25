@@ -1,4 +1,11 @@
 import * as THREE from "three";
+import {
+  createContext,
+  createElement,
+  useContext,
+  useMemo,
+  type ReactNode,
+} from "react";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 import {
   ADDITION,
@@ -13,6 +20,7 @@ import {
   computeBoundsTree,
   disposeBoundsTree,
 } from "three-mesh-bvh";
+import type { SceneGraphNode } from "../../../store/useSceneDocStore";
 import type { LiveViewportStats } from "../../../store/useViewportStore";
 import type {
   CsgSpec,
@@ -20,6 +28,7 @@ import type {
   PrimitiveSpec,
   Transform9,
 } from "../../../sync/yjsSceneBinding";
+import { isSharedCachedTexture } from "./ProceduralTextures";
 
 export interface MaterialPreset {
   id: string;
@@ -187,10 +196,14 @@ function posNum(params: Record<string, number>, key: string, fallback: number, m
   return Math.max(min, raw);
 }
 
+/** Hard upper bound for every primitive segment/radial resolution (WASM/TS parity). */
+export const MAX_SEGMENTS = 256;
+
 function segNum(params: Record<string, number>, key: string, fallback: number, min = 1): number {
   const raw = params[key];
-  if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
-  return Math.max(min, Math.round(raw));
+  const safeFallback = Math.min(MAX_SEGMENTS, Math.max(min, Math.round(fallback)));
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return safeFallback;
+  return Math.min(MAX_SEGMENTS, Math.max(min, Math.round(raw)));
 }
 
 export function geometryCacheKey(spec: PrimitiveSpec): string {
@@ -407,6 +420,127 @@ interface CachedGeometryEntry {
   refs: number;
 }
 
+type MaterialOrArray = THREE.Material | THREE.Material[];
+
+function isSharedTexture(tex: THREE.Texture): boolean {
+  try {
+    return isSharedCachedTexture(tex) === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Disposes every GPU resource owned by an object subtree: geometries, materials
+ * (including preview/backup `userData.origMaterial` references), line/point/sprite
+ * resources, skeletons (`boneTexture`), and non-shared textures. Textures owned by
+ * the procedural texture cache (`isSharedCachedTexture`) are never disposed.
+ */
+export function disposeObjectSubtree(root: THREE.Object3D): void {
+  if (!root) return;
+
+  const disposedGeometries = new Set<THREE.BufferGeometry>();
+  const disposedMaterials = new Set<THREE.Material>();
+  const disposedTextures = new Set<THREE.Texture>();
+  const disposedSkeletons = new Set<THREE.Skeleton>();
+
+  const disposeTexture = (tex: THREE.Texture | null | undefined): void => {
+    if (!tex || disposedTextures.has(tex)) return;
+    disposedTextures.add(tex);
+    if (isSharedTexture(tex)) return;
+    tex.dispose();
+  };
+
+  const disposeMaterial = (mat: THREE.Material | null | undefined): void => {
+    if (!mat || disposedMaterials.has(mat)) return;
+    disposedMaterials.add(mat);
+
+    for (const value of Object.values(mat)) {
+      if (value instanceof THREE.Texture) {
+        disposeTexture(value);
+      }
+    }
+
+    // Shader materials keep their maps inside `uniforms[].value`.
+    const uniforms = (mat as THREE.ShaderMaterial).uniforms;
+    if (uniforms && typeof uniforms === "object") {
+      for (const uniform of Object.values(uniforms)) {
+        if (
+          uniform &&
+          typeof uniform === "object" &&
+          "value" in uniform &&
+          (uniform as { value?: unknown }).value instanceof THREE.Texture
+        ) {
+          disposeTexture((uniform as { value: THREE.Texture }).value);
+        }
+      }
+    }
+
+    mat.dispose();
+  };
+
+  const disposeMaterialValue = (value: unknown): void => {
+    if (!value) return;
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        if (entry instanceof THREE.Material) disposeMaterial(entry);
+      }
+      return;
+    }
+    if (value instanceof THREE.Material) {
+      disposeMaterial(value);
+    }
+  };
+
+  root.traverse((child) => {
+    const resource = child as THREE.Object3D & {
+      geometry?: THREE.BufferGeometry;
+      material?: MaterialOrArray;
+      skeleton?: THREE.Skeleton;
+    };
+
+    if (resource.geometry instanceof THREE.BufferGeometry) {
+      if (!disposedGeometries.has(resource.geometry)) {
+        disposedGeometries.add(resource.geometry);
+        resource.geometry.disposeBoundsTree?.();
+        resource.geometry.dispose();
+      }
+    }
+
+    if (resource.material) {
+      disposeMaterialValue(resource.material);
+    }
+
+    const userData = child.userData;
+    if (userData) {
+      disposeMaterialValue(userData.origMaterial);
+      disposeMaterialValue(userData.originalMaterial);
+      disposeMaterialValue(userData.backupMaterial);
+    }
+
+    if (resource.skeleton instanceof THREE.Skeleton) {
+      const skeleton = resource.skeleton;
+      if (!disposedSkeletons.has(skeleton)) {
+        disposedSkeletons.add(skeleton);
+        const boneTexture = skeleton.boneTexture;
+        if (boneTexture) {
+          disposedTextures.add(boneTexture);
+          if (isSharedTexture(boneTexture)) {
+            skeleton.boneTexture = null;
+          } else if (typeof skeleton.dispose === "function") {
+            skeleton.dispose();
+          } else {
+            boneTexture.dispose();
+            skeleton.boneTexture = null;
+          }
+        } else if (typeof skeleton.dispose === "function") {
+          skeleton.dispose();
+        }
+      }
+    }
+  });
+}
+
 /**
  * Central imperative registry bridging React/CRDT state with live Three.js objects,
  * ref-counted BVH geometries, demand-rendering invalidation, and `.glb` export root.
@@ -414,8 +548,11 @@ interface CachedGeometryEntry {
 export class StudioSceneRegistry {
   private readonly geometryCache = new Map<string, CachedGeometryEntry>();
   private readonly objectMap = new Map<string, THREE.Object3D>();
+  private readonly evaluatedGeometries = new Map<string, THREE.BufferGeometry>();
   private invalidateFn: (() => void) | null = null;
   private exportRoot: THREE.Object3D | null = null;
+  private loadedGlbRoot: THREE.Object3D | null = null;
+  private sceneNodes: SceneGraphNode[] | null = null;
 
   acquireGeometry(spec: PrimitiveSpec): THREE.BufferGeometry {
     const key = geometryCacheKey(spec);
@@ -449,10 +586,11 @@ export class StudioSceneRegistry {
     this.objectMap.set(id, obj);
   }
 
-  unregisterObject(id: string, obj?: THREE.Object3D): void {
-    if (!obj || this.objectMap.get(id) === obj) {
-      this.objectMap.delete(id);
-    }
+  unregisterObject(nodeId: string, expectedObject?: THREE.Object3D): void {
+    const current = this.objectMap.get(nodeId);
+    if (!current) return;
+    if (expectedObject !== undefined && current !== expectedObject) return;
+    this.objectMap.delete(nodeId);
   }
 
   getObject(id: string): THREE.Object3D | null {
@@ -486,6 +624,48 @@ export class StudioSceneRegistry {
     return this.exportRoot;
   }
 
+  setSceneNodes(nodes: SceneGraphNode[] | null): void {
+    this.sceneNodes = nodes;
+  }
+
+  clearSceneNodes(expectedNodes?: SceneGraphNode[]): void {
+    if (!expectedNodes || this.sceneNodes === expectedNodes) {
+      this.sceneNodes = null;
+    }
+  }
+
+  getSceneNodes(): SceneGraphNode[] | null {
+    return this.sceneNodes;
+  }
+
+  setLoadedGlbRoot(root: THREE.Object3D | null): void {
+    this.loadedGlbRoot = root;
+  }
+
+  clearLoadedGlbRoot(expectedRoot: THREE.Object3D): void {
+    if (this.loadedGlbRoot === expectedRoot) {
+      this.loadedGlbRoot = null;
+    }
+  }
+
+  getLoadedGlbRoot(): THREE.Object3D | null {
+    return this.loadedGlbRoot;
+  }
+
+  setEvaluatedGeometry(nodeId: string, geometry: THREE.BufferGeometry): void {
+    this.evaluatedGeometries.set(nodeId, geometry);
+  }
+
+  clearEvaluatedGeometry(nodeId: string, expectedGeometry: THREE.BufferGeometry): void {
+    if (this.evaluatedGeometries.get(nodeId) === expectedGeometry) {
+      this.evaluatedGeometries.delete(nodeId);
+    }
+  }
+
+  getEvaluatedGeometry(nodeId: string): THREE.BufferGeometry | null {
+    return this.evaluatedGeometries.get(nodeId) ?? null;
+  }
+
   computeLiveSceneStats(root: THREE.Object3D | null, drawCalls: number): LiveViewportStats {
     if (!root) {
       return {
@@ -504,48 +684,60 @@ export class StudioSceneRegistry {
     const seenTextures = new Set<THREE.Texture>();
     let totalBytes = 0;
 
-    root.traverse((obj) => {
-      if (!obj.visible || obj.userData.isStudioHelper === true) return;
-      if (!(obj instanceof THREE.Mesh)) return;
-      const geom = obj.geometry;
-      if (!geom) return;
+    // Manual traversal so invisible/helper subtrees are skipped completely
+    // (including their descendants) instead of only skipping the node itself.
+    const stack: THREE.Object3D[] = [root];
+    while (stack.length > 0) {
+      const obj = stack.pop();
+      if (!obj) continue;
+      if (!obj.visible || obj.userData?.isStudioHelper === true) continue;
 
-      meshes += 1;
-      const posAttr = geom.getAttribute("position");
-      const vertCount = posAttr ? posAttr.count : 0;
-      const triCount = geom.index ? geom.index.count / 3 : vertCount / 3;
-      triangles += triCount;
-      vertices += vertCount;
+      if (obj instanceof THREE.Mesh) {
+        const geom = obj.geometry;
+        if (geom) {
+          meshes += 1;
+          const posAttr = geom.getAttribute("position");
+          const vertCount = posAttr ? posAttr.count : 0;
+          const triCount = geom.index ? geom.index.count / 3 : vertCount / 3;
+          triangles += triCount;
+          vertices += vertCount;
 
-      if (!seenGeoms.has(geom)) {
-        seenGeoms.add(geom);
-        if (geom.index) {
-          totalBytes += geom.index.array.byteLength;
-        }
-        for (const attr of Object.values(geom.attributes)) {
-          if (attr && typeof attr === "object" && "array" in attr) {
-            const arr = (attr as { array?: { byteLength?: number } }).array;
-            if (typeof arr?.byteLength === "number") {
-              totalBytes += arr.byteLength;
+          if (!seenGeoms.has(geom)) {
+            seenGeoms.add(geom);
+            if (geom.index) {
+              totalBytes += geom.index.array.byteLength;
+            }
+            for (const attr of Object.values(geom.attributes)) {
+              if (attr && typeof attr === "object" && "array" in attr) {
+                const arr = (attr as { array?: { byteLength?: number } }).array;
+                if (typeof arr?.byteLength === "number") {
+                  totalBytes += arr.byteLength;
+                }
+              }
+            }
+          }
+
+          const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+          for (const mat of mats) {
+            if (!mat) continue;
+            for (const value of Object.values(mat)) {
+              if (value instanceof THREE.Texture && !seenTextures.has(value)) {
+                seenTextures.add(value);
+                const img = value.image as { width?: number; height?: number } | undefined;
+                if (img?.width && img?.height) {
+                  totalBytes += img.width * img.height * 4;
+                }
+              }
             }
           }
         }
       }
 
-      const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
-      for (const mat of mats) {
-        if (!mat) continue;
-        for (const value of Object.values(mat)) {
-          if (value instanceof THREE.Texture && !seenTextures.has(value)) {
-            seenTextures.add(value);
-            const img = value.image as { width?: number; height?: number } | undefined;
-            if (img?.width && img?.height) {
-              totalBytes += img.width * img.height * 4;
-            }
-          }
-        }
+      for (let i = obj.children.length - 1; i >= 0; i -= 1) {
+        const child = obj.children[i];
+        if (child) stack.push(child);
       }
-    });
+    }
 
     const estimatedVramMb = Math.round((totalBytes / (1024 * 1024)) * 100) / 100;
     return {
@@ -558,31 +750,53 @@ export class StudioSceneRegistry {
   }
 
   disposeObjectSubtree(obj: THREE.Object3D): void {
-    const disposedGeoms = new Set<THREE.BufferGeometry>();
-    const disposedMats = new Set<THREE.Material>();
-    const disposedTexs = new Set<THREE.Texture>();
-
-    obj.traverse((child) => {
-      if (!(child instanceof THREE.Mesh)) return;
-      if (child.geometry && !disposedGeoms.has(child.geometry)) {
-        disposedGeoms.add(child.geometry);
-        child.geometry.disposeBoundsTree?.();
-        child.geometry.dispose();
-      }
-      const mats = Array.isArray(child.material) ? child.material : [child.material];
-      for (const mat of mats) {
-        if (!mat || disposedMats.has(mat)) continue;
-        disposedMats.add(mat);
-        for (const val of Object.values(mat)) {
-          if (val instanceof THREE.Texture && !disposedTexs.has(val)) {
-            disposedTexs.add(val);
-            val.dispose();
-          }
-        }
-        mat.dispose();
-      }
-    });
+    disposeObjectSubtree(obj);
   }
 }
 
 export const studioSceneRegistry = new StudioSceneRegistry();
+/** Alias kept for legacy callers/tests that refer to the default module registry. */
+export const sceneRegistry = studioSceneRegistry;
+
+let activeSceneRegistry: StudioSceneRegistry | null = null;
+
+/**
+ * Marks a per-canvas registry as the active one for imperative/export callers.
+ * Returns a cleanup callback that only clears the pointer if it still matches.
+ */
+export function activateSceneRegistry(registry: StudioSceneRegistry): () => void {
+  activeSceneRegistry = registry;
+  return () => {
+    if (activeSceneRegistry === registry) {
+      activeSceneRegistry = null;
+    }
+  };
+}
+
+export function getActiveSceneRegistry(): StudioSceneRegistry {
+  return activeSceneRegistry ?? studioSceneRegistry;
+}
+
+const SceneRegistryContext = createContext<StudioSceneRegistry | null>(null);
+
+export interface SceneRegistryProviderProps {
+  registry?: StudioSceneRegistry;
+  children: ReactNode;
+}
+
+/**
+ * Provides one isolated `StudioSceneRegistry` instance per mounted `<Canvas>`.
+ * Without an explicit `registry` prop a fresh registry is created for the subtree.
+ */
+export function SceneRegistryProvider({
+  registry,
+  children,
+}: SceneRegistryProviderProps) {
+  const value = useMemo(() => registry ?? new StudioSceneRegistry(), [registry]);
+  return createElement(SceneRegistryContext.Provider, { value }, children);
+}
+
+/** Returns the nearest per-canvas registry, or the module singleton outside providers. */
+export function useSceneRegistry(): StudioSceneRegistry {
+  return useContext(SceneRegistryContext) ?? studioSceneRegistry;
+}

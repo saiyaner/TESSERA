@@ -1,17 +1,29 @@
 //! Deterministic polygon/quad mesh topology engine for Phase 2 Edit Mode.
 //!
 //! Designed for exact 1:1 parity with `apps/web/src/sync/meshKernelTs.ts`.
+//! Geometry math is performed in `f64` internally (matching JavaScript numbers
+//! and avoiding `f32` rounding drift) and converted to `f32` buffers only at
+//! triangulation/export time.
 
+use crate::MeshKernelError;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::f32::consts::PI;
+use std::f64::consts::PI;
 
 /// Cosine of 42° used for crease-angle auto-smooth vertex normals.
 pub const AUTO_SMOOTH_COS: f32 = 0.743_144_8;
+const AUTO_SMOOTH_COS_F64: f64 = 0.743_144_8;
 
-fn default_one() -> u32 {
-    1
-}
+/// Shared safety bounds enforced by both the Rust WASM kernel and TS fallback.
+pub const MAX_SEGMENTS: u32 = 256;
+pub const MAX_OPS: usize = 64;
+pub const MAX_VERTS: usize = 100_000;
+pub const MAX_FACES: usize = 100_000;
+/// Maximum primitive dimension / MeshOp scalar magnitude to keep math finite in f32 output.
+pub const MAX_DIMENSION: f64 = 1_000_000.0;
+const MAX_ID_COUNT: usize = MAX_VERTS * 4;
+
+type Vec3 = [f64; 3];
 
 fn default_true() -> bool {
     true
@@ -30,17 +42,17 @@ pub struct PrimitiveInput {
 pub enum MeshOp {
     ExtrudeFaces {
         face_ids: Vec<u32>,
-        distance: f32,
+        distance: f64,
     },
     InsetFaces {
         face_ids: Vec<u32>,
-        amount: f32,
+        amount: f64,
         #[serde(default)]
-        depth: f32,
+        depth: f64,
     },
     BevelEdges {
         edge_ids: Vec<u32>,
-        offset: f32,
+        offset: f64,
     },
     Subdivide {
         #[serde(default = "default_one")]
@@ -50,8 +62,12 @@ pub enum MeshOp {
     },
     MoveVertices {
         vertex_ids: Vec<u32>,
-        delta: [f32; 3],
+        delta: [f64; 3],
     },
+}
+
+fn default_one() -> u32 {
+    1
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,7 +92,7 @@ pub struct EvaluatedMeshBuffers {
 
 #[derive(Debug, Clone)]
 pub struct EditableMesh {
-    pub vertices: Vec<[f32; 3]>,
+    pub vertices: Vec<Vec3>,
     pub faces: Vec<Vec<u32>>,
 }
 
@@ -90,22 +106,22 @@ fn canon_edge(a: u32, b: u32) -> (u32, u32) {
 }
 
 #[inline]
-fn add3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+fn add3(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
 
 #[inline]
-fn sub3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+fn sub3(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
 #[inline]
-fn scale3(a: [f32; 3], s: f32) -> [f32; 3] {
+fn scale3(a: Vec3, s: f64) -> Vec3 {
     [a[0] * s, a[1] * s, a[2] * s]
 }
 
 #[inline]
-fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+fn lerp3(a: Vec3, b: Vec3, t: f64) -> Vec3 {
     [
         a[0] + (b[0] - a[0]) * t,
         a[1] + (b[1] - a[1]) * t,
@@ -114,14 +130,23 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
 }
 
 #[inline]
-fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+fn dot3(a: Vec3, b: Vec3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 #[inline]
-fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
+fn cross3(a: Vec3, b: Vec3) -> Vec3 {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn normalize3(v: Vec3, fallback: Vec3) -> Vec3 {
     let len_sq = dot3(v, v);
-    if len_sq > 1e-12 {
+    if len_sq > 1e-12 && len_sq.is_finite() {
         let inv = 1.0 / len_sq.sqrt();
         [v[0] * inv, v[1] * inv, v[2] * inv]
     } else {
@@ -129,79 +154,247 @@ fn normalize3(v: [f32; 3], fallback: [f32; 3]) -> [f32; 3] {
     }
 }
 
-fn param_f32(params: &BTreeMap<String, f64>, key: &str, fallback: f32, min: f32) -> f32 {
+/// JavaScript `Math.round` semantics (ties round toward +∞), matching TS parity.
+#[inline]
+fn js_round(v: f64) -> f64 {
+    (v + 0.5).floor()
+}
+
+fn param_num(params: &BTreeMap<String, f64>, key: &str, fallback: f64, min: f64) -> f64 {
     match params.get(key) {
-        Some(v) if v.is_finite() => (*v as f32).max(min),
+        Some(v) if v.is_finite() => v.clamp(min, MAX_DIMENSION),
         _ => fallback,
     }
 }
 
 fn param_u32(params: &BTreeMap<String, f64>, key: &str, fallback: u32, min: u32) -> u32 {
     match params.get(key) {
-        Some(v) if v.is_finite() => (v.round() as i64).max(min as i64) as u32,
+        Some(v) if v.is_finite() => {
+            js_round(*v).clamp(min as f64, MAX_SEGMENTS as f64) as u32
+        }
         _ => fallback,
     }
 }
 
-fn quantize_pos(p: [f32; 3]) -> (i64, i64, i64) {
+fn quantize_pos(p: Vec3) -> (i64, i64, i64) {
     (
-        (p[0] as f64 * 100_000.0).round() as i64,
-        (p[1] as f64 * 100_000.0).round() as i64,
-        (p[2] as f64 * 100_000.0).round() as i64,
+        js_round(p[0] * 100_000.0) as i64,
+        js_round(p[1] * 100_000.0) as i64,
+        js_round(p[2] * 100_000.0) as i64,
     )
 }
 
+fn check_counts(verts: u64, faces: u64) -> Result<(), MeshKernelError> {
+    if verts > MAX_VERTS as u64 || faces > MAX_FACES as u64 {
+        Err(MeshKernelError::BudgetExceeded {
+            detail: format!(
+                "mesh requires {verts} vertices and {faces} faces (limits: {MAX_VERTS} vertices, {MAX_FACES} faces)"
+            ),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn ensure_room(
+    cur_verts: usize,
+    add_verts: usize,
+    cur_faces: usize,
+    add_faces: usize,
+) -> Result<(), MeshKernelError> {
+    let verts = cur_verts.checked_add(add_verts);
+    let faces = cur_faces.checked_add(add_faces);
+    match (verts, faces) {
+        (Some(v), Some(f)) if v <= MAX_VERTS && f <= MAX_FACES => Ok(()),
+        _ => Err(MeshKernelError::BudgetExceeded {
+            detail: format!(
+                "mesh growth exceeds limits ({MAX_VERTS} vertices, {MAX_FACES} faces)"
+            ),
+        }),
+    }
+}
+
+fn push_vertex_checked(
+    vertices: &mut Vec<Vec3>,
+    p: Vec3,
+) -> Result<u32, MeshKernelError> {
+    if vertices.len() >= MAX_VERTS {
+        return Err(MeshKernelError::BudgetExceeded {
+            detail: format!("vertex count exceeds limit of {MAX_VERTS}"),
+        });
+    }
+    let idx = vertices.len() as u32;
+    vertices.push(p);
+    Ok(idx)
+}
+
+fn push_face_checked(
+    faces: &mut Vec<Vec<u32>>,
+    face: Vec<u32>,
+) -> Result<(), MeshKernelError> {
+    if faces.len() >= MAX_FACES {
+        return Err(MeshKernelError::BudgetExceeded {
+            detail: format!("face count exceeds limit of {MAX_FACES}"),
+        });
+    }
+    faces.push(face);
+    Ok(())
+}
+
+fn get_or_create_slide(
+    vertices: &mut Vec<Vec3>,
+    slides: &mut HashMap<(u32, u32), u32>,
+    v: u32,
+    neighbor: u32,
+    off: f64,
+) -> Result<u32, MeshKernelError> {
+    if let Some(&idx) = slides.get(&(v, neighbor)) {
+        return Ok(idx);
+    }
+    let p = lerp3(vertices[v as usize], vertices[neighbor as usize], off);
+    let idx = push_vertex_checked(vertices, p)?;
+    slides.insert((v, neighbor), idx);
+    Ok(idx)
+}
+
+fn orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
+    let ax = n[0].abs();
+    let ay = n[1].abs();
+    let az = n[2].abs();
+    let reference = if ax <= ay && ax <= az {
+        [1.0, 0.0, 0.0]
+    } else if ay <= az {
+        [0.0, 1.0, 0.0]
+    } else {
+        [0.0, 0.0, 1.0]
+    };
+    let u_axis = normalize3(cross3(reference, n), [1.0, 0.0, 0.0]);
+    // v_axis = n × u_axis so that u_axis × v_axis = n (right-handed winding).
+    let v_axis = normalize3(cross3(n, u_axis), [0.0, 1.0, 0.0]);
+    (u_axis, v_axis)
+}
+
+fn validate_scalar(value: f64, name: &str) -> Result<(), MeshKernelError> {
+    if !value.is_finite() || value.abs() > MAX_DIMENSION {
+        Err(MeshKernelError::InvalidOp {
+            detail: format!(
+                "{name} must be finite and within ±{MAX_DIMENSION}, got {value}"
+            ),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_id_list(ids: &[u32], name: &str) -> Result<(), MeshKernelError> {
+    if ids.len() > MAX_ID_COUNT {
+        Err(MeshKernelError::InvalidOp {
+            detail: format!("{name} length {} exceeds maximum {MAX_ID_COUNT}", ids.len()),
+        })
+    } else {
+        Ok(())
+    }
+}
+
+fn validate_op(op: &MeshOp) -> Result<(), MeshKernelError> {
+    match op {
+        MeshOp::ExtrudeFaces {
+            face_ids, distance, ..
+        } => {
+            validate_scalar(*distance, "distance")?;
+            validate_id_list(face_ids, "face_ids")
+        }
+        MeshOp::InsetFaces {
+            face_ids,
+            amount,
+            depth,
+        } => {
+            validate_scalar(*amount, "amount")?;
+            validate_scalar(*depth, "depth")?;
+            validate_id_list(face_ids, "face_ids")
+        }
+        MeshOp::BevelEdges { edge_ids, offset } => {
+            validate_scalar(*offset, "offset")?;
+            validate_id_list(edge_ids, "edge_ids")
+        }
+        MeshOp::Subdivide { .. } => Ok(()),
+        MeshOp::MoveVertices {
+            vertex_ids, delta, ..
+        } => {
+            for &component in delta {
+                validate_scalar(component, "delta")?;
+            }
+            validate_id_list(vertex_ids, "vertex_ids")
+        }
+    }
+}
+
 impl EditableMesh {
-    pub fn from_primitive(spec: &PrimitiveInput) -> Self {
+    pub fn from_primitive(spec: &PrimitiveInput) -> Result<Self, MeshKernelError> {
         let p = &spec.params;
         match spec.kind.as_str() {
             "box" => Self::build_box(
-                param_f32(p, "width", 1.0, 0.01),
-                param_f32(p, "height", 1.0, 0.01),
-                param_f32(p, "depth", 1.0, 0.01),
+                param_num(p, "width", 1.0, 0.01),
+                param_num(p, "height", 1.0, 0.01),
+                param_num(p, "depth", 1.0, 0.01),
                 param_u32(p, "widthSegments", 1, 1),
                 param_u32(p, "heightSegments", 1, 1),
                 param_u32(p, "depthSegments", 1, 1),
             ),
             "sphere" => Self::build_sphere(
-                param_f32(p, "radius", 0.6, 0.01),
-                param_u32(p, "widthSegments", 24, 6),
-                param_u32(p, "heightSegments", 16, 4),
+                param_num(p, "radius", 0.6, 0.01),
+                param_u32(p, "widthSegments", 32, 6),
+                param_u32(p, "heightSegments", 24, 4),
             ),
             "cylinder" => Self::build_cylinder(
-                param_f32(p, "radiusTop", 0.5, 0.001),
-                param_f32(p, "radiusBottom", 0.5, 0.001),
-                param_f32(p, "height", 1.2, 0.01),
-                param_u32(p, "radialSegments", 24, 6),
+                param_num(p, "radiusTop", 0.5, 0.001),
+                param_num(p, "radiusBottom", 0.5, 0.001),
+                param_num(p, "height", 1.2, 0.01),
+                param_u32(p, "radialSegments", 32, 6),
             ),
             "cone" => Self::build_cone(
-                param_f32(p, "radius", 0.55, 0.01),
-                param_f32(p, "height", 1.2, 0.01),
-                param_u32(p, "radialSegments", 24, 6),
+                param_num(p, "radius", 0.55, 0.01),
+                param_num(p, "height", 1.2, 0.01),
+                param_u32(p, "radialSegments", 32, 6),
             ),
             "torus" => Self::build_torus(
-                param_f32(p, "radius", 0.55, 0.01),
-                param_f32(p, "tube", 0.18, 0.01),
-                param_u32(p, "radialSegments", 16, 6),
-                param_u32(p, "tubularSegments", 32, 8),
+                param_num(p, "radius", 0.55, 0.01),
+                param_num(p, "tube", 0.18, 0.01),
+                param_u32(p, "radialSegments", 20, 6),
+                param_u32(p, "tubularSegments", 48, 8),
             ),
             "plane" => Self::build_plane(
-                param_f32(p, "width", 2.0, 0.01),
-                param_f32(p, "height", 2.0, 0.01),
+                param_num(p, "width", 2.0, 0.01),
+                param_num(p, "height", 2.0, 0.01),
                 param_u32(p, "widthSegments", 1, 1),
                 param_u32(p, "heightSegments", 1, 1),
             ),
             "capsule" => Self::build_capsule(
-                param_f32(p, "radius", 0.35, 0.01),
-                param_f32(p, "length", 0.8, 0.01),
-                param_u32(p, "capSegments", 6, 2),
+                param_num(p, "radius", 0.35, 0.01),
+                param_num(p, "length", 0.8, 0.01),
+                param_u32(p, "capSegments", 8, 2),
                 param_u32(p, "radialSegments", 20, 6),
             ),
-            _ => Self::build_box(1.0, 1.0, 1.0, 1, 1, 1),
+            other => Err(MeshKernelError::UnknownPrimitiveType(other.to_string())),
         }
     }
 
-    fn build_box(width: f32, height: f32, depth: f32, ws: u32, hs: u32, ds: u32) -> Self {
+    fn build_box(
+        width: f64,
+        height: f64,
+        depth: f64,
+        ws: u32,
+        hs: u32,
+        ds: u32,
+    ) -> Result<Self, MeshKernelError> {
+        let w = ws as u64;
+        let h = hs as u64;
+        let d = ds as u64;
+        let face_count = 2 * (w * h + w * d + d * h);
+        let raw_sum = 2 * ((w + 1) * (d + 1) + (w + 1) * (h + 1) + (d + 1) * (h + 1));
+        let vert_count = raw_sum - 4 * (w + h + d) - 4;
+        check_counts(vert_count, face_count)?;
+
         let hx = width * 0.5;
         let hy = height * 0.5;
         let hz = depth * 0.5;
@@ -227,14 +420,14 @@ impl EditableMesh {
                 vec![1, 2, 6, 5], // 4: +X right
                 vec![3, 0, 4, 7], // 5: -X left
             ];
-            return Self { vertices, faces };
+            return Ok(Self { vertices, faces });
         }
 
-        let mut vertices: Vec<[f32; 3]> = Vec::new();
-        let mut faces: Vec<Vec<u32>> = Vec::new();
+        let mut vertices: Vec<Vec3> = Vec::with_capacity(vert_count as usize);
+        let mut faces: Vec<Vec<u32>> = Vec::with_capacity(face_count as usize);
         let mut weld: HashMap<(i64, i64, i64), u32> = HashMap::new();
 
-        let mut get_or_add = |p: [f32; 3]| -> u32 {
+        let mut get_or_add = |p: Vec3| -> u32 {
             let key = quantize_pos(p);
             if let Some(&idx) = weld.get(&key) {
                 idx
@@ -246,13 +439,13 @@ impl EditableMesh {
             }
         };
 
-        let mut add_grid = |origin: [f32; 3], u_vec: [f32; 3], v_vec: [f32; 3], nu: u32, nv: u32| {
+        let mut add_grid = |origin: Vec3, u_vec: Vec3, v_vec: Vec3, nu: u32, nv: u32| {
             let mut grid: Vec<Vec<u32>> = Vec::with_capacity((nv + 1) as usize);
             for iy in 0..=nv {
-                let tv = iy as f32 / nv as f32;
+                let tv = iy as f64 / nv as f64;
                 let mut row = Vec::with_capacity((nu + 1) as usize);
                 for ix in 0..=nu {
-                    let tu = ix as f32 / nu as f32;
+                    let tu = ix as f64 / nu as f64;
                     let p = add3(origin, add3(scale3(u_vec, tu), scale3(v_vec, tv)));
                     row.push(get_or_add(p));
                 }
@@ -277,20 +470,29 @@ impl EditableMesh {
         add_grid([hx, -hy, hz], [0.0, 0.0, -depth], [0.0, height, 0.0], ds, hs);
         add_grid([-hx, -hy, -hz], [0.0, 0.0, depth], [0.0, height, 0.0], ds, hs);
 
-        Self { vertices, faces }
+        Ok(Self { vertices, faces })
     }
 
-    fn build_plane(width: f32, height: f32, ws: u32, hs: u32) -> Self {
+    fn build_plane(
+        width: f64,
+        height: f64,
+        ws: u32,
+        hs: u32,
+    ) -> Result<Self, MeshKernelError> {
+        let vert_count = (ws as u64 + 1) * (hs as u64 + 1);
+        let face_count = ws as u64 * hs as u64;
+        check_counts(vert_count, face_count)?;
+
         let hx = width * 0.5;
         let hz = height * 0.5;
-        let mut vertices = Vec::with_capacity(((ws + 1) * (hs + 1)) as usize);
-        let mut faces = Vec::with_capacity((ws * hs) as usize);
+        let mut vertices = Vec::with_capacity(vert_count as usize);
+        let mut faces = Vec::with_capacity(face_count as usize);
 
         for iz in 0..=hs {
-            let tz = iz as f32 / hs as f32;
+            let tz = iz as f64 / hs as f64;
             let z = hz - tz * height;
             for ix in 0..=ws {
-                let tx = ix as f32 / ws as f32;
+                let tx = ix as f64 / ws as f64;
                 let x = -hx + tx * width;
                 vertices.push([x, 0.0, z]);
             }
@@ -305,27 +507,37 @@ impl EditableMesh {
                 faces.push(vec![a, b, c, d]);
             }
         }
-        Self { vertices, faces }
+        Ok(Self { vertices, faces })
     }
 
-    fn build_cylinder(radius_top: f32, radius_bottom: f32, height: f32, segs: u32) -> Self {
+    fn build_cylinder(
+        radius_top: f64,
+        radius_bottom: f64,
+        height: f64,
+        segs: u32,
+    ) -> Result<Self, MeshKernelError> {
+        let apex_top = radius_top <= 0.001;
+        let seg_count = segs as u64;
+        let vert_count = seg_count + if apex_top { 1 } else { seg_count };
+        let face_count = seg_count + if apex_top { 1 } else { 2 };
+        check_counts(vert_count, face_count)?;
+
         let hy = height * 0.5;
-        let mut vertices = Vec::new();
-        let mut faces = Vec::new();
+        let mut vertices = Vec::with_capacity(vert_count as usize);
+        let mut faces = Vec::with_capacity(face_count as usize);
 
         for i in 0..segs {
-            let a = (i as f32 / segs as f32) * 2.0 * PI;
+            let a = (i as f64 / segs as f64) * 2.0 * PI;
             let c = a.cos();
             let s = a.sin();
             vertices.push([radius_bottom * c, -hy, radius_bottom * s]);
         }
         let top_start = segs;
-        let apex_top = radius_top <= 0.001;
         if apex_top {
             vertices.push([0.0, hy, 0.0]);
         } else {
             for i in 0..segs {
-                let a = (i as f32 / segs as f32) * 2.0 * PI;
+                let a = (i as f64 / segs as f64) * 2.0 * PI;
                 let c = a.cos();
                 let s = a.sin();
                 vertices.push([radius_top * c, hy, radius_top * s]);
@@ -350,28 +562,36 @@ impl EditableMesh {
         let bot_cap: Vec<u32> = (0..segs).collect();
         faces.push(bot_cap);
 
-        Self { vertices, faces }
+        Ok(Self { vertices, faces })
     }
 
-    fn build_cone(radius: f32, height: f32, segs: u32) -> Self {
+    fn build_cone(radius: f64, height: f64, segs: u32) -> Result<Self, MeshKernelError> {
         Self::build_cylinder(0.0, radius, height, segs)
     }
 
-    fn build_sphere(radius: f32, width_segs: u32, height_segs: u32) -> Self {
-        let mut vertices = Vec::new();
-        let mut faces = Vec::new();
+    fn build_sphere(
+        radius: f64,
+        width_segs: u32,
+        height_segs: u32,
+    ) -> Result<Self, MeshKernelError> {
+        let vert_count = 1 + (height_segs as u64 - 1) * width_segs as u64 + 1;
+        let face_count = width_segs as u64 * height_segs as u64;
+        check_counts(vert_count, face_count)?;
+
+        let mut vertices = Vec::with_capacity(vert_count as usize);
+        let mut faces = Vec::with_capacity(face_count as usize);
 
         let top_pole = 0u32;
         vertices.push([0.0, radius, 0.0]);
 
-        let mut rings: Vec<Vec<u32>> = Vec::new();
+        let mut rings: Vec<Vec<u32>> = Vec::with_capacity((height_segs - 1) as usize);
         for iy in 1..height_segs {
-            let phi = (iy as f32 / height_segs as f32) * PI;
+            let phi = (iy as f64 / height_segs as f64) * PI;
             let y = radius * phi.cos();
             let ring_r = radius * phi.sin();
             let mut ring = Vec::with_capacity(width_segs as usize);
             for ix in 0..width_segs {
-                let theta = (ix as f32 / width_segs as f32) * 2.0 * PI;
+                let theta = (ix as f64 / width_segs as f64) * 2.0 * PI;
                 let idx = vertices.len() as u32;
                 vertices.push([ring_r * theta.cos(), y, ring_r * theta.sin()]);
                 ring.push(idx);
@@ -408,19 +628,27 @@ impl EditableMesh {
             }
         }
 
-        Self { vertices, faces }
+        Ok(Self { vertices, faces })
     }
 
-    fn build_torus(radius: f32, tube: f32, radial_segs: u32, tubular_segs: u32) -> Self {
-        let mut vertices = Vec::with_capacity((radial_segs * tubular_segs) as usize);
-        let mut faces = Vec::with_capacity((radial_segs * tubular_segs) as usize);
+    fn build_torus(
+        radius: f64,
+        tube: f64,
+        radial_segs: u32,
+        tubular_segs: u32,
+    ) -> Result<Self, MeshKernelError> {
+        let count = radial_segs as u64 * tubular_segs as u64;
+        check_counts(count, count)?;
+
+        let mut vertices = Vec::with_capacity(count as usize);
+        let mut faces = Vec::with_capacity(count as usize);
 
         for i in 0..tubular_segs {
-            let u = (i as f32 / tubular_segs as f32) * 2.0 * PI;
+            let u = (i as f64 / tubular_segs as f64) * 2.0 * PI;
             let cu = u.cos();
             let su = u.sin();
             for j in 0..radial_segs {
-                let v = (j as f32 / radial_segs as f32) * 2.0 * PI;
+                let v = (j as f64 / radial_segs as f64) * 2.0 * PI;
                 let cv = v.cos();
                 let sv = v.sin();
                 let r = radius + tube * cv;
@@ -440,26 +668,37 @@ impl EditableMesh {
             }
         }
 
-        Self { vertices, faces }
+        Ok(Self { vertices, faces })
     }
 
-    fn build_capsule(radius: f32, length: f32, cap_segs: u32, radial_segs: u32) -> Self {
+    fn build_capsule(
+        radius: f64,
+        length: f64,
+        cap_segs: u32,
+        radial_segs: u32,
+    ) -> Result<Self, MeshKernelError> {
         let half_len = length * 0.5;
-        let mut vertices = Vec::new();
-        let mut faces = Vec::new();
+        let cap = cap_segs as u64;
+        let radial = radial_segs as u64;
+        let vert_count = 1 + 2 * cap * radial + 1;
+        let face_count = (2 * cap + 1) * radial;
+        check_counts(vert_count, face_count)?;
+
+        let mut vertices = Vec::with_capacity(vert_count as usize);
+        let mut faces = Vec::with_capacity(face_count as usize);
 
         let top_pole = 0u32;
         vertices.push([0.0, half_len + radius, 0.0]);
 
-        let mut rings: Vec<Vec<u32>> = Vec::new();
+        let mut rings: Vec<Vec<u32>> = Vec::with_capacity((2 * cap_segs) as usize);
         // Top hemisphere (excluding pole, including equator)
         for i in 1..=cap_segs {
-            let phi = (i as f32 / cap_segs as f32) * (PI * 0.5);
+            let phi = (i as f64 / cap_segs as f64) * (PI * 0.5);
             let y = half_len + radius * phi.cos();
             let r = radius * phi.sin();
             let mut ring = Vec::with_capacity(radial_segs as usize);
             for j in 0..radial_segs {
-                let theta = (j as f32 / radial_segs as f32) * 2.0 * PI;
+                let theta = (j as f64 / radial_segs as f64) * 2.0 * PI;
                 let idx = vertices.len() as u32;
                 vertices.push([r * theta.cos(), y, r * theta.sin()]);
                 ring.push(idx);
@@ -468,12 +707,12 @@ impl EditableMesh {
         }
         // Bottom hemisphere (including equator, excluding pole)
         for i in 0..cap_segs {
-            let phi = (PI * 0.5) + (i as f32 / cap_segs as f32) * (PI * 0.5);
+            let phi = (PI * 0.5) + (i as f64 / cap_segs as f64) * (PI * 0.5);
             let y = -half_len + radius * phi.cos();
             let r = radius * phi.sin();
             let mut ring = Vec::with_capacity(radial_segs as usize);
             for j in 0..radial_segs {
-                let theta = (j as f32 / radial_segs as f32) * 2.0 * PI;
+                let theta = (j as f64 / radial_segs as f64) * 2.0 * PI;
                 let idx = vertices.len() as u32;
                 vertices.push([r * theta.cos(), y, r * theta.sin()]);
                 ring.push(idx);
@@ -510,12 +749,13 @@ impl EditableMesh {
             }
         }
 
-        Self { vertices, faces }
+        Ok(Self { vertices, faces })
     }
 
     /// Computes canonical lexicographically sorted unique undirected edges.
     pub fn extract_edges(&self) -> Vec<(u32, u32)> {
         let mut set: BTreeSet<(u32, u32)> = BTreeSet::new();
+        let vertex_count = self.vertices.len() as u32;
         for face in &self.faces {
             let k = face.len();
             if k < 2 {
@@ -524,7 +764,7 @@ impl EditableMesh {
             for i in 0..k {
                 let a = face[i];
                 let b = face[(i + 1) % k];
-                if a != b {
+                if a != b && a < vertex_count && b < vertex_count {
                     set.insert(canon_edge(a, b));
                 }
             }
@@ -532,16 +772,20 @@ impl EditableMesh {
         set.into_iter().collect()
     }
 
-    fn face_normal(&self, face: &[u32]) -> [f32; 3] {
+    fn face_normal(&self, face: &[u32]) -> Vec3 {
         if face.len() < 3 {
             return [0.0, 1.0, 0.0];
         }
         // Newell's method for robust polygon normals
-        let mut n = [0.0_f32; 3];
+        let mut n = [0.0_f64; 3];
         let k = face.len();
         for i in 0..k {
-            let curr = self.vertices[face[i] as usize];
-            let next = self.vertices[face[(i + 1) % k] as usize];
+            let Some(&curr) = self.vertices.get(face[i] as usize) else {
+                return [0.0, 1.0, 0.0];
+            };
+            let Some(&next) = self.vertices.get(face[(i + 1) % k] as usize) else {
+                return [0.0, 1.0, 0.0];
+            };
             n[0] += (curr[1] - next[1]) * (curr[2] + next[2]);
             n[1] += (curr[2] - next[2]) * (curr[0] + next[0]);
             n[2] += (curr[0] - next[0]) * (curr[1] + next[1]);
@@ -549,28 +793,34 @@ impl EditableMesh {
         normalize3(n, [0.0, 1.0, 0.0])
     }
 
-    fn face_centroid(&self, face: &[u32]) -> [f32; 3] {
+    fn face_centroid(&self, face: &[u32]) -> Vec3 {
         if face.is_empty() {
             return [0.0, 0.0, 0.0];
         }
-        let mut c = [0.0_f32; 3];
+        let mut c = [0.0_f64; 3];
         for &vi in face {
-            c = add3(c, self.vertices[vi as usize]);
+            let Some(&p) = self.vertices.get(vi as usize) else {
+                return [0.0, 0.0, 0.0];
+            };
+            c = add3(c, p);
         }
-        scale3(c, 1.0 / face.len() as f32)
+        scale3(c, 1.0 / face.len() as f64)
     }
 
     fn compact_vertices(&mut self) {
         let mut remap: Vec<Option<u32>> = vec![None; self.vertices.len()];
-        let mut new_verts: Vec<[f32; 3]> = Vec::new();
+        let mut new_verts: Vec<Vec3> = Vec::new();
         for face in &mut self.faces {
             for vi in face.iter_mut() {
-                let slot = &mut remap[*vi as usize];
+                let old_idx = *vi as usize;
+                let Some(slot) = remap.get_mut(old_idx) else {
+                    continue;
+                };
                 if let Some(new_idx) = *slot {
                     *vi = new_idx;
-                } else {
+                } else if let Some(&p) = self.vertices.get(old_idx) {
                     let new_idx = new_verts.len() as u32;
-                    new_verts.push(self.vertices[*vi as usize]);
+                    new_verts.push(p);
                     *slot = Some(new_idx);
                     *vi = new_idx;
                 }
@@ -579,7 +829,12 @@ impl EditableMesh {
         self.vertices = new_verts;
     }
 
-    pub fn extrude_faces(&mut self, face_ids: &[u32], distance: f32) {
+    pub fn extrude_faces(
+        &mut self,
+        face_ids: &[u32],
+        distance: f64,
+    ) -> Result<(), MeshKernelError> {
+        validate_scalar(distance, "distance")?;
         let selected: Vec<usize> = face_ids
             .iter()
             .copied()
@@ -589,13 +844,12 @@ impl EditableMesh {
             .into_iter()
             .collect();
         if selected.is_empty() {
-            return;
+            return Ok(());
         }
 
-        let mut avg_n = [0.0_f32; 3];
+        let mut avg_n = [0.0_f64; 3];
         let mut directed: HashSet<(u32, u32)> = HashSet::new();
         let mut unique_verts: BTreeSet<u32> = BTreeSet::new();
-
         for &fi in &selected {
             let f = &self.faces[fi];
             avg_n = add3(avg_n, self.face_normal(f));
@@ -607,17 +861,6 @@ impl EditableMesh {
                 unique_verts.insert(a);
             }
         }
-        let extrude_dir = normalize3(avg_n, [0.0, 1.0, 0.0]);
-        let offset_vec = scale3(extrude_dir, distance);
-
-        let mut v_map: HashMap<u32, u32> = HashMap::new();
-        for v in unique_verts {
-            let new_idx = self.vertices.len() as u32;
-            let p = add3(self.vertices[v as usize], offset_vec);
-            self.vertices.push(p);
-            v_map.insert(v, new_idx);
-        }
-
         let mut boundary_edges: Vec<(u32, u32)> = Vec::new();
         for &fi in &selected {
             let f = &self.faces[fi];
@@ -629,6 +872,23 @@ impl EditableMesh {
                     boundary_edges.push((a, b));
                 }
             }
+        }
+        ensure_room(
+            self.vertices.len(),
+            unique_verts.len(),
+            self.faces.len(),
+            boundary_edges.len(),
+        )?;
+
+        let extrude_dir = normalize3(avg_n, [0.0, 1.0, 0.0]);
+        let offset_vec = scale3(extrude_dir, distance);
+
+        let mut v_map: HashMap<u32, u32> = HashMap::new();
+        for v in unique_verts {
+            let new_idx = self.vertices.len() as u32;
+            let p = add3(self.vertices[v as usize], offset_vec);
+            self.vertices.push(p);
+            v_map.insert(v, new_idx);
         }
 
         for &fi in &selected {
@@ -645,9 +905,17 @@ impl EditableMesh {
             let mb = v_map[&b];
             self.faces.push(vec![a, b, mb, ma]);
         }
+        Ok(())
     }
 
-    pub fn inset_faces(&mut self, face_ids: &[u32], amount: f32, depth: f32) {
+    pub fn inset_faces(
+        &mut self,
+        face_ids: &[u32],
+        amount: f64,
+        depth: f64,
+    ) -> Result<(), MeshKernelError> {
+        validate_scalar(amount, "amount")?;
+        validate_scalar(depth, "depth")?;
         let amt = amount.clamp(0.02, 0.95);
         let selected: Vec<usize> = face_ids
             .iter()
@@ -658,8 +926,32 @@ impl EditableMesh {
             .into_iter()
             .collect();
         if selected.is_empty() {
-            return;
+            return Ok(());
         }
+
+        let mut add_verts = 0usize;
+        let mut add_faces = 0usize;
+        for &fi in &selected {
+            let k = self.faces[fi].len();
+            if k >= 3 {
+                add_verts = add_verts.checked_add(k).ok_or_else(|| {
+                    MeshKernelError::BudgetExceeded {
+                        detail: "inset vertex growth overflow".into(),
+                    }
+                })?;
+                add_faces = add_faces.checked_add(k).ok_or_else(|| {
+                    MeshKernelError::BudgetExceeded {
+                        detail: "inset face growth overflow".into(),
+                    }
+                })?;
+            }
+        }
+        ensure_room(
+            self.vertices.len(),
+            add_verts,
+            self.faces.len(),
+            add_faces,
+        )?;
 
         for fi in selected {
             let orig_face = self.faces[fi].clone();
@@ -690,9 +982,15 @@ impl EditableMesh {
             }
             self.faces[fi] = inner_verts;
         }
+        Ok(())
     }
 
-    pub fn bevel_edges(&mut self, edge_ids: &[u32], offset: f32) {
+    pub fn bevel_edges(
+        &mut self,
+        edge_ids: &[u32],
+        offset: f64,
+    ) -> Result<(), MeshKernelError> {
+        validate_scalar(offset, "offset")?;
         let off = offset.clamp(0.01, 0.45);
         let all_edges = self.extract_edges();
         let selected_edges: BTreeSet<(u32, u32)> = edge_ids
@@ -701,7 +999,7 @@ impl EditableMesh {
             .filter_map(|eid| all_edges.get(eid as usize).copied())
             .collect();
         if selected_edges.is_empty() {
-            return;
+            return Ok(());
         }
 
         let mut touched_verts: BTreeSet<u32> = BTreeSet::new();
@@ -727,30 +1025,13 @@ impl EditableMesh {
             }
         }
 
-        let orig_vert_count = self.vertices.len();
-        let orig_face_normals: Vec<[f32; 3]> =
+        let orig_face_normals: Vec<Vec3> =
             self.faces.iter().map(|f| self.face_normal(f)).collect();
 
-        // Shared edge-slide vertices keyed by (touched_vertex, neighbor_vertex)
+        // Pass 1: create slide vertices along every unselected incident edge of
+        // every touched vertex. Having a slide on each unselected edge lets the
+        // corner fan stay watertight for arbitrary vertex valence.
         let mut slide_verts: HashMap<(u32, u32), u32> = HashMap::new();
-        let get_or_create_slide =
-            |verts: &mut Vec<[f32; 3]>,
-             slides: &mut HashMap<(u32, u32), u32>,
-             v: u32,
-             neighbor: u32|
-             -> u32 {
-                if let Some(&idx) = slides.get(&(v, neighbor)) {
-                    idx
-                } else {
-                    let p = lerp3(verts[v as usize], verts[neighbor as usize], off);
-                    let idx = verts.len() as u32;
-                    verts.push(p);
-                    slides.insert((v, neighbor), idx);
-                    idx
-                }
-            };
-
-        // Pass 1: mark every (v, neighbor) pair that slides because an adjacent face has a selected edge at v
         for face in &self.faces {
             let k = face.len();
             if k < 3 {
@@ -765,18 +1046,31 @@ impl EditableMesh {
                 let next = face[(i + 1) % k];
                 let prev_sel = selected_edges.contains(&canon_edge(prev, v));
                 let next_sel = selected_edges.contains(&canon_edge(v, next));
-                if prev_sel && !next_sel {
-                    let _ = get_or_create_slide(&mut self.vertices, &mut slide_verts, v, next);
-                } else if next_sel && !prev_sel {
-                    let _ = get_or_create_slide(&mut self.vertices, &mut slide_verts, v, prev);
+                if !prev_sel && prev != v {
+                    let _ = get_or_create_slide(
+                        &mut self.vertices,
+                        &mut slide_verts,
+                        v,
+                        prev,
+                        off,
+                    )?;
+                }
+                if !next_sel && next != v {
+                    let _ = get_or_create_slide(
+                        &mut self.vertices,
+                        &mut slide_verts,
+                        v,
+                        next,
+                        off,
+                    )?;
                 }
             }
         }
 
-        // Pass 2: build updated face corner lists and record corner_map[(face_idx, v)]
+        // Pass 2: build updated face corner lists and record corner_map[(face_idx, v)].
         let mut corner_map: HashMap<(usize, u32), u32> = HashMap::new();
-        let mut new_faces: Vec<Vec<u32>> =
-            Vec::with_capacity(self.faces.len() + selected_edges.len());
+        let mut fan_corners: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut new_faces: Vec<Vec<u32>> = Vec::with_capacity(self.faces.len().min(MAX_FACES));
 
         for (fi, face) in self.faces.iter().enumerate() {
             let k = face.len();
@@ -800,22 +1094,53 @@ impl EditableMesh {
                         pv,
                         scale3(add3(sub3(p_prev, pv), sub3(p_next, pv)), off),
                     );
-                    let idx = self.vertices.len() as u32;
-                    self.vertices.push(p);
+                    let idx = push_vertex_checked(&mut self.vertices, p)?;
                     corner_map.insert((fi, v), idx);
+                    fan_corners.entry(v).or_default().push(idx);
                     next_ring.push(idx);
                 } else if prev_sel {
-                    let idx = get_or_create_slide(&mut self.vertices, &mut slide_verts, v, next);
+                    let idx = get_or_create_slide(
+                        &mut self.vertices,
+                        &mut slide_verts,
+                        v,
+                        next,
+                        off,
+                    )?;
                     corner_map.insert((fi, v), idx);
                     next_ring.push(idx);
                 } else if next_sel {
-                    let idx = get_or_create_slide(&mut self.vertices, &mut slide_verts, v, prev);
+                    let idx = get_or_create_slide(
+                        &mut self.vertices,
+                        &mut slide_verts,
+                        v,
+                        prev,
+                        off,
+                    )?;
                     corner_map.insert((fi, v), idx);
                     next_ring.push(idx);
                 } else {
-                    // Cap face corner: emit any active slide vertices along (prev, next) in winding order
-                    let s_prev = slide_verts.get(&(v, prev)).copied();
-                    let s_next = slide_verts.get(&(v, next)).copied();
+                    let s_prev = if prev != v {
+                        Some(get_or_create_slide(
+                            &mut self.vertices,
+                            &mut slide_verts,
+                            v,
+                            prev,
+                            off,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let s_next = if next != v {
+                        Some(get_or_create_slide(
+                            &mut self.vertices,
+                            &mut slide_verts,
+                            v,
+                            next,
+                            off,
+                        )?)
+                    } else {
+                        None
+                    };
                     match (s_prev, s_next) {
                         (Some(a), Some(b)) => {
                             next_ring.push(a);
@@ -839,7 +1164,7 @@ impl EditableMesh {
                     }
                 }
             }
-            new_faces.push(next_ring);
+            push_face_checked(&mut new_faces, next_ring)?;
         }
 
         // Pass 3: emit bevel quad for each selected edge having both directed half-edge faces
@@ -854,86 +1179,91 @@ impl EditableMesh {
                     corner_map.get(&(f_uv, v)),
                     corner_map.get(&(f_uv, u)),
                 ) {
-                    new_faces.push(vec![c_vu_u, c_vu_v, c_uv_v, c_uv_u]);
+                    push_face_checked(
+                        &mut new_faces,
+                        vec![c_vu_u, c_vu_v, c_uv_v, c_uv_u],
+                    )?;
                 }
             }
         }
 
-        // Pass 4: emit corner polygon wherever >= 3 selected edges meet at a vertex
-        let orig_faces = self.faces.clone();
-        for &v in &touched_verts {
-            if sel_degree.get(&v).copied().unwrap_or(0) < 3 {
-                continue;
+        // Pass 4: emit cyclic corner fan polygon at every touched vertex whose
+        // offset vertices form a non-degenerate ring (>= 3 unique vertices).
+        let mut fan_vertices: HashMap<u32, BTreeSet<u32>> = HashMap::new();
+        for (&(v, _), &idx) in &slide_verts {
+            fan_vertices.entry(v).or_default().insert(idx);
+        }
+        for (v, list) in &fan_corners {
+            let set = fan_vertices.entry(*v).or_default();
+            for &idx in list {
+                set.insert(idx);
             }
-            let Some(incident) = vert_faces.get(&v) else {
+        }
+
+        for &v in &touched_verts {
+            let Some(fan) = fan_vertices.get(&v) else {
                 continue;
             };
-            if incident.len() < 3 {
+            if fan.len() < 3 {
                 continue;
             }
-
-            // Walk faces in cyclic topological order around vertex v
-            let mut ordered_verts: Vec<u32> = Vec::new();
-            let mut visited_faces: HashSet<usize> = HashSet::new();
-            let mut curr_face = incident[0];
-
-            for _ in 0..incident.len() {
-                if !visited_faces.insert(curr_face) {
-                    break;
-                }
-                if let Some(&cv) = corner_map.get(&(curr_face, v)) {
-                    if !ordered_verts.contains(&cv) {
-                        ordered_verts.push(cv);
-                    }
-                }
-                // Find outgoing edge v -> next in curr_face, then hop across next -> v
-                let f = &orig_faces[curr_face];
-                let k = f.len();
-                let mut next_vert = None;
-                for i in 0..k {
-                    if f[i] == v {
-                        next_vert = Some(f[(i + 1) % k]);
-                        break;
-                    }
-                }
-                if let Some(nw) = next_vert {
-                    if let Some(&neighbor_face) = directed_to_face.get(&(nw, v)) {
-                        curr_face = neighbor_face;
-                    } else {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-
-            if ordered_verts.len() >= 3 {
-                let mut avg_n = [0.0_f32; 3];
+            let mut avg_n = [0.0_f64; 3];
+            if let Some(incident) = vert_faces.get(&v) {
                 for &fi in incident {
-                    avg_n = add3(avg_n, orig_face_normals[fi]);
+                    if let Some(&n) = orig_face_normals.get(fi) {
+                        avg_n = add3(avg_n, n);
+                    }
                 }
-                let expected = normalize3(avg_n, [0.0, 1.0, 0.0]);
-                let actual = self.face_normal(&ordered_verts);
-                if dot3(actual, expected) < 0.0 {
-                    ordered_verts.reverse();
-                }
-                new_faces.push(ordered_verts);
             }
+            let expected = normalize3(avg_n, [0.0, 1.0, 0.0]);
+            let (u_axis, v_axis) = orthonormal_basis(expected);
+            let Some(&pv) = self.vertices.get(v as usize) else {
+                continue;
+            };
+
+            let mut items: Vec<(f64, f64, u32)> = Vec::with_capacity(fan.len());
+            for &idx in fan {
+                let Some(&p) = self.vertices.get(idx as usize) else {
+                    continue;
+                };
+                let d = sub3(p, pv);
+                let angle = dot3(d, v_axis).atan2(dot3(d, u_axis));
+                items.push((angle, dot3(d, d), idx));
+            }
+            if items.len() < 3 {
+                continue;
+            }
+            items.sort_by(|a, b| {
+                a.0.total_cmp(&b.0)
+                    .then_with(|| a.1.total_cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+            let mut ordered: Vec<u32> = items.into_iter().map(|t| t.2).collect();
+            let actual = self.face_normal(&ordered);
+            if dot3(actual, expected) < 0.0 {
+                ordered.reverse();
+            }
+            push_face_checked(&mut new_faces, ordered)?;
         }
 
-        let _ = orig_vert_count;
+        let _ = sel_degree;
         self.faces = new_faces;
         self.compact_vertices();
+        Ok(())
     }
 
-    pub fn subdivide(&mut self, levels: u32, smooth: bool) {
+    pub fn subdivide(
+        &mut self,
+        levels: u32,
+        smooth: bool,
+    ) -> Result<(), MeshKernelError> {
         let clamped_levels = levels.clamp(1, 3);
         for _ in 0..clamped_levels {
             let orig_v_count = self.vertices.len();
             let orig_f_count = self.faces.len();
 
             // Face points
-            let face_points: Vec<[f32; 3]> =
+            let face_points: Vec<Vec3> =
                 self.faces.iter().map(|f| self.face_centroid(f)).collect();
 
             // Edge adjacency: canon edge -> incident face indices
@@ -948,15 +1278,39 @@ impl EditableMesh {
                     let b = face[(i + 1) % k];
                     let e = canon_edge(a, b);
                     edge_faces.entry(e).or_default().push(fi);
-                    vert_faces[a as usize].push(fi);
-                    vert_edges[a as usize].insert(e);
-                    vert_edges[b as usize].insert(e);
+                    if let Some(list) = vert_faces.get_mut(a as usize) {
+                        list.push(fi);
+                    }
+                    if let Some(set) = vert_edges.get_mut(a as usize) {
+                        set.insert(e);
+                    }
+                    if let Some(set) = vert_edges.get_mut(b as usize) {
+                        set.insert(e);
+                    }
                 }
             }
 
-            let mut new_verts: Vec<[f32; 3]> = Vec::with_capacity(
-                orig_v_count + orig_f_count + edge_faces.len(),
-            );
+            let new_vert_count = orig_v_count
+                .checked_add(orig_f_count)
+                .and_then(|v| v.checked_add(edge_faces.len()))
+                .ok_or_else(|| MeshKernelError::BudgetExceeded {
+                    detail: "subdivide vertex growth overflow".into(),
+                })?;
+            let new_face_count = self.faces.iter().try_fold(0usize, |acc, face| {
+                acc.checked_add(face.len())
+            })
+            .ok_or_else(|| MeshKernelError::BudgetExceeded {
+                detail: "subdivide face growth overflow".into(),
+            })?;
+            if new_vert_count > MAX_VERTS || new_face_count > MAX_FACES {
+                return Err(MeshKernelError::BudgetExceeded {
+                    detail: format!(
+                        "subdivide requires {new_vert_count} vertices and {new_face_count} faces (limits: {MAX_VERTS} vertices, {MAX_FACES} faces)"
+                    ),
+                });
+            }
+
+            let mut new_verts: Vec<Vec3> = Vec::with_capacity(new_vert_count);
 
             // Updated original vertices V'
             for v in 0..orig_v_count {
@@ -965,11 +1319,12 @@ impl EditableMesh {
                     new_verts.push(pos);
                     continue;
                 }
-                let boundary_neighbors: Vec<u32> = vert_edges[v]
+                let mut boundary_neighbors: Vec<u32> = vert_edges[v]
                     .iter()
-                    .filter(|e| edge_faces.get(*e).map_or(false, |fs| fs.len() == 1))
+                    .filter(|e| edge_faces.get(*e).is_some_and(|fs| fs.len() == 1))
                     .map(|&(a, b)| if a == v as u32 { b } else { a })
                     .collect();
+                boundary_neighbors.sort_unstable();
 
                 if !boundary_neighbors.is_empty() {
                     if boundary_neighbors.len() >= 2 {
@@ -986,19 +1341,19 @@ impl EditableMesh {
                     continue;
                 }
 
-                let n = vert_edges[v].len() as f32;
-                let f_count = vert_faces[v].len() as f32;
+                let n = vert_edges[v].len() as f64;
+                let f_count = vert_faces[v].len() as f64;
                 if n < 3.0 || f_count < 1.0 {
                     new_verts.push(pos);
                     continue;
                 }
-                let mut f_avg = [0.0_f32; 3];
+                let mut f_avg = [0.0_f64; 3];
                 for &fi in &vert_faces[v] {
                     f_avg = add3(f_avg, face_points[fi]);
                 }
                 f_avg = scale3(f_avg, 1.0 / f_count);
 
-                let mut r_avg = [0.0_f32; 3];
+                let mut r_avg = [0.0_f64; 3];
                 for &(a, b) in &vert_edges[v] {
                     let mid = lerp3(self.vertices[a as usize], self.vertices[b as usize], 0.5);
                     r_avg = add3(r_avg, mid);
@@ -1016,7 +1371,7 @@ impl EditableMesh {
             let fp_start = new_verts.len() as u32;
             new_verts.extend_from_slice(&face_points);
 
-            // Edge point vertex indices
+            // Edge point vertex indices (BTreeMap iteration is deterministic)
             let mut ep_map: HashMap<(u32, u32), u32> = HashMap::new();
             for (&(a, b), fs) in &edge_faces {
                 let pa = self.vertices[a as usize];
@@ -1038,7 +1393,7 @@ impl EditableMesh {
             }
 
             // Emit k quads per face
-            let mut new_faces: Vec<Vec<u32>> = Vec::new();
+            let mut new_faces: Vec<Vec<u32>> = Vec::with_capacity(new_face_count);
             for (fi, face) in self.faces.iter().enumerate() {
                 let k = face.len();
                 let fp_idx = fp_start + fi as u32;
@@ -1055,9 +1410,18 @@ impl EditableMesh {
             self.vertices = new_verts;
             self.faces = new_faces;
         }
+        Ok(())
     }
 
-    pub fn move_vertices(&mut self, vertex_ids: &[u32], delta: [f32; 3]) {
+    pub fn move_vertices(
+        &mut self,
+        vertex_ids: &[u32],
+        delta: [f64; 3],
+    ) -> Result<(), MeshKernelError> {
+        for &component in &delta {
+            validate_scalar(component, "delta")?;
+        }
+        validate_id_list(vertex_ids, "vertex_ids")?;
         let unique: BTreeSet<usize> = vertex_ids
             .iter()
             .copied()
@@ -1067,39 +1431,61 @@ impl EditableMesh {
         for vi in unique {
             self.vertices[vi] = add3(self.vertices[vi], delta);
         }
+        Ok(())
     }
 
-    pub fn apply_ops(&mut self, ops: &[MeshOp]) {
+    pub fn apply_ops(&mut self, ops: &[MeshOp]) -> Result<(), MeshKernelError> {
+        if ops.len() > MAX_OPS {
+            return Err(MeshKernelError::TooManyOps {
+                count: ops.len(),
+                max: MAX_OPS,
+            });
+        }
+        for op in ops {
+            validate_op(op)?;
+        }
         for op in ops {
             match op {
-                MeshOp::ExtrudeFaces { face_ids, distance } => {
-                    self.extrude_faces(face_ids, *distance);
+                MeshOp::ExtrudeFaces {
+                    face_ids, distance, ..
+                } => {
+                    self.extrude_faces(face_ids, *distance)?;
                 }
                 MeshOp::InsetFaces {
                     face_ids,
                     amount,
                     depth,
                 } => {
-                    self.inset_faces(face_ids, *amount, *depth);
+                    self.inset_faces(face_ids, *amount, *depth)?;
                 }
                 MeshOp::BevelEdges { edge_ids, offset } => {
-                    self.bevel_edges(edge_ids, *offset);
+                    self.bevel_edges(edge_ids, *offset)?;
                 }
                 MeshOp::Subdivide { levels, smooth } => {
-                    self.subdivide(*levels, *smooth);
+                    self.subdivide(*levels, *smooth)?;
                 }
-                MeshOp::MoveVertices { vertex_ids, delta } => {
-                    self.move_vertices(vertex_ids, *delta);
+                MeshOp::MoveVertices {
+                    vertex_ids, delta, ..
+                } => {
+                    self.move_vertices(vertex_ids, *delta)?;
                 }
             }
+            if self.vertices.len() > MAX_VERTS || self.faces.len() > MAX_FACES {
+                return Err(MeshKernelError::BudgetExceeded {
+                    detail: format!(
+                        "mesh exceeds limits ({MAX_VERTS} vertices, {MAX_FACES} faces)"
+                    ),
+                });
+            }
         }
+        Ok(())
     }
 
     pub fn triangulate_to_buffers(&self) -> EvaluatedMeshBuffers {
         let edges = self.extract_edges();
         let face_count = self.faces.len();
 
-        let mut face_normals_vec: Vec<[f32; 3]> = Vec::with_capacity(face_count);
+        let mut face_normals_vec: Vec<Vec3> = Vec::with_capacity(face_count);
         let mut face_centers_flat: Vec<f32> = Vec::with_capacity(face_count * 3);
         let mut face_normals_flat: Vec<f32> = Vec::with_capacity(face_count * 3);
         let mut face_vert_offsets: Vec<u32> = Vec::with_capacity(face_count + 1);
@@ -1110,19 +1496,22 @@ impl EditableMesh {
             let n = self.face_normal(face);
             let c = self.face_centroid(face);
             face_normals_vec.push(n);
-            face_normals_flat.extend_from_slice(&n);
-            face_centers_flat.extend_from_slice(&c);
+            face_normals_flat.extend(n.iter().map(|&v| v as f32));
+            face_centers_flat.extend(c.iter().map(|&v| v as f32));
             face_vert_offsets.push(face_vert_indices.len() as u32);
             for &vi in face {
                 face_vert_indices.push(vi);
-                vert_to_faces[vi as usize].push(fi);
+                if let Some(list) = vert_to_faces.get_mut(vi as usize) {
+                    list.push(fi);
+                }
             }
         }
         face_vert_offsets.push(face_vert_indices.len() as u32);
 
-        let mut positions: Vec<f32> = Vec::new();
-        let mut normals: Vec<f32> = Vec::new();
-        let mut uvs: Vec<f32> = Vec::new();
+        let corner_total: usize = self.faces.iter().map(|f| f.len()).sum();
+        let mut positions: Vec<f32> = Vec::with_capacity(corner_total * 3);
+        let mut normals: Vec<f32> = Vec::with_capacity(corner_total * 3);
+        let mut uvs: Vec<f32> = Vec::with_capacity(corner_total * 2);
         let mut indices: Vec<u32> = Vec::new();
         let mut tri_face_ids: Vec<u32> = Vec::new();
 
@@ -1139,29 +1528,31 @@ impl EditableMesh {
             let base_vert = (positions.len() / 3) as u32;
             for &vi in face {
                 let p = self.vertices[vi as usize];
-                positions.extend_from_slice(&p);
+                positions.extend(p.iter().map(|&v| v as f32));
 
                 // Crease-angle auto-smooth normal (42°)
-                let mut smooth_n = [0.0_f32; 3];
-                for &g in &vert_to_faces[vi as usize] {
-                    let gn = face_normals_vec[g];
-                    if dot3(fn_vec, gn) >= AUTO_SMOOTH_COS {
-                        smooth_n = add3(smooth_n, gn);
+                let mut smooth_n = [0.0_f64; 3];
+                if let Some(user_faces) = vert_to_faces.get(vi as usize) {
+                    for &g in user_faces {
+                        let gn = face_normals_vec[g];
+                        if dot3(fn_vec, gn) >= AUTO_SMOOTH_COS_F64 {
+                            smooth_n = add3(smooth_n, gn);
+                        }
                     }
                 }
                 let final_n = normalize3(smooth_n, fn_vec);
-                normals.extend_from_slice(&final_n);
+                normals.extend(final_n.iter().map(|&v| v as f32));
 
                 // Box-projected planar UV
                 if ay >= ax && ay >= az {
-                    uvs.push(p[0]);
-                    uvs.push(p[2]);
+                    uvs.push(p[0] as f32);
+                    uvs.push(p[2] as f32);
                 } else if ax >= ay && ax >= az {
-                    uvs.push(p[2]);
-                    uvs.push(p[1]);
+                    uvs.push(p[2] as f32);
+                    uvs.push(p[1] as f32);
                 } else {
-                    uvs.push(p[0]);
-                    uvs.push(p[1]);
+                    uvs.push(p[0] as f32);
+                    uvs.push(p[1] as f32);
                 }
             }
 
@@ -1175,14 +1566,14 @@ impl EditableMesh {
 
         let mut control_vertices: Vec<f32> = Vec::with_capacity(self.vertices.len() * 3);
         for v in &self.vertices {
-            control_vertices.extend_from_slice(v);
+            control_vertices.extend(v.iter().map(|&c| c as f32));
         }
 
         let mut edge_segments: Vec<f32> = Vec::with_capacity(edges.len() * 6);
         let mut edge_vertex_pairs: Vec<u32> = Vec::with_capacity(edges.len() * 2);
         for &(a, b) in &edges {
-            edge_segments.extend_from_slice(&self.vertices[a as usize]);
-            edge_segments.extend_from_slice(&self.vertices[b as usize]);
+            edge_segments.extend(self.vertices[a as usize].iter().map(|&c| c as f32));
+            edge_segments.extend(self.vertices[b as usize].iter().map(|&c| c as f32));
             edge_vertex_pairs.push(a);
             edge_vertex_pairs.push(b);
         }

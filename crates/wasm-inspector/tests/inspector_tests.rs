@@ -24,12 +24,12 @@ fn make_synthetic_png_bytes(width: u32, height: u32) -> Vec<u8> {
 /// Packs a glTF JSON string and BIN buffer into a strictly valid GLB v2 container.
 fn pack_glb(json_str: &str, bin_data: &[u8]) -> Vec<u8> {
     let mut json_bytes = json_str.as_bytes().to_vec();
-    while json_bytes.len() % 4 != 0 {
+    while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(0x20); // JSON chunk padding = ASCII space
     }
 
     let mut bin_bytes = bin_data.to_vec();
-    while bin_bytes.len() % 4 != 0 {
+    while !bin_bytes.len().is_multiple_of(4) {
         bin_bytes.push(0x00); // BIN chunk padding = NUL
     }
 
@@ -84,7 +84,7 @@ fn build_synthetic_glb(
         index_bytes.extend_from_slice(&1u16.to_le_bytes());
         index_bytes.extend_from_slice(&2u16.to_le_bytes());
     }
-    while index_bytes.len() % 4 != 0 {
+    while !index_bytes.len().is_multiple_of(4) {
         index_bytes.push(0);
     }
     let index_offset = vertex_len;

@@ -3,6 +3,132 @@ import type { MeshEditOp, PrimitiveSpec } from "./yjsSceneBinding";
 /** Cosine of 42° matching `crates/wasm-mesh-kernel/src/mesh.rs`. */
 export const AUTO_SMOOTH_COS = 0.7431448;
 
+/** Shared safety bounds matching `crates/wasm-mesh-kernel/src/mesh.rs`. */
+export const MAX_SEGMENTS = 256;
+export const MAX_OPS = 64;
+export const MAX_VERTS = 100_000;
+export const MAX_FACES = 100_000;
+export const MAX_DIMENSION = 1_000_000;
+export const MAX_ID_COUNT = MAX_VERTS * 4;
+
+export class MeshKernelError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "MeshKernelError";
+  }
+}
+
+function checkCounts(verts: number, faces: number): void {
+  if (verts > MAX_VERTS || faces > MAX_FACES) {
+    throw new MeshKernelError(
+      `mesh budget exceeded: mesh requires ${verts} vertices and ${faces} faces (limits: ${MAX_VERTS} vertices, ${MAX_FACES} faces)`
+    );
+  }
+}
+
+function ensureRoom(
+  curVerts: number,
+  addVerts: number,
+  curFaces: number,
+  addFaces: number
+): void {
+  const verts = curVerts + addVerts;
+  const faces = curFaces + addFaces;
+  if (
+    !Number.isSafeInteger(verts) ||
+    !Number.isSafeInteger(faces) ||
+    verts > MAX_VERTS ||
+    faces > MAX_FACES
+  ) {
+    throw new MeshKernelError(
+      `mesh budget exceeded: mesh growth exceeds limits (${MAX_VERTS} vertices, ${MAX_FACES} faces)`
+    );
+  }
+}
+
+function validateScalar(value: unknown, name: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || Math.abs(value) > MAX_DIMENSION) {
+    throw new MeshKernelError(
+      `invalid mesh op parameter: ${name} must be finite and within ±${MAX_DIMENSION}, got ${String(value)}`
+    );
+  }
+  return value;
+}
+
+function validateIdList(raw: unknown, name: string): number[] {
+  if (!Array.isArray(raw)) {
+    throw new MeshKernelError(`invalid mesh op parameter: ${name} must be an array`);
+  }
+  if (raw.length > MAX_ID_COUNT) {
+    throw new MeshKernelError(
+      `invalid mesh op parameter: ${name} length ${raw.length} exceeds maximum ${MAX_ID_COUNT}`
+    );
+  }
+  const ids: number[] = [];
+  for (const v of raw) {
+    if (
+      typeof v !== "number" ||
+      !Number.isFinite(v) ||
+      !Number.isInteger(v) ||
+      v < 0 ||
+      v > 0xffffffff
+    ) {
+      throw new MeshKernelError(`invalid mesh op parameter: ${name} contains an invalid id`);
+    }
+    ids.push(v);
+  }
+  return ids;
+}
+
+function validateMeshOp(raw: unknown): void {
+  if (!raw || typeof raw !== "object" || typeof (raw as { op?: unknown }).op !== "string") {
+    throw new MeshKernelError("invalid mesh op: missing op discriminator");
+  }
+  const op = raw as MeshEditOp;
+  switch (op.op) {
+    case "extrude_faces":
+      validateIdList(op.face_ids, "face_ids");
+      validateScalar(op.distance, "distance");
+      break;
+    case "inset_faces":
+      validateIdList(op.face_ids, "face_ids");
+      validateScalar(op.amount, "amount");
+      if (op.depth !== undefined) validateScalar(op.depth, "depth");
+      break;
+    case "bevel_edges":
+      validateIdList(op.edge_ids, "edge_ids");
+      validateScalar(op.offset, "offset");
+      break;
+    case "subdivide":
+      if (
+        op.levels !== undefined &&
+        (typeof op.levels !== "number" ||
+          !Number.isInteger(op.levels) ||
+          op.levels < 0 ||
+          op.levels > 0xffffffff)
+      ) {
+        throw new MeshKernelError(
+          "invalid mesh op parameter: levels must be an unsigned integer"
+        );
+      }
+      if (op.smooth !== undefined && typeof op.smooth !== "boolean") {
+        throw new MeshKernelError("invalid mesh op parameter: smooth must be a boolean");
+      }
+      break;
+    case "move_vertices":
+      validateIdList(op.vertex_ids, "vertex_ids");
+      if (!Array.isArray(op.delta) || op.delta.length !== 3) {
+        throw new MeshKernelError(
+          "invalid mesh op parameter: delta must be a 3-element array"
+        );
+      }
+      for (const component of op.delta) validateScalar(component, "delta");
+      break;
+    default:
+      throw new MeshKernelError(`unsupported mesh op: ${String(op.op)}`);
+  }
+}
+
 export interface EvaluatedMeshData {
   positions: Float32Array;
   normals: Float32Array;
@@ -60,9 +186,30 @@ function dot3(a: Vec3Tuple, b: Vec3Tuple): number {
   return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
 }
 
+function cross3(a: Vec3Tuple, b: Vec3Tuple): Vec3Tuple {
+  return [
+    a[1] * b[2] - a[2] * b[1],
+    a[2] * b[0] - a[0] * b[2],
+    a[0] * b[1] - a[1] * b[0],
+  ];
+}
+
+function orthonormalBasis(n: Vec3Tuple): [Vec3Tuple, Vec3Tuple] {
+  const ax = Math.abs(n[0]);
+  const ay = Math.abs(n[1]);
+  const az = Math.abs(n[2]);
+  let reference: Vec3Tuple;
+  if (ax <= ay && ax <= az) reference = [1, 0, 0];
+  else if (ay <= az) reference = [0, 1, 0];
+  else reference = [0, 0, 1];
+  const uAxis = normalize3(cross3(reference, n), [1, 0, 0]);
+  const vAxis = normalize3(cross3(n, uAxis), [0, 1, 0]);
+  return [uAxis, vAxis];
+}
+
 function normalize3(v: Vec3Tuple, fallback: Vec3Tuple): Vec3Tuple {
   const lenSq = dot3(v, v);
-  if (lenSq > 1e-12) {
+  if (lenSq > 1e-12 && Number.isFinite(lenSq)) {
     const inv = 1 / Math.sqrt(lenSq);
     return [v[0] * inv, v[1] * inv, v[2] * inv];
   }
@@ -77,7 +224,7 @@ function paramNum(
 ): number {
   const val = params[key];
   if (typeof val === "number" && Number.isFinite(val)) {
-    return Math.max(min, val);
+    return Math.max(min, Math.min(MAX_DIMENSION, val));
   }
   return fallback;
 }
@@ -90,7 +237,7 @@ function paramInt(
 ): number {
   const val = params[key];
   if (typeof val === "number" && Number.isFinite(val)) {
-    return Math.max(min, Math.round(val));
+    return Math.max(min, Math.min(MAX_SEGMENTS, Math.round(val)));
   }
   return fallback;
 }
@@ -103,9 +250,13 @@ function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
 }
 
-function numArray(raw: unknown): number[] {
-  if (!Array.isArray(raw)) return [];
-  return raw.filter((v): v is number => typeof v === "number" && Number.isFinite(v));
+/** Deterministic total order matching Rust `f64::total_cmp` for finite values. */
+function compareTotal(a: number, b: number): number {
+  if (a < b) return -1;
+  if (a > b) return 1;
+  if (Object.is(a, -0) && Object.is(b, 0)) return -1;
+  if (Object.is(a, 0) && Object.is(b, -0)) return 1;
+  return 0;
 }
 
 /**
@@ -122,10 +273,14 @@ export class EditableMeshTs {
   }
 
   static fromPrimitive(spec: PrimitiveSpec): EditableMeshTs {
+    if (!spec || typeof spec.type !== "string") {
+      throw new MeshKernelError("unsupported primitive type: missing");
+    }
     const p = spec.params ?? {};
+    let mesh: EditableMeshTs;
     switch (spec.type) {
       case "box":
-        return EditableMeshTs.buildBox(
+        mesh = EditableMeshTs.buildBox(
           paramNum(p, "width", 1, 0.01),
           paramNum(p, "height", 1, 0.01),
           paramNum(p, "depth", 1, 0.01),
@@ -133,48 +288,58 @@ export class EditableMeshTs {
           paramInt(p, "heightSegments", 1, 1),
           paramInt(p, "depthSegments", 1, 1)
         );
+        break;
       case "sphere":
-        return EditableMeshTs.buildSphere(
+        mesh = EditableMeshTs.buildSphere(
           paramNum(p, "radius", 0.6, 0.01),
-          paramInt(p, "widthSegments", 24, 6),
-          paramInt(p, "heightSegments", 16, 4)
+          paramInt(p, "widthSegments", 32, 6),
+          paramInt(p, "heightSegments", 24, 4)
         );
+        break;
       case "cylinder":
-        return EditableMeshTs.buildCylinder(
+        mesh = EditableMeshTs.buildCylinder(
           paramNum(p, "radiusTop", 0.5, 0.001),
           paramNum(p, "radiusBottom", 0.5, 0.001),
           paramNum(p, "height", 1.2, 0.01),
-          paramInt(p, "radialSegments", 24, 6)
+          paramInt(p, "radialSegments", 32, 6)
         );
+        break;
       case "cone":
-        return EditableMeshTs.buildCylinder(
+        mesh = EditableMeshTs.buildCylinder(
           0,
           paramNum(p, "radius", 0.55, 0.01),
           paramNum(p, "height", 1.2, 0.01),
-          paramInt(p, "radialSegments", 24, 6)
+          paramInt(p, "radialSegments", 32, 6)
         );
+        break;
       case "torus":
-        return EditableMeshTs.buildTorus(
+        mesh = EditableMeshTs.buildTorus(
           paramNum(p, "radius", 0.55, 0.01),
           paramNum(p, "tube", 0.18, 0.01),
-          paramInt(p, "radialSegments", 16, 6),
-          paramInt(p, "tubularSegments", 32, 8)
+          paramInt(p, "radialSegments", 20, 6),
+          paramInt(p, "tubularSegments", 48, 8)
         );
+        break;
       case "plane":
-        return EditableMeshTs.buildPlane(
+        mesh = EditableMeshTs.buildPlane(
           paramNum(p, "width", 2, 0.01),
           paramNum(p, "height", 2, 0.01),
           paramInt(p, "widthSegments", 1, 1),
           paramInt(p, "heightSegments", 1, 1)
         );
+        break;
       case "capsule":
-        return EditableMeshTs.buildCapsule(
+        mesh = EditableMeshTs.buildCapsule(
           paramNum(p, "radius", 0.35, 0.01),
           paramNum(p, "length", 0.8, 0.01),
-          paramInt(p, "capSegments", 6, 2),
+          paramInt(p, "capSegments", 8, 2),
           paramInt(p, "radialSegments", 20, 6)
         );
+        break;
+      default:
+        throw new MeshKernelError(`unsupported primitive type: ${String(spec.type)}`);
     }
+    return mesh;
   }
 
   private static buildBox(
@@ -185,6 +350,14 @@ export class EditableMeshTs {
     hs: number,
     ds: number
   ): EditableMeshTs {
+    const w = ws;
+    const h = hs;
+    const d = ds;
+    const faceCount = 2 * (w * h + w * d + d * h);
+    const rawSum = 2 * ((w + 1) * (d + 1) + (w + 1) * (h + 1) + (d + 1) * (h + 1));
+    const vertCount = rawSum - 4 * (w + h + d) - 4;
+    checkCounts(vertCount, faceCount);
+
     const hx = width * 0.5;
     const hy = height * 0.5;
     const hz = depth * 0.5;
@@ -269,6 +442,7 @@ export class EditableMeshTs {
   }
 
   private static buildPlane(width: number, height: number, ws: number, hs: number): EditableMeshTs {
+    checkCounts((ws + 1) * (hs + 1), ws * hs);
     const hx = width * 0.5;
     const hz = height * 0.5;
     const vertices: Vec3Tuple[] = [];
@@ -302,6 +476,10 @@ export class EditableMeshTs {
     height: number,
     segs: number
   ): EditableMeshTs {
+    const apexTop = radiusTop <= 0.001;
+    const vertCount = segs + (apexTop ? 1 : segs);
+    const faceCount = segs + (apexTop ? 1 : 2);
+    checkCounts(vertCount, faceCount);
     const hy = height * 0.5;
     const vertices: Vec3Tuple[] = [];
     const faces: number[][] = [];
@@ -311,7 +489,6 @@ export class EditableMeshTs {
       vertices.push([radiusBottom * Math.cos(a), -hy, radiusBottom * Math.sin(a)]);
     }
     const topStart = segs;
-    const apexTop = radiusTop <= 0.001;
     if (apexTop) {
       vertices.push([0, hy, 0]);
     } else {
@@ -343,6 +520,7 @@ export class EditableMeshTs {
   }
 
   private static buildSphere(radius: number, widthSegs: number, heightSegs: number): EditableMeshTs {
+    checkCounts(1 + (heightSegs - 1) * widthSegs + 1, widthSegs * heightSegs);
     const vertices: Vec3Tuple[] = [[0, radius, 0]];
     const faces: number[][] = [];
     const topPole = 0;
@@ -397,6 +575,8 @@ export class EditableMeshTs {
     radialSegs: number,
     tubularSegs: number
   ): EditableMeshTs {
+    const count = radialSegs * tubularSegs;
+    checkCounts(count, count);
     const vertices: Vec3Tuple[] = [];
     const faces: number[][] = [];
 
@@ -433,6 +613,7 @@ export class EditableMeshTs {
     capSegs: number,
     radialSegs: number
   ): EditableMeshTs {
+    checkCounts(1 + 2 * capSegs * radialSegs + 1, (2 * capSegs + 1) * radialSegs);
     const halfLen = length * 0.5;
     const vertices: Vec3Tuple[] = [[0, halfLen + radius, 0]];
     const faces: number[][] = [];
@@ -504,7 +685,7 @@ export class EditableMeshTs {
       for (let i = 0; i < k; i += 1) {
         const a = face[i] ?? 0;
         const b = face[(i + 1) % k] ?? 0;
-        if (a !== b) {
+        if (a !== b && a < this.vertices.length && b < this.vertices.length) {
           const [ca, cb] = canonEdge(a, b);
           map.set(edgeKey(ca, cb), [ca, cb]);
         }
@@ -569,8 +750,9 @@ export class EditableMeshTs {
   }
 
   extrudeFaces(faceIds: number[], distance: number): void {
+    validateScalar(distance, "distance");
     const selected = Array.from(
-      new Set(faceIds.filter((i) => i >= 0 && i < this.faces.length))
+      new Set(faceIds.filter((i) => Number.isInteger(i) && i >= 0 && i < this.faces.length))
     ).sort((a, b) => a - b);
     if (selected.length === 0) return;
 
@@ -595,13 +777,6 @@ export class EditableMeshTs {
     const offset = scale3(dir, distance);
     const uniqueVerts = Array.from(uniqueVertsSet).sort((a, b) => a - b);
 
-    const vMap = new Map<number, number>();
-    for (const v of uniqueVerts) {
-      const newIdx = this.vertices.length;
-      this.vertices.push(add3(this.vertAt(v), offset));
-      vMap.set(v, newIdx);
-    }
-
     const boundaryEdges: Array<[number, number]> = [];
     for (const fi of selected) {
       const f = this.faces[fi];
@@ -614,6 +789,20 @@ export class EditableMeshTs {
           boundaryEdges.push([a, b]);
         }
       }
+    }
+
+    ensureRoom(
+      this.vertices.length,
+      uniqueVerts.length,
+      this.faces.length,
+      boundaryEdges.length
+    );
+
+    const vMap = new Map<number, number>();
+    for (const v of uniqueVerts) {
+      const newIdx = this.vertices.length;
+      this.vertices.push(add3(this.vertAt(v), offset));
+      vMap.set(v, newIdx);
     }
 
     for (const fi of selected) {
@@ -635,11 +824,23 @@ export class EditableMeshTs {
   }
 
   insetFaces(faceIds: number[], amount: number, depth: number): void {
+    validateScalar(amount, "amount");
+    validateScalar(depth, "depth");
     const amt = clamp(amount, 0.02, 0.95);
     const selected = Array.from(
-      new Set(faceIds.filter((i) => i >= 0 && i < this.faces.length))
+      new Set(faceIds.filter((i) => Number.isInteger(i) && i >= 0 && i < this.faces.length))
     ).sort((a, b) => a - b);
     if (selected.length === 0) return;
+
+    let addVerts = 0;
+    let addFaces = 0;
+    for (const fi of selected) {
+      const f = this.faces[fi];
+      if (!f || f.length < 3) continue;
+      addVerts += f.length;
+      addFaces += f.length;
+    }
+    ensureRoom(this.vertices.length, addVerts, this.faces.length, addFaces);
 
     for (const fi of selected) {
       const origFace = this.faces[fi]?.slice();
@@ -670,10 +871,12 @@ export class EditableMeshTs {
   }
 
   bevelEdges(edgeIds: number[], offset: number): void {
+    validateScalar(offset, "offset");
     const off = clamp(offset, 0.01, 0.45);
     const allEdges = this.extractEdges();
     const selectedMap = new Map<string, [number, number]>();
     for (const eid of edgeIds) {
+      if (!Number.isInteger(eid)) continue;
       const e = allEdges[eid];
       if (e) selectedMap.set(edgeKey(e[0], e[1]), e);
     }
@@ -682,14 +885,10 @@ export class EditableMeshTs {
     const selectedEdges = Array.from(selectedMap.values()).sort((a, b) =>
       a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]
     );
-
     const touchedSet = new Set<number>();
-    const selDegree = new Map<number, number>();
     for (const [a, b] of selectedEdges) {
       touchedSet.add(a);
       touchedSet.add(b);
-      selDegree.set(a, (selDegree.get(a) ?? 0) + 1);
-      selDegree.set(b, (selDegree.get(b) ?? 0) + 1);
     }
     const touchedVerts = Array.from(touchedSet).sort((a, b) => a - b);
 
@@ -710,21 +909,42 @@ export class EditableMeshTs {
         }
       }
     }
-
     const origFaceNormals = this.faces.map((f) => this.faceNormal(f));
-    const slideVerts = new Map<string, number>();
 
+    const pushVertexChecked = (p: Vec3Tuple): number => {
+      if (this.vertices.length >= MAX_VERTS) {
+        throw new MeshKernelError(
+          `mesh budget exceeded: vertex count exceeds limit of ${MAX_VERTS}`
+        );
+      }
+      const idx = this.vertices.length;
+      this.vertices.push(p);
+      return idx;
+    };
+    const pushFaceChecked = (arr: number[][], face: number[]): void => {
+      if (arr.length >= MAX_FACES) {
+        throw new MeshKernelError(
+          `mesh budget exceeded: face count exceeds limit of ${MAX_FACES}`
+        );
+      }
+      arr.push(face);
+    };
+
+    const slideVerts = new Map<string, number>();
+    const slideOwners: Array<[number, number]> = [];
     const getOrCreateSlide = (v: number, neighbor: number): number => {
       const k = pairKey(v, neighbor);
       const found = slideVerts.get(k);
       if (found !== undefined) return found;
-      const idx = this.vertices.length;
-      this.vertices.push(lerp3(this.vertAt(v), this.vertAt(neighbor), off));
+      const p = lerp3(this.vertAt(v), this.vertAt(neighbor), off);
+      const idx = pushVertexChecked(p);
       slideVerts.set(k, idx);
+      slideOwners.push([idx, v]);
       return idx;
     };
 
-    // Pass 1: mark slide vertices for faces with one selected incident edge at v
+    // Pass 1: create slide vertices along every unselected incident edge
+    // of every touched vertex.
     for (const face of this.faces) {
       const k = face.length;
       if (k < 3) continue;
@@ -735,21 +955,20 @@ export class EditableMeshTs {
         const next = face[(i + 1) % k] ?? 0;
         const prevSel = selectedMap.has(edgeKey(prev, v));
         const nextSel = selectedMap.has(edgeKey(v, next));
-        if (prevSel && !nextSel) getOrCreateSlide(v, next);
-        else if (nextSel && !prevSel) getOrCreateSlide(v, prev);
+        if (!prevSel && prev !== v) getOrCreateSlide(v, prev);
+        if (!nextSel && next !== v) getOrCreateSlide(v, next);
       }
     }
 
-    // Pass 2: rebuild faces and populate cornerMap
+    // Pass 2: build updated face corner lists and record cornerMap[(fi, v)].
     const cornerMap = new Map<string, number>();
+    const fanCorners = new Map<number, number[]>();
     const newFaces: number[][] = [];
-
     for (let fi = 0; fi < this.faces.length; fi += 1) {
       const face = this.faces[fi];
       if (!face) continue;
       const k = face.length;
       const nextRing: number[] = [];
-
       for (let i = 0; i < k; i += 1) {
         const v = face[i] ?? 0;
         if (!touchedSet.has(v)) {
@@ -766,9 +985,11 @@ export class EditableMeshTs {
           const pPrev = this.vertAt(prev);
           const pNext = this.vertAt(next);
           const p = add3(pv, scale3(add3(sub3(pPrev, pv), sub3(pNext, pv)), off));
-          const idx = this.vertices.length;
-          this.vertices.push(p);
+          const idx = pushVertexChecked(p);
           cornerMap.set(pairKey(fi, v), idx);
+          const list = fanCorners.get(v);
+          if (list) list.push(idx);
+          else fanCorners.set(v, [idx]);
           nextRing.push(idx);
         } else if (prevSel) {
           const idx = getOrCreateSlide(v, next);
@@ -779,8 +1000,8 @@ export class EditableMeshTs {
           cornerMap.set(pairKey(fi, v), idx);
           nextRing.push(idx);
         } else {
-          const sPrev = slideVerts.get(pairKey(v, prev));
-          const sNext = slideVerts.get(pairKey(v, next));
+          const sPrev = prev !== v ? getOrCreateSlide(v, prev) : undefined;
+          const sNext = next !== v ? getOrCreateSlide(v, next) : undefined;
           if (sPrev !== undefined && sNext !== undefined) {
             nextRing.push(sPrev);
             if (sNext !== sPrev) nextRing.push(sNext);
@@ -797,10 +1018,10 @@ export class EditableMeshTs {
           }
         }
       }
-      newFaces.push(nextRing);
+      pushFaceChecked(newFaces, nextRing);
     }
 
-    // Pass 3: bevel quads for selected edges
+    // Pass 3: emit bevel quad for each selected edge having both directed half-edge faces.
     for (const [u, v] of selectedEdges) {
       const fUv = directedToFace.get(pairKey(u, v));
       const fVu = directedToFace.get(pairKey(v, u));
@@ -815,56 +1036,58 @@ export class EditableMeshTs {
         cUvV !== undefined &&
         cUvU !== undefined
       ) {
-        newFaces.push([cVuU, cVuV, cUvV, cUvU]);
+        pushFaceChecked(newFaces, [cVuU, cVuV, cUvV, cUvU]);
       }
     }
 
-    // Pass 4: corner polygons where >= 3 selected edges meet
-    const origFaces = this.faces;
+    // Pass 4: emit cyclic corner fan polygon at every touched vertex whose
+    // offset vertices form a non-degenerate ring (>= 3 unique vertices).
+    const fanVertices = new Map<number, Set<number>>();
+    const addFan = (v: number, idx: number): void => {
+      const set = fanVertices.get(v);
+      if (set) set.add(idx);
+      else fanVertices.set(v, new Set([idx]));
+    };
+    for (const [idx, v] of slideOwners) addFan(v, idx);
+    for (const [v, list] of fanCorners) {
+      for (const idx of list) addFan(v, idx);
+    }
+
     for (const v of touchedVerts) {
-      if ((selDegree.get(v) ?? 0) < 3) continue;
+      const fanSet = fanVertices.get(v);
+      if (!fanSet) continue;
+      const fan = Array.from(fanSet).sort((a, b) => a - b);
+      if (fan.length < 3) continue;
+      let avgN: Vec3Tuple = [0, 0, 0];
       const incident = vertFaces.get(v);
-      if (!incident || incident.length < 3) continue;
-
-      const orderedVerts: number[] = [];
-      const visitedFaces = new Set<number>();
-      let currFace = incident[0] ?? 0;
-
-      for (let step = 0; step < incident.length; step += 1) {
-        if (visitedFaces.has(currFace)) break;
-        visitedFaces.add(currFace);
-        const cv = cornerMap.get(pairKey(currFace, v));
-        if (cv !== undefined && !orderedVerts.includes(cv)) {
-          orderedVerts.push(cv);
-        }
-        const f = origFaces[currFace];
-        if (!f) break;
-        let nextVert: number | undefined;
-        for (let i = 0; i < f.length; i += 1) {
-          if (f[i] === v) {
-            nextVert = f[(i + 1) % f.length];
-            break;
-          }
-        }
-        if (nextVert === undefined) break;
-        const neighborFace = directedToFace.get(pairKey(nextVert, v));
-        if (neighborFace === undefined) break;
-        currFace = neighborFace;
-      }
-
-      if (orderedVerts.length >= 3) {
-        let avgN: Vec3Tuple = [0, 0, 0];
+      if (incident) {
         for (const fi of incident) {
           const fn = origFaceNormals[fi];
           if (fn) avgN = add3(avgN, fn);
         }
-        const expected = normalize3(avgN, [0, 1, 0]);
-        const actual = this.faceNormal(orderedVerts);
-        if (dot3(actual, expected) < 0) {
-          orderedVerts.reverse();
-        }
-        newFaces.push(orderedVerts);
       }
+      const expected = normalize3(avgN, [0, 1, 0]);
+      const [uAxis, vAxis] = orthonormalBasis(expected);
+      const pv = this.vertAt(v);
+      const items: Array<{ angle: number; distSq: number; idx: number }> = [];
+      for (const idx of fan) {
+        const p = this.vertAt(idx);
+        const d = sub3(p, pv);
+        const angle = Math.atan2(dot3(d, vAxis), dot3(d, uAxis));
+        items.push({ angle, distSq: dot3(d, d), idx });
+      }
+      if (items.length < 3) continue;
+      items.sort((a, b) => {
+        const angleCmp = compareTotal(a.angle, b.angle);
+        if (angleCmp !== 0) return angleCmp;
+        const distCmp = compareTotal(a.distSq, b.distSq);
+        if (distCmp !== 0) return distCmp;
+        return a.idx - b.idx;
+      });
+      const ordered = items.map((item) => item.idx);
+      const actual = this.faceNormal(ordered);
+      if (dot3(actual, expected) < 0) ordered.reverse();
+      pushFaceChecked(newFaces, ordered);
     }
 
     this.faces = newFaces;
@@ -872,10 +1095,12 @@ export class EditableMeshTs {
   }
 
   subdivide(levels: number, smooth: boolean): void {
-    const clampedLevels = clamp(Math.round(levels), 1, 3);
+    const rawLevels = Number.isFinite(levels) ? Math.round(levels) : 1;
+    const clampedLevels = clamp(rawLevels, 1, 3);
 
     for (let lvl = 0; lvl < clampedLevels; lvl += 1) {
       const origVCount = this.vertices.length;
+      const origFCount = this.faces.length;
       const facePoints = this.faces.map((f) => this.faceCentroid(f));
 
       const edgeFaces = new Map<string, { pair: [number, number]; faces: number[] }>();
@@ -906,6 +1131,15 @@ export class EditableMeshTs {
         }
       }
 
+      const newVertCount = origVCount + origFCount + edgeFaces.size;
+      let newFaceCount = 0;
+      for (const face of this.faces) newFaceCount += face.length;
+      if (newVertCount > MAX_VERTS || newFaceCount > MAX_FACES) {
+        throw new MeshKernelError(
+          `mesh budget exceeded: subdivide requires ${newVertCount} vertices and ${newFaceCount} faces (limits: ${MAX_VERTS} vertices, ${MAX_FACES} faces)`
+        );
+      }
+
       const newVerts: Vec3Tuple[] = [];
       for (let v = 0; v < origVCount; v += 1) {
         const pos = this.vertAt(v);
@@ -913,14 +1147,23 @@ export class EditableMeshTs {
           newVerts.push(pos);
           continue;
         }
-        const vEdges = vertEdges[v] ?? new Map();
+        const vEdges = vertEdges[v] ?? new Map<string, [number, number]>();
         const vFaces = vertFaces[v] ?? [];
-        const boundaryNeighbors: number[] = [];
+        // Deterministic canonical edge order matching Rust BTreeSet<(u32,u32)>.
+        const sortedVEdges: Array<{ a: number; b: number; ek: string }> = [];
         vEdges.forEach(([a, b], ek) => {
-          if (edgeFaces.get(ek)?.faces.length === 1) {
-            boundaryNeighbors.push(a === v ? b : a);
-          }
+          sortedVEdges.push({ a, b, ek });
         });
+        sortedVEdges.sort((x, y) =>
+          x.a !== y.a ? x.a - y.a : x.b !== y.b ? x.b - y.b : x.ek < y.ek ? -1 : 1
+        );
+        const boundaryNeighbors: number[] = [];
+        for (const edge of sortedVEdges) {
+          if (edgeFaces.get(edge.ek)?.faces.length === 1) {
+            boundaryNeighbors.push(edge.a === v ? edge.b : edge.a);
+          }
+        }
+        boundaryNeighbors.sort((a, b) => a - b);
 
         if (boundaryNeighbors.length > 0) {
           if (boundaryNeighbors.length >= 2) {
@@ -937,7 +1180,7 @@ export class EditableMeshTs {
           continue;
         }
 
-        const n = vEdges.size;
+        const n = sortedVEdges.length;
         const fCount = vFaces.length;
         if (n < 3 || fCount < 1) {
           newVerts.push(pos);
@@ -952,9 +1195,9 @@ export class EditableMeshTs {
         fAvg = scale3(fAvg, 1 / fCount);
 
         let rAvg: Vec3Tuple = [0, 0, 0];
-        vEdges.forEach(([a, b]) => {
-          rAvg = add3(rAvg, lerp3(this.vertAt(a), this.vertAt(b), 0.5));
-        });
+        for (const edge of sortedVEdges) {
+          rAvg = add3(rAvg, lerp3(this.vertAt(edge.a), this.vertAt(edge.b), 0.5));
+        }
         rAvg = scale3(rAvg, 1 / n);
 
         newVerts.push([
@@ -1017,47 +1260,80 @@ export class EditableMeshTs {
   }
 
   moveVertices(vertexIds: number[], delta: Vec3Tuple): void {
+    const d: Vec3Tuple = [
+      validateScalar(delta[0], "delta"),
+      validateScalar(delta[1], "delta"),
+      validateScalar(delta[2], "delta"),
+    ];
+    if (vertexIds.length > MAX_ID_COUNT) {
+      throw new MeshKernelError(
+        `invalid mesh op parameter: vertex_ids length ${vertexIds.length} exceeds maximum ${MAX_ID_COUNT}`
+      );
+    }
     const unique = Array.from(
-      new Set(vertexIds.filter((v) => v >= 0 && v < this.vertices.length))
-    );
+      new Set(vertexIds.filter((v) => Number.isInteger(v) && v >= 0 && v < this.vertices.length))
+    ).sort((a, b) => a - b);
     for (const vi of unique) {
-      this.vertices[vi] = add3(this.vertAt(vi), delta);
+      this.vertices[vi] = add3(this.vertAt(vi), d);
     }
   }
 
   applyOps(ops: MeshEditOp[]): void {
+    if (!Array.isArray(ops)) {
+      throw new MeshKernelError("failed to parse mesh ops JSON: expected an array");
+    }
+    if (ops.length > MAX_OPS) {
+      throw new MeshKernelError(
+        `too many mesh ops: ${ops.length} exceeds maximum ${MAX_OPS}`
+      );
+    }
+    for (const raw of ops) {
+      validateMeshOp(raw);
+    }
     for (const raw of ops) {
       switch (raw.op) {
         case "extrude_faces": {
-          const distance = typeof raw.distance === "number" ? raw.distance : 0;
-          this.extrudeFaces(numArray(raw.face_ids), distance);
+          const faceIds = raw.face_ids as number[];
+          const distance = validateScalar(raw.distance, "distance");
+          this.extrudeFaces(faceIds, distance);
           break;
         }
         case "inset_faces": {
-          const amount = typeof raw.amount === "number" ? raw.amount : 0.25;
-          const depth = typeof raw.depth === "number" ? raw.depth : 0;
-          this.insetFaces(numArray(raw.face_ids), amount, depth);
+          const faceIds = raw.face_ids as number[];
+          const amount = validateScalar(raw.amount, "amount");
+          const depth = raw.depth === undefined ? 0 : validateScalar(raw.depth, "depth");
+          this.insetFaces(faceIds, amount, depth);
           break;
         }
         case "bevel_edges": {
-          const offset = typeof raw.offset === "number" ? raw.offset : 0.1;
-          this.bevelEdges(numArray(raw.edge_ids), offset);
+          const edgeIds = raw.edge_ids as number[];
+          const offset = validateScalar(raw.offset, "offset");
+          this.bevelEdges(edgeIds, offset);
           break;
         }
         case "subdivide": {
-          const levels = typeof raw.levels === "number" ? raw.levels : 1;
-          const smooth = typeof raw.smooth === "boolean" ? raw.smooth : true;
-          this.subdivide(levels, smooth);
+          const rawLevels = raw.levels === undefined ? 1 : (raw.levels as number);
+          const smooth = raw.smooth === undefined ? true : (raw.smooth as boolean);
+          this.subdivide(clamp(Math.round(rawLevels), 1, 3), smooth);
           break;
         }
         case "move_vertices": {
-          const d = numArray(raw.delta);
-          const delta: Vec3Tuple = [d[0] ?? 0, d[1] ?? 0, d[2] ?? 0];
-          this.moveVertices(numArray(raw.vertex_ids), delta);
+          const vertexIds = raw.vertex_ids as number[];
+          const rawDelta = raw.delta as [unknown, unknown, unknown];
+          this.moveVertices(vertexIds, [
+            validateScalar(rawDelta[0], "delta"),
+            validateScalar(rawDelta[1], "delta"),
+            validateScalar(rawDelta[2], "delta"),
+          ]);
           break;
         }
         default:
-          break;
+          throw new MeshKernelError(`unsupported mesh op: ${String(raw.op)}`);
+      }
+      if (this.vertices.length > MAX_VERTS || this.faces.length > MAX_FACES) {
+        throw new MeshKernelError(
+          `mesh budget exceeded: mesh exceeds limits (${MAX_VERTS} vertices, ${MAX_FACES} faces)`
+        );
       }
     }
   }
@@ -1184,9 +1460,7 @@ export function evaluateEditableMesh(
   ops: MeshEditOp[] = []
 ): EvaluatedMeshData {
   const mesh = EditableMeshTs.fromPrimitive(primitive);
-  if (ops.length > 0) {
-    mesh.applyOps(ops);
-  }
+  mesh.applyOps(ops);
   return mesh.triangulateToBuffers();
 }
 

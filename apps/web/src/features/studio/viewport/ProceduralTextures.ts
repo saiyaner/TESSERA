@@ -1,17 +1,119 @@
 import * as THREE from "three";
 
 export interface ProceduralMaterialMaps {
-  bumpMap: THREE.CanvasTexture;
   roughnessMap: THREE.CanvasTexture;
   normalMap: THREE.CanvasTexture;
-  bumpScale: number;
   normalScale: number;
 }
 
 const TEXTURE_SIZE = 512;
 
-const textureCache = new Map<string, ProceduralMaterialMaps>();
-let matcapCache: THREE.CanvasTexture | null = null;
+interface MaterialTextureCacheEntry {
+  maps: ProceduralMaterialMaps;
+  refs: number;
+}
+
+interface MatcapCacheEntry {
+  texture: THREE.CanvasTexture;
+  refs: number;
+}
+
+const textureCache = new Map<string, MaterialTextureCacheEntry>();
+let matcapCache: MatcapCacheEntry | null = null;
+
+/**
+ * Tracks every procedural texture owned by this module's shared caches.
+ * Subtree disposal (SceneRegistry.disposeObjectSubtree) consults
+ * `isSharedCachedTexture` so individual node unmounts never dispose a texture
+ * that the global studio cache (or another material) is still using.
+ */
+const sharedCachedTextures = new WeakSet<THREE.Texture>();
+const sharedTextureRefCounts = new WeakMap<THREE.Texture, number>();
+
+function registerSharedTexture<T extends THREE.Texture>(tex: T): T {
+  sharedCachedTextures.add(tex);
+  if (!sharedTextureRefCounts.has(tex)) {
+    sharedTextureRefCounts.set(tex, 0);
+  }
+  return tex;
+}
+
+/** Returns true when `tex` is owned by a shared/cached procedural texture entry. */
+export function isSharedCachedTexture(tex: THREE.Texture | null | undefined): boolean {
+  return tex !== null && tex !== undefined && sharedCachedTextures.has(tex);
+}
+
+function disposeSharedTexture(tex: THREE.Texture | null | undefined): boolean {
+  if (!tex) return false;
+  const wasTracked = sharedCachedTextures.delete(tex);
+  sharedTextureRefCounts.delete(tex);
+  if (wasTracked) {
+    tex.dispose();
+    return true;
+  }
+  return false;
+}
+
+function disposeMaterialMaps(maps: ProceduralMaterialMaps): void {
+  disposeSharedTexture(maps.roughnessMap);
+  disposeSharedTexture(maps.normalMap);
+}
+
+function findOwningRefCount(tex: THREE.Texture): number | null {
+  for (const entry of textureCache.values()) {
+    if (entry.maps.roughnessMap === tex || entry.maps.normalMap === tex) {
+      return entry.refs;
+    }
+  }
+  if (matcapCache && matcapCache.texture === tex) {
+    return matcapCache.refs;
+  }
+  return null;
+}
+
+function evictTextureFromCaches(tex: THREE.Texture): void {
+  for (const [preset, entry] of Array.from(textureCache.entries())) {
+    if (entry.maps.roughnessMap === tex || entry.maps.normalMap === tex) {
+      textureCache.delete(preset);
+      disposeMaterialMaps(entry.maps);
+      return;
+    }
+  }
+  if (matcapCache && matcapCache.texture === tex) {
+    matcapCache = null;
+    disposeSharedTexture(tex);
+  }
+}
+
+/**
+ * Increments the ref-count for a shared/cached procedural texture. Owning
+ * meshes should retain on mount and release on unmount so a single unmount
+ * never disposes a texture still in use.
+ */
+export function retainSharedTexture<T extends THREE.Texture | null | undefined>(tex: T): T {
+  if (tex && sharedCachedTextures.has(tex)) {
+    sharedTextureRefCounts.set(tex, (sharedTextureRefCounts.get(tex) ?? 0) + 1);
+  }
+  return tex;
+}
+
+/**
+ * Decrements the ref-count for a shared/cached procedural texture. The texture
+ * is only disposed (and evicted from the cache so it can be regenerated) when
+ * its direct ref-count reaches zero and no preset entry still holds a lease.
+ */
+export function releaseSharedTexture(tex: THREE.Texture | null | undefined): boolean {
+  if (!tex || !sharedCachedTextures.has(tex)) return false;
+  const current = sharedTextureRefCounts.get(tex) ?? 0;
+  if (current <= 0) return false;
+  const next = current - 1;
+  sharedTextureRefCounts.set(tex, next);
+  if (next > 0) return false;
+  const ownerRefs = findOwningRefCount(tex);
+  if (ownerRefs !== null && ownerRefs > 0) return false;
+  evictTextureFromCaches(tex);
+  return true;
+}
 
 function hash2D(x: number, y: number, seed: number): number {
   const n = Math.sin(x * 127.1 + y * 311.7 + seed * 74.7) * 43758.5453123;
@@ -29,7 +131,7 @@ function configureRepeatTexture(
   tex.repeat.set(repeatX, repeatY);
   tex.anisotropy = 8;
   tex.needsUpdate = true;
-  return tex;
+  return registerSharedTexture(tex);
 }
 
 function makeCanvas(size = TEXTURE_SIZE): {
@@ -96,9 +198,9 @@ function buildNormalCanvasFromHeight(
 
 function generateCarbonWeave(): ProceduralMaterialMaps {
   const size = TEXTURE_SIZE;
-  const bump = makeCanvas(size);
+  const height = makeCanvas(size);
   const rough = makeCanvas(size);
-  const bumpImg = bump.ctx.createImageData(size, size);
+  const heightImg = height.ctx.createImageData(size, size);
   const roughImg = rough.ctx.createImageData(size, size);
 
   // 2x2 diagonal twill carbon weave tile (cell scales with texture resolution)
@@ -120,11 +222,11 @@ function generateCarbonWeave(): ProceduralMaterialMaps {
       const microFiber = 0.5 + 0.5 * Math.sin((isWarp ? ly : lx) * Math.PI * 10);
       const edgeGroove = Math.min(1, Math.sin(across * Math.PI) * 1.35);
 
-      const height = Math.max(
+      const heightValue = Math.max(
         0,
         Math.min(1, strandProfile * weaveOverlap * (0.85 + 0.15 * microFiber))
       );
-      const bVal = Math.round(height * 255);
+      const bVal = Math.round(heightValue * 255);
       // Raised weave strands reflect crisper (lower roughness); grooves stay rougher
       const rBase = isWarp ? 0.58 : 0.78;
       const rVal = Math.round(
@@ -132,10 +234,10 @@ function generateCarbonWeave(): ProceduralMaterialMaps {
       );
 
       const idx = (y * size + x) * 4;
-      bumpImg.data[idx] = bVal;
-      bumpImg.data[idx + 1] = bVal;
-      bumpImg.data[idx + 2] = bVal;
-      bumpImg.data[idx + 3] = 255;
+      heightImg.data[idx] = bVal;
+      heightImg.data[idx + 1] = bVal;
+      heightImg.data[idx + 2] = bVal;
+      heightImg.data[idx + 3] = 255;
 
       roughImg.data[idx] = rVal;
       roughImg.data[idx + 1] = rVal;
@@ -144,24 +246,22 @@ function generateCarbonWeave(): ProceduralMaterialMaps {
     }
   }
 
-  bump.ctx.putImageData(bumpImg, 0, 0);
+  height.ctx.putImageData(heightImg, 0, 0);
   rough.ctx.putImageData(roughImg, 0, 0);
-  const normalCanvas = buildNormalCanvasFromHeight(bumpImg, size, 2.4);
+  const normalCanvas = buildNormalCanvasFromHeight(heightImg, size, 2.4);
 
   return {
-    bumpMap: configureRepeatTexture(bump.canvas, 6, 6),
     roughnessMap: configureRepeatTexture(rough.canvas, 6, 6),
     normalMap: configureRepeatTexture(normalCanvas, 6, 6),
-    bumpScale: 0.018,
     normalScale: 0.85,
   };
 }
 
 function generateBrushedAluminum(): ProceduralMaterialMaps {
   const size = TEXTURE_SIZE;
-  const bump = makeCanvas(size);
+  const height = makeCanvas(size);
   const rough = makeCanvas(size);
-  const bumpImg = bump.ctx.createImageData(size, size);
+  const heightImg = height.ctx.createImageData(size, size);
   const roughImg = rough.ctx.createImageData(size, size);
 
   for (let y = 0; y < size; y += 1) {
@@ -177,10 +277,10 @@ function generateBrushedAluminum(): ProceduralMaterialMaps {
       const rVal = Math.round((0.76 + streak * 0.24) * 255);
 
       const idx = (y * size + x) * 4;
-      bumpImg.data[idx] = bVal;
-      bumpImg.data[idx + 1] = bVal;
-      bumpImg.data[idx + 2] = bVal;
-      bumpImg.data[idx + 3] = 255;
+      heightImg.data[idx] = bVal;
+      heightImg.data[idx + 1] = bVal;
+      heightImg.data[idx + 2] = bVal;
+      heightImg.data[idx + 3] = 255;
 
       roughImg.data[idx] = rVal;
       roughImg.data[idx + 1] = rVal;
@@ -189,15 +289,13 @@ function generateBrushedAluminum(): ProceduralMaterialMaps {
     }
   }
 
-  bump.ctx.putImageData(bumpImg, 0, 0);
+  height.ctx.putImageData(heightImg, 0, 0);
   rough.ctx.putImageData(roughImg, 0, 0);
-  const normalCanvas = buildNormalCanvasFromHeight(bumpImg, size, 1.5);
+  const normalCanvas = buildNormalCanvasFromHeight(heightImg, size, 1.5);
 
   return {
-    bumpMap: configureRepeatTexture(bump.canvas, 4, 4),
     roughnessMap: configureRepeatTexture(rough.canvas, 4, 4),
     normalMap: configureRepeatTexture(normalCanvas, 4, 4),
-    bumpScale: 0.008,
     normalScale: 0.75,
   };
 }
@@ -207,14 +305,13 @@ function generateGrainMap(
   roughMin: number,
   roughMax: number,
   repeat: number,
-  bumpScale: number,
   coarseBlend = 0,
   normalStrength = 1.4
 ): ProceduralMaterialMaps {
   const size = TEXTURE_SIZE;
-  const bump = makeCanvas(size);
+  const height = makeCanvas(size);
   const rough = makeCanvas(size);
-  const bumpImg = bump.ctx.createImageData(size, size);
+  const heightImg = height.ctx.createImageData(size, size);
   const roughImg = rough.ctx.createImageData(size, size);
 
   // Coarse-cell grid scales with texture resolution to preserve tile structure.
@@ -244,10 +341,10 @@ function generateGrainMap(
       const rVal = Math.round((roughMin + val * (roughMax - roughMin)) * 255);
 
       const idx = (y * size + x) * 4;
-      bumpImg.data[idx] = bVal;
-      bumpImg.data[idx + 1] = bVal;
-      bumpImg.data[idx + 2] = bVal;
-      bumpImg.data[idx + 3] = 255;
+      heightImg.data[idx] = bVal;
+      heightImg.data[idx + 1] = bVal;
+      heightImg.data[idx + 2] = bVal;
+      heightImg.data[idx + 3] = 255;
 
       roughImg.data[idx] = rVal;
       roughImg.data[idx + 1] = rVal;
@@ -256,15 +353,13 @@ function generateGrainMap(
     }
   }
 
-  bump.ctx.putImageData(bumpImg, 0, 0);
+  height.ctx.putImageData(heightImg, 0, 0);
   rough.ctx.putImageData(roughImg, 0, 0);
-  const normalCanvas = buildNormalCanvasFromHeight(bumpImg, size, normalStrength);
+  const normalCanvas = buildNormalCanvasFromHeight(heightImg, size, normalStrength);
 
   return {
-    bumpMap: configureRepeatTexture(bump.canvas, repeat, repeat),
     roughnessMap: configureRepeatTexture(rough.canvas, repeat, repeat),
     normalMap: configureRepeatTexture(normalCanvas, repeat, repeat),
-    bumpScale,
     normalScale: 0.8,
   };
 }
@@ -274,7 +369,7 @@ export function getMaterialTextures(
 ): ProceduralMaterialMaps | null {
   if (typeof document === "undefined" || !preset) return null;
   const cached = textureCache.get(preset);
-  if (cached) return cached;
+  if (cached) return cached.maps;
 
   let created: ProceduralMaterialMaps | null = null;
   switch (preset) {
@@ -285,23 +380,49 @@ export function getMaterialTextures(
       created = generateBrushedAluminum();
       break;
     case "anodized_aluminum":
-      created = generateGrainMap(21, 0.84, 1.0, 4, 0.005, 0.25, 1.1);
+      created = generateGrainMap(21, 0.84, 1.0, 4, 0.25, 1.1);
       break;
     case "matte_rubber":
-      created = generateGrainMap(43, 0.82, 1.0, 5, 0.012, 0.6, 1.9);
+      created = generateGrainMap(43, 0.82, 1.0, 5, 0.6, 1.9);
       break;
     case "car_paint":
-      created = generateGrainMap(71, 0.88, 1.0, 8, 0.0025, 0.15, 0.55);
+      created = generateGrainMap(71, 0.88, 1.0, 8, 0.15, 0.55);
       break;
     case "matte_clay":
-      created = generateGrainMap(97, 0.86, 1.0, 4, 0.006, 0.45, 1.3);
+      created = generateGrainMap(97, 0.86, 1.0, 4, 0.45, 1.3);
       break;
     default:
       return null;
   }
 
-  textureCache.set(preset, created);
+  textureCache.set(preset, { maps: created, refs: 0 });
   return created;
+}
+
+/**
+ * Ref-counted acquisition for a cached PBR texture set. Callers that own GPU
+ * usage (e.g. a mounted mesh) should pair this with `releaseMaterialTextures`
+ * so the shared textures outlive any single mesh but are still reclaimed.
+ */
+export function retainMaterialTextures(
+  preset: string | undefined
+): ProceduralMaterialMaps | null {
+  const maps = getMaterialTextures(preset);
+  if (!maps || !preset) return null;
+  const entry = textureCache.get(preset);
+  if (entry) entry.refs += 1;
+  return maps;
+}
+
+export function releaseMaterialTextures(preset: string | undefined): boolean {
+  if (!preset) return false;
+  const entry = textureCache.get(preset);
+  if (!entry || entry.refs <= 0) return false;
+  entry.refs -= 1;
+  if (entry.refs > 0) return false;
+  textureCache.delete(preset);
+  disposeMaterialMaps(entry.maps);
+  return true;
 }
 
 /**
@@ -310,7 +431,7 @@ export function getMaterialTextures(
  */
 export function getStudioMatcapTexture(): THREE.CanvasTexture | null {
   if (typeof document === "undefined") return null;
-  if (matcapCache) return matcapCache;
+  if (matcapCache) return matcapCache.texture;
 
   const size = 256;
   const { canvas, ctx } = makeCanvas(size);
@@ -319,7 +440,7 @@ export function getStudioMatcapTexture(): THREE.CanvasTexture | null {
 
   // Normalized key / rim / fill light vectors matching studio lighting feel
   const keyDir: readonly [number, number, number] = [0.46, 0.62, 0.63];
-  const fillDir: readonly [number, number, number] = [-0.62, -0.35, 0.70];
+  const fillDir: readonly [number, number, number] = [-0.62, -0.35, 0.7];
   const rimDir: readonly [number, number, number] = [-0.32, 0.56, -0.76];
 
   for (let y = 0; y < size; y += 1) {
@@ -354,9 +475,9 @@ export function getStudioMatcapTexture(): THREE.CanvasTexture | null {
       const equatorBand = 1 - 0.14 * Math.exp(-Math.pow((vy + 0.18) * 3.4, 2));
 
       // Combine warm clay base + key + cool fill + rim + specular
-      let r = 0.24 * equatorBand + dotKey * 0.58 + dotFill * 0.11 + dotRim * 0.18 + spec * 0.55 + fresnel * 0.24;
-      let g = 0.23 * equatorBand + dotKey * 0.54 + dotFill * 0.14 + dotRim * 0.22 + spec * 0.52 + fresnel * 0.27;
-      let b = 0.22 * equatorBand + dotKey * 0.50 + dotFill * 0.19 + dotRim * 0.28 + spec * 0.49 + fresnel * 0.32;
+      const r = 0.24 * equatorBand + dotKey * 0.58 + dotFill * 0.11 + dotRim * 0.18 + spec * 0.55 + fresnel * 0.24;
+      const g = 0.23 * equatorBand + dotKey * 0.54 + dotFill * 0.14 + dotRim * 0.22 + spec * 0.52 + fresnel * 0.27;
+      const b = 0.22 * equatorBand + dotKey * 0.50 + dotFill * 0.19 + dotRim * 0.28 + spec * 0.49 + fresnel * 0.32;
 
       // Subtle soft vignette at extreme edge to avoid harsh halo aliasing
       const clamp = (v: number) => Math.round(Math.max(0, Math.min(1, v)) * 255);
@@ -369,22 +490,39 @@ export function getStudioMatcapTexture(): THREE.CanvasTexture | null {
   }
 
   ctx.putImageData(img, 0, 0);
-  const tex = new THREE.CanvasTexture(canvas);
+  const tex = registerSharedTexture(new THREE.CanvasTexture(canvas));
   tex.colorSpace = THREE.SRGBColorSpace;
   tex.needsUpdate = true;
-  matcapCache = tex;
+  matcapCache = { texture: tex, refs: 0 };
   return tex;
 }
 
+/** Ref-counted MatCap acquisition; pair with `releaseStudioMatcapTexture`. */
+export function retainStudioMatcapTexture(): THREE.CanvasTexture | null {
+  const texture = getStudioMatcapTexture();
+  if (!texture || !matcapCache) return null;
+  matcapCache.refs += 1;
+  return texture;
+}
+
+export function releaseStudioMatcapTexture(): boolean {
+  if (!matcapCache || matcapCache.refs <= 0) return false;
+  matcapCache.refs -= 1;
+  if (matcapCache.refs > 0) return false;
+  const { texture } = matcapCache;
+  matcapCache = null;
+  disposeSharedTexture(texture);
+  return true;
+}
+
+/** Force-releases every cached procedural texture (viewport teardown / tests). */
 export function disposeAllProceduralTextures(): void {
   for (const entry of textureCache.values()) {
-    entry.bumpMap.dispose();
-    entry.roughnessMap.dispose();
-    entry.normalMap.dispose();
+    disposeMaterialMaps(entry.maps);
   }
   textureCache.clear();
   if (matcapCache) {
-    matcapCache.dispose();
+    disposeSharedTexture(matcapCache.texture);
     matcapCache = null;
   }
 }

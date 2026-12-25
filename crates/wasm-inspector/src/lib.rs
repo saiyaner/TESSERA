@@ -29,6 +29,12 @@ pub const DRACO_TRIANGLE_THRESHOLD: u64 = 50_000;
 /// Mipmap chain multiplier applied to GPU texture VRAM heuristic (`+33%`).
 pub const MIPMAP_VRAM_FACTOR: f64 = 1.33;
 
+/// Maximum decoded payload size (64 KiB) accepted from an embedded base64 `data:` URI.
+pub const MAX_ASSET_BYTES: usize = 65_536;
+
+/// Maximum base64 input bytes inspected for a `MAX_ASSET_BYTES` payload.
+const MAX_BASE64_INPUT_BYTES: usize = MAX_ASSET_BYTES.div_ceil(3) * 4;
+
 /// Default technical budget used when the caller does not pass scene-specific limits.
 pub const DEFAULT_BUDGET: TechnicalBudgetSpec = TechnicalBudgetSpec {
     max_poly_budget: 150_000,
@@ -92,7 +98,7 @@ fn extract_gltf_payloads(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), Inspect
         let mut chunk_index: usize = 0;
 
         while offset < bytes.len() {
-            if offset.checked_add(8).map_or(true, |end| end > bytes.len()) {
+            if offset.checked_add(8).is_none_or(|end| end > bytes.len()) {
                 return Err(InspectorError::CorruptChunkBounds {
                     detail: format!("truncated chunk header at byte offset {}", offset),
                 });
@@ -111,7 +117,7 @@ fn extract_gltf_payloads(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), Inspect
                 bytes[offset + 7],
             ]);
 
-            if chunk_len % 4 != 0 {
+            if !chunk_len.is_multiple_of(4) {
                 return Err(InspectorError::CorruptChunkBounds {
                     detail: format!(
                         "chunk {} length {} is not 4-byte aligned",
@@ -239,7 +245,7 @@ fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
                 break;
             }
             let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
-            if matches!(marker, 0xC0 | 0xC1 | 0xC2) && i + 7 <= data.len() {
+            if matches!(marker, 0xC0..=0xC2) && i + 7 <= data.len() {
                 let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
                 let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
                 return Some((w, h, 4));
@@ -268,19 +274,26 @@ fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
     None
 }
 
-/// Decodes a base64 `data:` URI payload (first 64 KiB max) for embedded glTF images.
+/// Decodes a base64 `data:` URI payload (at most [`MAX_ASSET_BYTES`]).
+///
+/// The base64 slice is validated and capped BEFORE any allocation so an
+/// oversized data URI cannot force a large transient allocation.
 fn decode_data_uri_bytes(uri: &str) -> Option<Vec<u8>> {
+    let uri = uri.trim();
     let comma = uri.find(',')?;
     let header = &uri[..comma];
-    if !header.to_ascii_lowercase().contains(";base64") {
+    let lower_header = header.to_ascii_lowercase();
+    if !lower_header.starts_with("data:") || !lower_header.contains(";base64") {
         return None;
     }
-    let b64 = &uri[comma + 1..];
-    let mut out = Vec::with_capacity((b64.len() / 4) * 3);
+    let b64_bytes = &uri.as_bytes()[comma + 1..];
+    let capped = &b64_bytes[..b64_bytes.len().min(MAX_BASE64_INPUT_BYTES)];
+    let capacity = ((capped.len() / 4) * 3).min(MAX_ASSET_BYTES);
+    let mut out = Vec::with_capacity(capacity);
     let mut buf: u32 = 0;
     let mut bits: u8 = 0;
 
-    for b in b64.bytes() {
+    for &b in capped {
         let val = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
@@ -295,7 +308,7 @@ fn decode_data_uri_bytes(uri: &str) -> Option<Vec<u8>> {
         if bits >= 8 {
             bits -= 8;
             out.push(((buf >> bits) & 0xFF) as u8);
-            if out.len() >= 65_536 {
+            if out.len() >= MAX_ASSET_BYTES {
                 break;
             }
         }
@@ -398,6 +411,11 @@ fn evaluate_budget(
     };
 
     (status, warnings)
+}
+
+/// Rounds a byte count to two-decimal megabytes, matching `SceneRegistry` stats.
+fn round_vram_mb(bytes: u64) -> f64 {
+    ((bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0
 }
 
 /// Inspects raw `.glb` or `.gltf` bytes, enforcing container security checks,
@@ -548,8 +566,7 @@ pub fn inspect_asset(
     }
 
     let estimated_vram_bytes = texture_vram_bytes.saturating_add(geo_vram_bytes);
-    let estimated_vram_mb =
-        ((estimated_vram_bytes as f64) / (1024.0 * 1024.0) * 100.0).round() / 100.0;
+    let estimated_vram_mb = round_vram_mb(estimated_vram_bytes);
 
     let recommended_compression = if has_skinning || has_morph_targets {
         CompressionRecommendation::MeshoptGlb
@@ -606,4 +623,47 @@ pub fn inspect_glb_wasm(bytes: &[u8], budget_json: Option<String>) -> Result<JsV
 
     serde_wasm_bindgen::to_value(&report)
         .map_err(|e| JsValue::from_str(&format!("failed to serialize audit report: {}", e)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_data_uri_validates_header_and_base64() {
+        assert_eq!(
+            decode_data_uri_bytes("data:text/plain;base64,SGVsbG8="),
+            Some(b"Hello".to_vec())
+        );
+        assert_eq!(
+            decode_data_uri_bytes("  DATA:image/png;BASE64,SGVs bG8=\r\n "),
+            Some(b"Hello".to_vec())
+        );
+        assert!(decode_data_uri_bytes("http://evil.example;base64,AAAA").is_none());
+        assert!(decode_data_uri_bytes("data:image/png,AAAA").is_none());
+        assert!(decode_data_uri_bytes("data:image/png;base64,!!!!").is_none());
+        assert!(decode_data_uri_bytes("data:image/png;base64").is_none());
+    }
+
+    #[test]
+    fn decode_data_uri_caps_before_allocation() {
+        let huge = format!("data:image/png;base64,{}", "AAAA".repeat(100_000));
+        let decoded = decode_data_uri_bytes(&huge).expect("decoded");
+        assert_eq!(decoded.len(), MAX_ASSET_BYTES);
+        assert!(
+            decoded.capacity() <= MAX_ASSET_BYTES,
+            "capacity {} must be bounded by MAX_ASSET_BYTES",
+            decoded.capacity()
+        );
+    }
+
+    #[test]
+    fn vram_mb_rounding_is_consistent_two_decimals() {
+        assert_eq!(round_vram_mb(0), 0.0);
+        assert_eq!(round_vram_mb(1024 * 1024), 1.0);
+        // 1.2345 MiB -> 1.23 MB; 1.235 MiB rounds half away from zero in f64::round.
+        let one_mib = 1024 * 1024;
+        assert_eq!(round_vram_mb(one_mib * 12345 / 10000), 1.23);
+        assert_eq!(round_vram_mb(one_mib * 726 / 100), 7.26);
+    }
 }

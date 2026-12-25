@@ -37,7 +37,12 @@ import {
 } from "./EnvironmentRig";
 import { SceneEnvironmentProbe } from "./SceneEnvironmentProbe";
 import { LoadedGlbModel, SceneNodeRenderer } from "./SceneNodeRenderer";
-import { installBvhAcceleration, studioSceneRegistry } from "./SceneRegistry";
+import {
+  installBvhAcceleration,
+  SceneRegistryProvider,
+  useSceneRegistry,
+  type StudioSceneRegistry,
+} from "./SceneRegistry";
 import { ViewCubeGizmo, type CameraPresetView } from "./ViewCubeGizmo";
 
 export interface StudioViewportProps {
@@ -146,11 +151,16 @@ const PRESET_OFFSETS: Record<CameraPresetView, [number, number, number]> = {
   iso: [3.9, 1.95, 4.35],
 };
 
-function computeSelectionBox(selectedNodeId: string): THREE.Box3 | null {
-  const obj = studioSceneRegistry.getObject(selectedNodeId) ?? studioSceneRegistry.getExportRoot();
+const SELECTION_BOX_SCRATCH = new THREE.Box3();
+
+function computeSelectionBox(
+  registry: StudioSceneRegistry,
+  selectedNodeId: string
+): THREE.Box3 | null {
+  const obj = registry.getObject(selectedNodeId) ?? registry.getExportRoot();
   if (!obj) return null;
-  const box = new THREE.Box3().setFromObject(obj);
-  return box.isEmpty() ? null : box;
+  SELECTION_BOX_SCRATCH.setFromObject(obj);
+  return SELECTION_BOX_SCRATCH.isEmpty() ? null : SELECTION_BOX_SCRATCH;
 }
 
 function StableControlsRig({
@@ -172,6 +182,8 @@ function StableControlsRig({
   onCommitSubObjectMove,
   onDragStart,
   onDragEnd,
+  onOrbitStart,
+  onOrbitEnd,
 }: {
   selectedNodeId: string;
   activeTool: StudioTool;
@@ -191,13 +203,17 @@ function StableControlsRig({
   onCommitSubObjectMove?: (delta: [number, number, number]) => void;
   onDragStart?: (nodeId: string) => void;
   onDragEnd?: () => void;
+  onOrbitStart?: () => void;
+  onOrbitEnd?: () => void;
 }) {
   const { camera, gl, scene, invalidate } = useThree();
+  const registry = useSceneRegistry();
   const orbitRef = useRef<OrbitControls | null>(null);
   const transformRef = useRef<TransformControls | null>(null);
   const goalRef = useRef<CameraGoal | null>(null);
   const lastEmitMsRef = useRef(0);
   const editDragStartRef = useRef<THREE.Vector3 | null>(null);
+  const processedCameraSeqRef = useRef(0);
 
   const selectedIdRef = useRef(selectedNodeId);
   selectedIdRef.current = selectedNodeId;
@@ -213,6 +229,10 @@ function StableControlsRig({
   onDragStartRef.current = onDragStart;
   const onDragEndRef = useRef(onDragEnd);
   onDragEndRef.current = onDragEnd;
+  const onOrbitStartRef = useRef(onOrbitStart);
+  onOrbitStartRef.current = onOrbitStart;
+  const onOrbitEndRef = useRef(onOrbitEnd);
+  onOrbitEndRef.current = onOrbitEnd;
 
   const hasTransformCallback = Boolean(onTransformNode || onTransformNodeFull);
 
@@ -229,6 +249,10 @@ function StableControlsRig({
 
     const onOrbitChange = () => invalidate();
     orbit.addEventListener("change", onOrbitChange);
+    const handleOrbitStart = () => onOrbitStartRef.current?.();
+    const handleOrbitEnd = () => onOrbitEndRef.current?.();
+    orbit.addEventListener("start", handleOrbitStart);
+    orbit.addEventListener("end", handleOrbitEnd);
 
     const tc = new TransformControls(camera, gl.domElement);
     tc.setMode("translate");
@@ -313,6 +337,8 @@ function StableControlsRig({
 
     return () => {
       orbit.removeEventListener("change", onOrbitChange);
+      orbit.removeEventListener("start", handleOrbitStart);
+      orbit.removeEventListener("end", handleOrbitEnd);
       tc.removeEventListener("dragging-changed", onDraggingChanged);
       tc.removeEventListener("objectChange", onObjectChange);
       tc.detach();
@@ -333,7 +359,7 @@ function StableControlsRig({
 
     const syncAttachment = (allowRetry: boolean) => {
       if (editorMode === "edit") {
-        const subAnchor = studioSceneRegistry.getObject(EDIT_SUB_ANCHOR_ID);
+        const subAnchor = registry.getObject(EDIT_SUB_ANCHOR_ID);
         if (activeTool === "translate" && subAnchor && onCommitSubObjectMove) {
           tc.setMode("translate");
           tc.setSpace(transformSpace);
@@ -357,7 +383,7 @@ function StableControlsRig({
         return;
       }
 
-      const targetObj = studioSceneRegistry.getObject(selectedNodeId);
+      const targetObj = registry.getObject(selectedNodeId);
       if (!targetObj) {
         tc.detach();
         if (allowRetry) {
@@ -403,27 +429,31 @@ function StableControlsRig({
     editSelectionCount,
     sceneVersion,
     invalidate,
+    registry,
   ]);
 
-  // Handle ViewCube presets and Focus (F) requests
+  // Handle ViewCube presets and Focus (F) requests exactly once per request seq
   useEffect(() => {
-    if (!cameraRequest || !orbitRef.current) return;
-    if (cameraRequest.kind === "view") {
-      const offset = PRESET_OFFSETS[cameraRequest.view];
-      const box = computeSelectionBox(selectedNodeId);
+    const request = cameraRequest;
+    const orbit = orbitRef.current;
+    if (!request || !orbit) return;
+    if (request.seq <= processedCameraSeqRef.current) return;
+    processedCameraSeqRef.current = request.seq;
+
+    if (request.kind === "view") {
+      const offset = PRESET_OFFSETS[request.view];
+      const box = computeSelectionBox(registry, selectedIdRef.current);
       const center = box ? box.getCenter(new THREE.Vector3()) : new THREE.Vector3(0, 0.1, 0);
-      goalRef.current = {
-        target: center,
-        position: center.clone().add(new THREE.Vector3(offset[0], offset[1], offset[2])),
-      };
+      const position = new THREE.Vector3(offset[0], offset[1], offset[2]).add(center);
+      goalRef.current = { target: center, position };
       invalidate();
-    } else if (cameraRequest.kind === "focus") {
-      const box = computeSelectionBox(selectedNodeId);
+    } else if (request.kind === "focus") {
+      const box = computeSelectionBox(registry, selectedIdRef.current);
       if (!box) return;
       const center = box.getCenter(new THREE.Vector3());
       const size = box.getSize(new THREE.Vector3());
       const maxDim = Math.max(size.x, size.y, size.z, 0.6);
-      const dir = camera.position.clone().sub(orbitRef.current.target).normalize();
+      const dir = camera.position.clone().sub(orbit.target).normalize();
       if (dir.lengthSq() < 0.001) dir.set(1, 0.6, 1).normalize();
       const distance = Math.max(1.8, maxDim * 2.4);
       goalRef.current = {
@@ -432,7 +462,7 @@ function StableControlsRig({
       };
       invalidate();
     }
-  }, [cameraRequest, selectedNodeId, camera, invalidate]);
+  }, [cameraRequest, camera, invalidate, registry]);
 
   // Smoothly follow collaborator raycast cursor when follow mode is active
   useEffect(() => {
@@ -500,6 +530,7 @@ function SceneInner({
   annotations,
   activePinId,
   cameraRequest,
+  contextEpoch,
   onSelectNode,
   onSelectEditElement,
   onCommitSubObjectMove,
@@ -534,6 +565,7 @@ function SceneInner({
   annotations: SpatialAnnotationDto[];
   activePinId?: string | null;
   cameraRequest: { kind: "view"; view: CameraPresetView; seq: number } | { kind: "focus"; seq: number } | null;
+  contextEpoch: number;
   onSelectNode: (id: string, additive?: boolean) => void;
   onSelectEditElement?: (kind: EditSubMode, id: number, additive?: boolean) => void;
   onCommitSubObjectMove?: (delta: [number, number, number]) => void;
@@ -547,12 +579,17 @@ function SceneInner({
   onFirstFrame?: () => void;
 }) {
   const { gl, invalidate } = useThree();
+  const registry = useSceneRegistry();
   const exportRootRef = useRef<THREE.Group | null>(null);
   const [glbLoadSeq, setGlbLoadSeq] = useState(0);
   const [meshEvalSeq, setMeshEvalSeq] = useState(0);
+  const [isOrbiting, setIsOrbiting] = useState(false);
   const firstFrameRef = useRef(false);
   const onFirstFrameRef = useRef(onFirstFrame);
   onFirstFrameRef.current = onFirstFrame;
+
+  const handleOrbitStart = useCallback(() => setIsOrbiting(true), []);
+  const handleOrbitEnd = useCallback(() => setIsOrbiting(false), []);
 
   useFrame(() => {
     if (!firstFrameRef.current) {
@@ -563,41 +600,49 @@ function SceneInner({
 
   useEffect(() => {
     installBvhAcceleration();
-    studioSceneRegistry.setInvalidateFn(invalidate);
+    registry.setInvalidateFn(invalidate);
     const raf = window.requestAnimationFrame(() => invalidate());
     return () => {
       window.cancelAnimationFrame(raf);
-      studioSceneRegistry.setInvalidateFn(null);
+      registry.setInvalidateFn(null);
     };
-  }, [invalidate]);
+  }, [invalidate, registry]);
 
   useEffect(() => {
-    studioSceneRegistry.setExportRoot(exportRootRef.current);
+    registry.setExportRoot(exportRootRef.current);
     return () => {
-      studioSceneRegistry.setExportRoot(null);
+      registry.setExportRoot(null);
     };
-  }, []);
+  }, [registry]);
 
   useEffect(() => {
     invalidate();
     if (!onStatsChange) return;
     const raf = window.requestAnimationFrame(() => {
-      const stats = studioSceneRegistry.computeLiveSceneStats(
+      const stats = registry.computeLiveSceneStats(
         exportRootRef.current,
         gl.info.render.calls
       );
       onStatsChange(stats);
     });
     return () => window.cancelAnimationFrame(raf);
-  }, [nodes, glbUrl, shadingMode, glbLoadSeq, meshEvalSeq, gl, invalidate, onStatsChange]);
+  }, [nodes, glbUrl, shadingMode, glbLoadSeq, meshEvalSeq, gl, invalidate, onStatsChange, registry]);
+
+  const postEffectsEnabled = shadingMode !== "Wireframe" && shadingMode !== "Normals";
 
   return (
     <>
-      <EnvironmentRig environment={environment} />
+      <EnvironmentRig
+        environment={environment}
+        contextEpoch={contextEpoch}
+        isOrbiting={isOrbiting}
+      />
       <SceneEnvironmentProbe
         preset={environment.preset}
         sceneVersion={glbLoadSeq + meshEvalSeq}
         nodes={nodes}
+        contextEpoch={contextEpoch}
+        isOrbiting={isOrbiting}
       />
 
       <StableControlsRig
@@ -621,6 +666,8 @@ function SceneInner({
         onCommitSubObjectMove={onCommitSubObjectMove}
         onDragStart={onDragStart}
         onDragEnd={onDragEnd}
+        onOrbitStart={handleOrbitStart}
+        onOrbitEnd={handleOrbitEnd}
       />
 
       {/* Interactive ground raycast plane for live collaborator cursor broadcast */}
@@ -701,36 +748,75 @@ function SceneInner({
       </group>
 
       {/* Blender-Eevee-style post: SSAO grounding, gentle bloom on emissive/specular highlights, cinematic vignette.
-          Bypassed in Wireframe/Normals modes where AO would be misleading. */}
-      {shadingMode !== "Wireframe" && shadingMode !== "Normals" ? (
-        <EffectComposer multisampling={4}>
-          <SSAO
-            samples={24}
-            radius={0.18}
-            distanceThreshold={0.55}
-            distanceFalloff={0.35}
-            rangeThreshold={0.012}
-            rangeFalloff={0.01}
-            luminanceInfluence={0.55}
-            intensity={18}
-            bias={0.012}
-            fade={0.008}
-          />
-          <Bloom
-            intensity={0.35}
-            luminanceThreshold={1.05}
-            luminanceSmoothing={0.28}
-            mipmapBlur
-            radius={0.72}
-          />
-          <Vignette eskil={false} offset={0.22} darkness={0.52} />
-        </EffectComposer>
-      ) : null}
+          Kept mounted across shading changes to avoid FBO/EffectComposer reallocation churn; disabled in
+          Wireframe/Normals modes where AO would be misleading. */}
+      <EffectComposer multisampling={4} enabled={postEffectsEnabled}>
+        <SSAO
+          samples={24}
+          radius={0.18}
+          distanceThreshold={0.55}
+          distanceFalloff={0.35}
+          rangeThreshold={0.012}
+          rangeFalloff={0.01}
+          luminanceInfluence={0.55}
+          intensity={18}
+          bias={0.012}
+          fade={0.008}
+        />
+        <Bloom
+          intensity={0.35}
+          luminanceThreshold={1.05}
+          luminanceSmoothing={0.28}
+          mipmapBlur
+          radius={0.72}
+        />
+        <Vignette eskil={false} offset={0.22} darkness={0.52} />
+      </EffectComposer>
     </>
   );
 }
 
-export function StudioViewport({
+function ViewportContextGuard({
+  onContextLost,
+  onContextRestored,
+}: {
+  onContextLost: () => void;
+  onContextRestored: () => void;
+}) {
+  const gl = useThree((state) => state.gl);
+  const registry = useSceneRegistry();
+
+  useEffect(() => {
+    const canvas = gl.domElement;
+    const handleLost = (event: Event) => {
+      event.preventDefault();
+      invalidateRoomEnvironmentPmrem(gl);
+      onContextLost();
+    };
+    const handleRestored = () => {
+      onContextRestored();
+      registry.requestRender();
+    };
+    canvas.addEventListener("webglcontextlost", handleLost);
+    canvas.addEventListener("webglcontextrestored", handleRestored);
+    return () => {
+      canvas.removeEventListener("webglcontextlost", handleLost);
+      canvas.removeEventListener("webglcontextrestored", handleRestored);
+    };
+  }, [gl, registry, onContextLost, onContextRestored]);
+
+  return null;
+}
+
+export function StudioViewport(props: StudioViewportProps) {
+  return (
+    <SceneRegistryProvider>
+      <StudioViewportShell {...props} />
+    </SceneRegistryProvider>
+  );
+}
+
+function StudioViewportShell({
   nodes,
   selectedNodeId,
   selectedNodeIds,
@@ -767,6 +853,7 @@ export function StudioViewport({
   onRegisterCameraActions,
 }: StudioViewportProps) {
   const [contextLost, setContextLost] = useState(false);
+  const [contextEpoch, setContextEpoch] = useState(0);
   const [viewportReady, setViewportReady] = useState(false);
   const [cameraRequest, setCameraRequest] = useState<
     | { kind: "view"; view: CameraPresetView; seq: number }
@@ -774,10 +861,18 @@ export function StudioViewport({
     | null
   >(null);
   const seqRef = useRef(0);
-  const cleanupListenersRef = useRef<(() => void) | null>(null);
 
   const handleFirstFrame = useCallback(() => {
     setViewportReady(true);
+  }, []);
+
+  const handleContextLost = useCallback(() => {
+    setContextLost(true);
+  }, []);
+
+  const handleContextRestored = useCallback(() => {
+    setContextLost(false);
+    setContextEpoch((epoch) => epoch + 1);
   }, []);
 
   const effectiveSelectedIds = selectedNodeIds ?? (selectedNodeId ? [selectedNodeId] : []);
@@ -806,13 +901,6 @@ export function StudioViewport({
     });
   }, [onRegisterCameraActions, handleFocusSelected, handleSelectView]);
 
-  useEffect(() => {
-    return () => {
-      cleanupListenersRef.current?.();
-      cleanupListenersRef.current = null;
-    };
-  }, []);
-
   return (
     <div
       className="relative h-full w-full overflow-hidden bg-[#111113]"
@@ -832,26 +920,11 @@ export function StudioViewport({
               onSelectNode?.("", false);
             }
           }}
-          onCreated={({ gl }) => {
-            cleanupListenersRef.current?.();
-            const canvas = gl.domElement;
-            const onLost = (e: Event) => {
-              e.preventDefault();
-              invalidateRoomEnvironmentPmrem(gl);
-              setContextLost(true);
-            };
-            const onRestored = () => {
-              setContextLost(false);
-              studioSceneRegistry.requestRender();
-            };
-            canvas.addEventListener("webglcontextlost", onLost);
-            canvas.addEventListener("webglcontextrestored", onRestored);
-            cleanupListenersRef.current = () => {
-              canvas.removeEventListener("webglcontextlost", onLost);
-              canvas.removeEventListener("webglcontextrestored", onRestored);
-            };
-          }}
         >
+          <ViewportContextGuard
+            onContextLost={handleContextLost}
+            onContextRestored={handleContextRestored}
+          />
           <SceneInner
             nodes={nodes}
             selectedNodeId={selectedNodeId}
@@ -875,6 +948,7 @@ export function StudioViewport({
             annotations={annotations}
             activePinId={activePinId}
             cameraRequest={cameraRequest}
+            contextEpoch={contextEpoch}
             onSelectNode={handleSelectNode}
             onSelectEditElement={onSelectEditElement}
             onCommitSubObjectMove={onCommitSubObjectMove}
