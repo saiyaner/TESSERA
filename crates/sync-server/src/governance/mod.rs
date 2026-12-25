@@ -5,25 +5,28 @@
 //! - 256-bit SHA-256-hashed Guest Share Links with atomic `view_count` increment
 //! - Audit Ledger listing & chain verification API
 
+use crate::auth::rbac;
+use crate::auth::service::TotpCheckResult;
 use crate::auth::{AuthService, AuthenticatedUser, JwtClaims};
 use crate::db::begin_tenant_tx;
 use crate::error::AppError;
 use crate::AppState;
 use axum::extract::{Path, Query, State};
-use axum::http::header::CONTENT_TYPE;
-use axum::http::StatusCode;
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use chrono::{DateTime, Duration, Utc};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shared_protocol::rest::{
     ApprovalDecision, ApproveReleaseRequest, AuditActorType, AuditChainVerificationDto,
     AuditLogDto, BoundedBudgetOverrideRequest, CreateGuestShareLinkRequest,
     GuestReviewBootstrapDto, GuestShareLinkDto, ReleaseApprovalDto, ReleaseGateCheckDto,
-    ReleaseGateEvaluationDto,
+    ReleaseGateEvaluationDto, WorkspaceRole,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -32,12 +35,179 @@ use uuid::Uuid;
 pub const MAX_BOUNDED_OVERRIDE_PCT: f64 = 25.0;
 /// Minimum required length of written override justification.
 pub const MIN_OVERRIDE_REASON_LEN: usize = 20;
+/// Maximum lifetime (seconds) of a single-use Redis guest asset download ticket.
+pub const GUEST_ASSET_TICKET_TTL_SECS: u64 = 120;
+/// Key prefix for single-use Redis guest asset tickets.
+pub const GUEST_ASSET_TICKET_PREFIX: &str = "tessera:guest_asset:";
+
+pub const MIN_GUEST_MAX_VIEWS: u32 = 1;
+pub const MAX_GUEST_MAX_VIEWS: u32 = 10_000;
 
 /// Response when creating a new Guest Share Link (returns raw 256-bit token once).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreatedGuestShareLinkResponse {
     pub raw_token: String,
     pub link: GuestShareLinkDto,
+}
+
+// Query row type aliases (keeps clippy `type_complexity` clean).
+type BranchGateRow = (Uuid, Uuid, Option<Uuid>, Option<Uuid>, bool, i32, i32);
+type AssetGateRow = (String, String, String, Option<f64>, Option<String>, i32, f64);
+type ReleaseBranchLockRow = (Uuid, Option<Uuid>, Option<Uuid>, bool, i64);
+type SnapshotCloneRow = (Vec<u8>, Vec<u8>, String);
+type OverrideAssetRow = (Uuid, Uuid, Uuid, i32, f64, i32, i32, bool);
+type RedeemGuestLinkRow = (
+    Uuid,
+    Uuid,
+    Uuid,
+    Uuid,
+    String,
+    String,
+    String,
+    bool,
+    i32,
+    i32,
+    DateTime<Utc>,
+);
+type AuditLogRow = (
+    Uuid,
+    Uuid,
+    i64,
+    String,
+    Option<Uuid>,
+    Option<Uuid>,
+    String,
+    String,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<serde_json::Value>,
+    Option<serde_json::Value>,
+    String,
+    String,
+    DateTime<Utc>,
+);
+type AuditVerifyRow = (
+    Uuid,
+    Uuid,
+    i64,
+    String,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    String,
+    String,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<String>,
+    Option<String>,
+    String,
+    String,
+    DateTime<Utc>,
+);
+
+// =============================================================================
+// Shared Bounded Budget Override Math & Validation Helpers
+// =============================================================================
+
+/// Verifies a bounded override justification is at least `MIN_OVERRIDE_REASON_LEN`
+/// Unicode characters after trimming (matching PostgreSQL `length(trim(...))`).
+pub fn is_valid_override_reason(reason: &str) -> bool {
+    reason.trim().chars().count() >= MIN_OVERRIDE_REASON_LEN
+}
+
+/// Converts a validated override percentage to integer basis points (1/100 of a
+/// percent) matching the DB `NUMERIC(5,2)` precision, or `None` if invalid.
+fn override_pct_basis_points(override_pct: f64) -> Option<i128> {
+    if !override_pct.is_finite()
+        || override_pct <= 0.0
+        || override_pct > MAX_BOUNDED_OVERRIDE_PCT
+    {
+        return None;
+    }
+    let scaled = (override_pct * 100.0).round();
+    if !scaled.is_finite() || scaled < 1.0 || scaled > MAX_BOUNDED_OVERRIDE_PCT * 100.0 {
+        return None;
+    }
+    Some(scaled as i128)
+}
+
+/// Computes `floor(max_poly_budget * (1 + override_pct / 100))` using exact
+/// integer basis-point arithmetic in `i128` (no float floor drift, no `i32`
+/// saturation), returning `None` for invalid/non-finite inputs.
+pub fn compute_bounded_poly_ceiling(max_poly_budget: i32, override_pct: f64) -> Option<i64> {
+    if max_poly_budget <= 0 {
+        return None;
+    }
+    let bp = override_pct_basis_points(override_pct)?;
+    let scaled = (max_poly_budget as i128) * (10_000 + bp);
+    let ceiling = scaled.div_euclid(10_000);
+    i64::try_from(ceiling).ok()
+}
+
+/// Computes `max_vram_mb * (1 + override_pct / 100)` using exact integer
+/// basis-point arithmetic, returning `None` for invalid/non-finite inputs.
+pub fn compute_bounded_vram_ceiling(max_vram_mb: i32, override_pct: f64) -> Option<f64> {
+    if max_vram_mb <= 0 {
+        return None;
+    }
+    let bp = override_pct_basis_points(override_pct)?;
+    let scaled = (max_vram_mb as i128) * (10_000 + bp);
+    let ceiling = scaled as f64 / 10_000.0;
+    if !ceiling.is_finite() || ceiling < 0.0 {
+        return None;
+    }
+    Some(ceiling)
+}
+
+/// Evaluates Gate 3 (technical budget) against the **current** scene budgets
+/// (`AUDIT-P1-15`), recomputing bounded-override ceilings instead of trusting
+/// a stored `OVERRIDDEN` status.
+pub fn evaluate_budget_gate(
+    budget_status: &str,
+    override_pct: Option<f64>,
+    override_reason: Option<&str>,
+    triangle_count: i32,
+    estimated_vram_mb: f64,
+    max_poly_budget: i32,
+    max_vram_mb: i32,
+) -> bool {
+    if max_poly_budget <= 0
+        || max_vram_mb <= 0
+        || triangle_count < 0
+        || !estimated_vram_mb.is_finite()
+        || estimated_vram_mb < 0.0
+    {
+        return false;
+    }
+
+    match budget_status {
+        "PASSED" => {
+            (triangle_count as i64) <= max_poly_budget as i64
+                && estimated_vram_mb <= max_vram_mb as f64
+        }
+        "OVERRIDDEN" => {
+            let Some(pct) = override_pct else {
+                return false;
+            };
+            if !pct.is_finite() || pct <= 0.0 || pct > MAX_BOUNDED_OVERRIDE_PCT {
+                return false;
+            }
+            let Some(reason) = override_reason else {
+                return false;
+            };
+            if !is_valid_override_reason(reason) {
+                return false;
+            }
+            let Some(max_allowed_poly) = compute_bounded_poly_ceiling(max_poly_budget, pct) else {
+                return false;
+            };
+            let Some(max_allowed_vram) = compute_bounded_vram_ceiling(max_vram_mb, pct) else {
+                return false;
+            };
+            (triangle_count as i64) <= max_allowed_poly && estimated_vram_mb <= max_allowed_vram
+        }
+        _ => false,
+    }
 }
 
 // =============================================================================
@@ -52,33 +222,46 @@ pub async fn evaluate_release_gates_in_tx(
     actor_id: Uuid,
     mfa_verified: bool,
 ) -> Result<(Uuid, Option<Uuid>, Option<Uuid>, ReleaseGateEvaluationDto), AppError> {
-    let branch_row: Option<(Uuid, Uuid, Option<Uuid>, Option<Uuid>, bool)> = sqlx::query_as(
-        "SELECT b.scene_id, s.workspace_id, b.active_asset_version_id, b.head_snapshot_id, b.is_release_locked
+    let branch_row: Option<BranchGateRow> = sqlx::query_as(
+        "SELECT b.scene_id, s.workspace_id, b.active_asset_version_id, b.head_snapshot_id,
+                b.is_release_locked, s.max_poly_budget, s.max_vram_mb
          FROM scene_branches b
          JOIN scenes s ON s.org_id = b.org_id AND s.id = b.scene_id
-         WHERE b.org_id = $1 AND b.id = $2",
+         WHERE b.org_id = $1 AND b.id = $2
+         FOR SHARE",
     )
     .bind(org_id)
     .bind(branch_id)
     .fetch_optional(&mut **tx)
     .await?;
 
-    let Some((scene_id, workspace_id, active_asset_id, head_snapshot_id, _is_locked)) = branch_row
+    let Some((
+        scene_id,
+        workspace_id,
+        active_asset_id,
+        head_snapshot_id,
+        _is_locked,
+        max_poly_budget,
+        max_vram_mb,
+    )) = branch_row
     else {
         return Err(AppError::NotFound(format!("branch {branch_id} not found")));
     };
 
-    // Asset status query (Gates 1, 2, 3)
+    // Asset status query (Gates 1, 2, 3) — FOR SHARE prevents concurrent metric/budget drift.
     let (gate1_pass, gate1_detail, gate2_pass, gate2_detail, gate3_pass, gate3_detail) =
         if let Some(av_id) = active_asset_id {
-            let av: (String, String, String, Option<f64>, Option<String>) = sqlx::query_as(
+            let av: AssetGateRow = sqlx::query_as(
                 "SELECT validation_status::text,
                         processing_status::text,
                         budget_status::text,
                         budget_override_pct::float8,
-                        budget_override_reason
+                        budget_override_reason,
+                        triangle_count,
+                        estimated_vram_mb::float8
                  FROM asset_versions
-                 WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3 AND id = $4",
+                 WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3 AND id = $4
+                 FOR SHARE",
             )
             .bind(org_id)
             .bind(scene_id)
@@ -101,16 +284,19 @@ pub async fn evaluate_release_gates_in_tx(
             let g2 = av.1 == "COMPLETED" && artifact_count > 0;
             let g2_msg = format!("processing_status={}, verified_artifacts={}", av.1, artifact_count);
 
-            let bounded_override_valid = av.2 == "OVERRIDDEN"
-                && av.3.is_some_and(|p| p > 0.0 && p <= MAX_BOUNDED_OVERRIDE_PCT)
-                && av
-                    .4
-                    .as_deref()
-                    .is_some_and(|r| r.trim().len() >= MIN_OVERRIDE_REASON_LEN);
-            let g3 = av.2 == "PASSED" || bounded_override_valid;
+            // Gate 3 always re-evaluates asset metrics against current scene budgets.
+            let g3 = evaluate_budget_gate(
+                &av.2,
+                av.3,
+                av.4.as_deref(),
+                av.5,
+                av.6,
+                max_poly_budget,
+                max_vram_mb,
+            );
             let g3_msg = format!(
-                "budget_status={}, override_pct={:?}",
-                av.2, av.3
+                "budget_status={}, tris={}/{}, vram_mb={:.2}/{}, override_pct={:?}",
+                av.2, av.5, max_poly_budget, av.6, max_vram_mb, av.3
             );
             (g1, g1_msg, g2, g2_msg, g3, g3_msg)
         } else {
@@ -144,7 +330,8 @@ pub async fn evaluate_release_gates_in_tx(
     let can_approve_row: Option<(bool,)> = sqlx::query_as(
         "SELECT can_approve_release
          FROM workspace_members
-         WHERE org_id = $1 AND workspace_id = $2 AND user_id = $3 AND status = 'ACTIVE'",
+         WHERE org_id = $1 AND workspace_id = $2 AND user_id = $3 AND status = 'ACTIVE'
+         FOR SHARE",
     )
     .bind(org_id)
     .bind(workspace_id)
@@ -253,6 +440,10 @@ pub async fn approve_release_atomic(
     branch_id: Uuid,
     req: &ApproveReleaseRequest,
 ) -> Result<ReleaseApprovalDto, AppError> {
+    // Rate-limit release approval / TOTP attempts per user (`AUDIT-P1-14`).
+    auth.check_rate_limit(&format!("release_approve:{}", claims.sub), 5, 0.05)
+        .await?;
+
     if req.decision != ApprovalDecision::Approved {
         return Err(AppError::BadRequest {
             code: "ERR_UNSUPPORTED_RELEASE_DECISION",
@@ -264,7 +455,7 @@ pub async fn approve_release_atomic(
     let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
 
     // Step 2: Lock target branch row FOR UPDATE
-    let lock_row: Option<(Uuid, Option<Uuid>, Option<Uuid>, bool, i64)> = sqlx::query_as(
+    let lock_row: Option<ReleaseBranchLockRow> = sqlx::query_as(
         "SELECT scene_id, active_asset_version_id, head_snapshot_id, is_release_locked, last_crdt_sequence
          FROM scene_branches
          WHERE org_id = $1 AND id = $2
@@ -307,7 +498,26 @@ pub async fn approve_release_atomic(
 
     let mfa_live_ok = if totp_enabled {
         if let Some(enc) = totp_secret_enc.as_deref() {
-            auth.verify_totp_code(enc, &req.totp_code)?
+            // Atomically verify and consume the TOTP time-step inside this tx
+            // so codes cannot be replayed (`AUDIT-P1-14`).
+            match auth
+                .verify_and_consume_totp_in_tx(&mut tx, claims.sub, enc, &req.totp_code)
+                .await?
+            {
+                TotpCheckResult::Valid { .. } => true,
+                TotpCheckResult::Replayed => {
+                    return Err(AppError::Forbidden {
+                        code: "ERR_TOTP_REPLAYED",
+                        message: "TOTP code has already been used".into(),
+                    });
+                }
+                TotpCheckResult::InvalidCode => {
+                    return Err(AppError::Forbidden {
+                        code: "ERR_TOTP_INVALID",
+                        message: "invalid TOTP verification code".into(),
+                    });
+                }
+            }
         } else {
             false
         }
@@ -348,7 +558,7 @@ pub async fn approve_release_atomic(
     })?;
 
     // Step 6: Clone current head snapshot payload to create immutable `RELEASE_LOCK` snapshot
-    let (sv, payload, sha256): (Vec<u8>, Vec<u8>, String) = sqlx::query_as(
+    let (sv, payload, sha256): SnapshotCloneRow = sqlx::query_as(
         "SELECT state_vector, snapshot_payload, payload_sha256
          FROM crdt_snapshots
          WHERE org_id = $1 AND id = $2",
@@ -380,7 +590,10 @@ pub async fn approve_release_atomic(
     .execute(&mut *tx)
     .await?;
 
-    // Step 8: Insert `release_approvals` record with immutable `gate_snapshot`
+    // Step 8: Insert `release_approvals` record with immutable `gate_snapshot`.
+    // MUST occur BEFORE Step 9 flips `is_release_locked = TRUE` so the
+    // `trg_guard_locked_release_approvals` trigger permits this initial approval
+    // insert and blocks post-lock approval writes.
     let approval_id = Uuid::new_v4();
     let mfa_verified_at = Utc::now();
     let gate_snapshot = serde_json::to_value(&evaluation)
@@ -491,7 +704,10 @@ pub async fn apply_bounded_budget_override(
     asset_version_id: Uuid,
     req: &BoundedBudgetOverrideRequest,
 ) -> Result<(), AppError> {
-    if req.override_pct <= 0.0 || req.override_pct > MAX_BOUNDED_OVERRIDE_PCT {
+    if !req.override_pct.is_finite()
+        || req.override_pct <= 0.0
+        || req.override_pct > MAX_BOUNDED_OVERRIDE_PCT
+    {
         return Err(AppError::Unprocessable {
             code: "ERR_BUDGET_OVERRIDE_EXCEEDED",
             message: format!(
@@ -500,7 +716,7 @@ pub async fn apply_bounded_budget_override(
             ),
         });
     }
-    if req.reason.trim().len() < MIN_OVERRIDE_REASON_LEN {
+    if !is_valid_override_reason(&req.reason) {
         return Err(AppError::BadRequest {
             code: "ERR_OVERRIDE_REASON_TOO_SHORT",
             message: format!(
@@ -512,26 +728,53 @@ pub async fn apply_bounded_budget_override(
 
     let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
 
-    // Fetch asset metrics + scene budgets + workspace_id
-    let row: Option<(Uuid, Uuid, Uuid, i32, f64, i32, i32)> = sqlx::query_as(
+    // Fetch asset metrics + current scene budgets + release-lock flag.
+    // `FOR UPDATE OF av` serializes concurrent overrides; `FOR SHARE OF b, s`
+    // prevents the branch lock state or scene budgets from changing underneath us.
+    let row: Option<OverrideAssetRow> = sqlx::query_as(
         "SELECT av.scene_id, av.branch_id, s.workspace_id,
                 av.triangle_count, av.estimated_vram_mb::float8,
-                s.max_poly_budget, s.max_vram_mb
+                s.max_poly_budget, s.max_vram_mb,
+                b.is_release_locked
          FROM asset_versions av
          JOIN scenes s ON s.org_id = av.org_id AND s.id = av.scene_id
+         JOIN scene_branches b
+           ON b.org_id = av.org_id
+          AND b.scene_id = av.scene_id
+          AND b.id = av.branch_id
          WHERE av.org_id = $1 AND av.id = $2
-         FOR UPDATE OF av",
+         FOR UPDATE OF av
+         FOR SHARE OF b, s",
     )
     .bind(claims.org_id)
     .bind(asset_version_id)
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((scene_id, branch_id, workspace_id, tris, vram_mb, max_poly, max_vram)) = row else {
+    let Some((
+        scene_id,
+        branch_id,
+        workspace_id,
+        tris,
+        vram_mb,
+        max_poly,
+        max_vram,
+        is_release_locked,
+    )) = row
+    else {
         return Err(AppError::NotFound(format!(
             "asset version {asset_version_id} not found"
         )));
     };
+
+    if is_release_locked {
+        return Err(AppError::Conflict {
+            code: "ERR_BRANCH_RELEASE_LOCKED",
+            message: format!(
+                "branch {branch_id} is release-locked; budget override is forbidden"
+            ),
+        });
+    }
 
     // Enforce Workspace ADMIN role
     let ws_role: Option<(String,)> = sqlx::query_as(
@@ -551,11 +794,21 @@ pub async fn apply_bounded_budget_override(
         });
     }
 
-    // Hard mathematical cap: actual asset metrics must still fit within (1 + override_pct/100) <= 1.25x
-    let multiplier = 1.0 + (req.override_pct / 100.0);
-    let max_allowed_poly = ((max_poly as f64) * multiplier).floor() as i32;
-    let max_allowed_vram = (max_vram as f64) * multiplier;
-    if tris > max_allowed_poly || vram_mb > max_allowed_vram {
+    // Hard mathematical cap: actual asset metrics must still fit within (1 + override_pct/100) <= 1.25x.
+    // Uses i64/f64 ceilings so large scene budgets can never saturate an i32 cast.
+    let Some(max_allowed_poly) = compute_bounded_poly_ceiling(max_poly, req.override_pct) else {
+        return Err(AppError::Unprocessable {
+            code: "ERR_BUDGET_OVERRIDE_EXCEEDED",
+            message: "bounded budget override percentage is invalid or non-finite".into(),
+        });
+    };
+    let Some(max_allowed_vram) = compute_bounded_vram_ceiling(max_vram, req.override_pct) else {
+        return Err(AppError::Unprocessable {
+            code: "ERR_BUDGET_OVERRIDE_EXCEEDED",
+            message: "bounded budget override percentage is invalid or non-finite".into(),
+        });
+    };
+    if (tris as i64) > max_allowed_poly || !vram_mb.is_finite() || vram_mb > max_allowed_vram {
         return Err(AppError::Unprocessable {
             code: "ERR_BUDGET_OVERRIDE_EXCEEDED",
             message: format!(
@@ -617,10 +870,12 @@ pub async fn create_guest_share_link(
     branch_id: Uuid,
     req: &CreateGuestShareLinkRequest,
 ) -> Result<CreatedGuestShareLinkResponse, AppError> {
-    if req.max_views == 0 || req.ttl_hours == 0 {
+    if !(MIN_GUEST_MAX_VIEWS..=MAX_GUEST_MAX_VIEWS).contains(&req.max_views) || req.ttl_hours == 0 {
         return Err(AppError::BadRequest {
             code: "ERR_INVALID_GUEST_LINK_PARAMS",
-            message: "max_views and ttl_hours must be > 0".into(),
+            message: format!(
+                "max_views must be between {MIN_GUEST_MAX_VIEWS} and {MAX_GUEST_MAX_VIEWS}, and ttl_hours must be > 0"
+            ),
         });
     }
 
@@ -631,6 +886,10 @@ pub async fn create_guest_share_link(
     let token_hash = hex::encode(Sha256::digest(raw_token.as_bytes()));
 
     let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
+
+    // Enforce Guest Share Link management RBAC (`AUDIT-P1-08`):
+    // OrgOwner/OrgAdmin or Workspace ADMIN only.
+    rbac::require_branch_workspace_role(&mut tx, claims, branch_id, &[WorkspaceRole::Admin]).await?;
 
     let (scene_id,): (Uuid,) = sqlx::query_as(
         "SELECT scene_id FROM scene_branches WHERE org_id = $1 AND id = $2",
@@ -702,26 +961,15 @@ pub async fn create_guest_share_link(
 }
 
 /// Atomically redeems a guest link by hashing the raw 256-bit token with SHA-256
-/// and executing `fn_redeem_guest_share_link` (`view_count = view_count + 1`).
-pub async fn redeem_guest_share_link(
+/// and executing `fn_redeem_guest_share_link` (`view_count = view_count + 1`),
+/// returning `(link_id, branch_id, bootstrap_dto)`.
+async fn redeem_guest_share_link_with_context(
     pool: &PgPool,
     raw_token: &str,
-) -> Result<GuestReviewBootstrapDto, AppError> {
+) -> Result<(Uuid, Uuid, GuestReviewBootstrapDto), AppError> {
     let token_hash = hex::encode(Sha256::digest(raw_token.as_bytes()));
 
-    let row: Option<(
-        Uuid,
-        Uuid,
-        Uuid,
-        Uuid,
-        String,
-        String,
-        String,
-        bool,
-        i32,
-        i32,
-        DateTime<Utc>,
-    )> = sqlx::query_as(
+    let row: Option<RedeemGuestLinkRow> = sqlx::query_as(
         "SELECT id, org_id, scene_id, branch_id, scene_name, branch_name,
                 watermark_text, allow_commenting, max_views, view_count, expires_at
          FROM fn_redeem_guest_share_link($1)",
@@ -731,7 +979,7 @@ pub async fn redeem_guest_share_link(
     .await?;
 
     let Some((
-        _id,
+        link_id,
         _org_id,
         _scene_id,
         branch_id,
@@ -744,22 +992,90 @@ pub async fn redeem_guest_share_link(
         _expires_at,
     )) = row
     else {
-        return Err(AppError::Forbidden {
+        return Err(AppError::Gone {
             code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
             message: "guest share link is invalid, revoked, expired, or exceeded max_views".into(),
         });
     };
 
-    Ok(GuestReviewBootstrapDto {
+    let dto = GuestReviewBootstrapDto {
         scene_name,
         branch_name,
         watermark_text,
         allow_commenting,
-        asset_download_url: format!(
-            "/api/v1/guest-reviews/branches/{branch_id}/asset?token={raw_token}"
-        ),
+        // Handler replaces this with a one-time ticket URL; never embed the raw token.
+        asset_download_url: format!("/api/v1/guest-reviews/branches/{branch_id}/asset"),
         remaining_views: (max_views - view_count).max(0) as u32,
-    })
+    };
+    Ok((link_id, branch_id, dto))
+}
+
+/// Atomically redeems a guest link by hashing the raw 256-bit token with SHA-256
+/// and executing `fn_redeem_guest_share_link` (`view_count = view_count + 1`).
+///
+/// Signature preserved for direct callers/tests. Rate limiting and one-time Redis
+/// asset ticket minting happen in `redeem_guest_link_handler`.
+pub async fn redeem_guest_share_link(
+    pool: &PgPool,
+    raw_token: &str,
+) -> Result<GuestReviewBootstrapDto, AppError> {
+    let (_link_id, _branch_id, dto) =
+        redeem_guest_share_link_with_context(pool, raw_token).await?;
+    Ok(dto)
+}
+
+/// Payload stored in Redis for a short-lived single-use guest asset download ticket.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GuestAssetTicket {
+    pub link_id: Uuid,
+    pub branch_id: Uuid,
+}
+
+/// Builds the Redis key for a hashed one-time guest asset ticket.
+pub fn guest_asset_ticket_key(ticket_hash: &str) -> String {
+    format!("{GUEST_ASSET_TICKET_PREFIX}{ticket_hash}")
+}
+
+async fn mint_guest_asset_ticket(
+    redis: &redis::aio::ConnectionManager,
+    link_id: Uuid,
+    branch_id: Uuid,
+) -> Result<String, AppError> {
+    let mut raw = [0u8; 32];
+    OsRng.fill_bytes(&mut raw);
+    let raw_ticket = hex::encode(raw);
+    let ticket_hash = hex::encode(Sha256::digest(raw_ticket.as_bytes()));
+    let serialized = serde_json::to_string(&GuestAssetTicket { link_id, branch_id })
+        .map_err(|e| AppError::Internal(format!("serialize guest asset ticket: {e}")))?;
+
+    let mut conn = redis.clone();
+    let _: () = conn
+        .set_ex(
+            guest_asset_ticket_key(&ticket_hash),
+            serialized,
+            GUEST_ASSET_TICKET_TTL_SECS,
+        )
+        .await?;
+    Ok(raw_ticket)
+}
+
+async fn consume_guest_asset_ticket(
+    redis: &redis::aio::ConnectionManager,
+    raw_ticket: &str,
+) -> Result<GuestAssetTicket, AppError> {
+    let ticket_hash = hex::encode(Sha256::digest(raw_ticket.as_bytes()));
+    let key = guest_asset_ticket_key(&ticket_hash);
+    let mut conn = redis.clone();
+    let raw: Option<String> = redis::cmd("GETDEL")
+        .arg(&key)
+        .query_async(&mut conn)
+        .await?;
+    let json = raw.ok_or_else(|| AppError::Gone {
+        code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
+        message: "guest asset ticket is invalid, expired, or already consumed".into(),
+    })?;
+    serde_json::from_str(&json)
+        .map_err(|e| AppError::Internal(format!("deserialize guest asset ticket: {e}")))
 }
 
 // =============================================================================
@@ -772,23 +1088,7 @@ pub async fn list_audit_logs(
 ) -> Result<Vec<AuditLogDto>, AppError> {
     let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
 
-    let rows: Vec<(
-        Uuid,
-        Uuid,
-        i64,
-        String,
-        Option<Uuid>,
-        Option<Uuid>,
-        String,
-        String,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<serde_json::Value>,
-        Option<serde_json::Value>,
-        String,
-        String,
-        DateTime<Utc>,
-    )> = sqlx::query_as(
+    let rows: Vec<AuditLogRow> = sqlx::query_as(
         "SELECT id, org_id, chain_sequence, actor_type::text, actor_user_id, actor_guest_link_id,
                 action, resource_type, resource_id, branch_id, before_state, after_state,
                 prev_hash, event_hash, created_at
@@ -956,9 +1256,10 @@ pub async fn verify_audit_chain(
         (i64::MAX, i64::MIN) // No checkpoints → never retain hashes
     };
 
-    drop(tx);
-
-    let mut has_ranges_to_verify = min_needed_seq <= max_needed_seq && max_needed_seq > 0;
+    // Keep the tenant transaction open for the ENTIRE verification so every
+    // `audit_logs` and `audit_hash_checkpoints` query runs under FORCE RLS with
+    // `app.current_org_id` set (`AUDIT-P0-07`).
+    let has_ranges_to_verify = min_needed_seq <= max_needed_seq && max_needed_seq > 0;
     let min_needed_u64 = if min_needed_seq > 0 { min_needed_seq as u64 } else { 1 };
 
     let mut expected_prev = "0".repeat(64);
@@ -968,32 +1269,9 @@ pub async fn verify_audit_chain(
     let mut head_chain_sequence = 0u64;
     let mut head_event_hash = "0".repeat(64);
 
-    type AuditVerifyRow = (
-        Uuid,
-        Uuid,
-        i64,
-        String,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        String,
-        String,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<String>,
-        Option<String>,
-        String,
-        String,
-        DateTime<Utc>,
-    );
-
     // Map from chain_sequence -> event_hash for Merkle leaf lookups (only in-range entries).
-    let mut in_range_hashes: std::collections::BTreeMap<u64, String> = if has_ranges_to_verify {
-        std::collections::BTreeMap::new()
-    } else {
-        // Placeholder to avoid allocation when not needed
-        std::collections::BTreeMap::new()
-    };
+    let mut in_range_hashes: std::collections::BTreeMap<u64, String> =
+        std::collections::BTreeMap::new();
 
     let mut cursor_seq = 0i64;
     let mut expected_seq = 1u64;
@@ -1011,7 +1289,7 @@ pub async fn verify_audit_chain(
         .bind(claims.org_id)
         .bind(cursor_seq)
         .bind(BATCH_SIZE)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
 
         if rows.is_empty() {
@@ -1098,7 +1376,7 @@ pub async fn verify_audit_chain(
          ORDER BY start_chain_sequence ASC",
     )
     .bind(claims.org_id)
-    .fetch_all(pool)
+    .fetch_all(&mut *tx)
     .await?;
 
     for (start_seq, end_seq, stored_root) in checkpoints_full {
@@ -1115,6 +1393,8 @@ pub async fn verify_audit_chain(
             worm_anchor_verified = false;
         }
     }
+
+    tx.commit().await?;
 
     Ok(AuditChainVerificationDto {
         org_id: claims.org_id,
@@ -1220,13 +1500,39 @@ pub async fn redeem_guest_link_handler(
     State(state): State<AppState>,
     Path(raw_token): Path<String>,
 ) -> Result<Json<GuestReviewBootstrapDto>, AppError> {
-    let dto = redeem_guest_share_link(&state.db, &raw_token).await?;
+    // Rate-limit redemption attempts keyed by the hashed share token (`AUDIT-P1-10`).
+    let token_hash = hex::encode(Sha256::digest(raw_token.as_bytes()));
+    state
+        .auth
+        .check_rate_limit(&format!("guest_redeem:{token_hash}"), 20, 0.5)
+        .await?;
+
+    let (link_id, branch_id, mut dto) =
+        redeem_guest_share_link_with_context(&state.db, &raw_token).await?;
+
+    // Mint a short-lived single-use Redis asset ticket; never leak the raw
+    // share token in the asset URL query string (`AUDIT-P1-10`).
+    let raw_ticket = mint_guest_asset_ticket(&state.auth.redis, link_id, branch_id).await?;
+    dto.asset_download_url = format!(
+        "/api/v1/guest-reviews/branches/{branch_id}/asset?ticket={raw_ticket}"
+    );
     Ok(Json(dto))
 }
 
 #[derive(Debug, Deserialize)]
 pub struct GuestAssetQuery {
-    pub token: String,
+    pub ticket: Option<String>,
+    pub token: Option<String>,
+}
+
+fn extract_bearer_ticket(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(AUTHORIZATION)?.to_str().ok()?;
+    let mut parts = value.split_whitespace();
+    let scheme = parts.next()?;
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    parts.next().map(str::to_string)
 }
 
 /// `DELETE /api/v1/guest-links/{lid}` — revokes a guest share link and appends an audit entry.
@@ -1236,22 +1542,37 @@ pub async fn revoke_guest_link_handler(
     Path(link_id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
-    let updated: Option<(Uuid,)> = sqlx::query_as(
-        "UPDATE guest_share_links
-         SET revoked_at = NOW()
+
+    // Look up the link's branch first and enforce RBAC before any mutation (`AUDIT-P1-08`).
+    let existing: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT branch_id
+         FROM guest_share_links
          WHERE org_id = $1 AND id = $2 AND revoked_at IS NULL
-         RETURNING branch_id",
+         FOR UPDATE",
     )
     .bind(claims.org_id)
     .bind(link_id)
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((branch_id,)) = updated else {
+    let Some((branch_id,)) = existing else {
         return Err(AppError::NotFound(format!(
             "active guest share link {link_id} not found"
         )));
     };
+
+    rbac::require_branch_workspace_role(&mut tx, &claims, branch_id, &[WorkspaceRole::Admin])
+        .await?;
+
+    sqlx::query(
+        "UPDATE guest_share_links
+         SET revoked_at = NOW()
+         WHERE org_id = $1 AND id = $2 AND revoked_at IS NULL",
+    )
+    .bind(claims.org_id)
+    .bind(link_id)
+    .execute(&mut *tx)
+    .await?;
 
     sqlx::query(
         "INSERT INTO audit_logs (
@@ -1272,19 +1593,67 @@ pub async fn revoke_guest_link_handler(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// `GET /api/v1/guest-reviews/branches/{bid}/asset?token=...` — streams the active GLB asset
-/// (derived `MESHOPT_GLB` if available, else raw uploaded `.glb`) for a valid guest share token.
+/// `GET /api/v1/guest-reviews/branches/{bid}/asset?ticket=...` —
+/// streams the active GLB asset (derived artifact if available, else raw uploaded `.glb`).
+///
+/// Accepts a single-use ticket via `Authorization: Bearer <ticket>` or `?ticket=...`
+/// (consumed atomically via Redis `GETDEL`). Legacy `?token=<raw_token>` is
+/// supported by atomically redeeming one view (`fn_redeem_guest_share_link`)
+/// and returns `410 Gone` when exhausted (`AUDIT-P1-10`, `AUDIT-P2-08`).
 pub async fn guest_branch_asset_handler(
     State(state): State<AppState>,
     Path(branch_id): Path<Uuid>,
+    headers: HeaderMap,
     Query(query): Query<GuestAssetQuery>,
 ) -> Result<Response, AppError> {
-    let token_hash = hex::encode(Sha256::digest(query.token.as_bytes()));
+    let ticket = extract_bearer_ticket(&headers)
+        .or_else(|| query.ticket.clone())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty());
+
+    let (link_id, redeemed_branch_id) = if let Some(raw_ticket) = ticket.as_deref() {
+        let payload = consume_guest_asset_ticket(&state.auth.redis, raw_ticket).await?;
+        (payload.link_id, payload.branch_id)
+    } else if let Some(raw_token) = query
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let token_hash = hex::encode(Sha256::digest(raw_token.as_bytes()));
+        let redeemed: Option<(Uuid, Uuid)> = sqlx::query_as(
+            "SELECT id, branch_id FROM fn_redeem_guest_share_link($1)",
+        )
+        .bind(&token_hash)
+        .fetch_optional(&state.db)
+        .await?;
+
+        let Some((link_id, redeemed_branch_id)) = redeemed else {
+            return Err(AppError::Gone {
+                code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
+                message: "guest share link is revoked, expired, or exceeded max_views".into(),
+            });
+        };
+        (link_id, redeemed_branch_id)
+    } else {
+        return Err(AppError::Gone {
+            code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
+            message: "missing guest asset ticket or legacy token".into(),
+        });
+    };
+
+    if redeemed_branch_id != branch_id {
+        return Err(AppError::Gone {
+            code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
+            message: "guest asset request does not match the share link branch".into(),
+        });
+    }
+
     let row: Option<(String, Option<String>)> = sqlx::query_as(
         "SELECT raw_storage_key, derived_storage_key
-         FROM fn_lookup_guest_branch_asset($1, $2)",
+         FROM fn_lookup_guest_branch_asset_by_link_id($1, $2)",
     )
-    .bind(&token_hash)
+    .bind(link_id)
     .bind(branch_id)
     .fetch_optional(&state.db)
     .await?;
@@ -1292,7 +1661,8 @@ pub async fn guest_branch_asset_handler(
     let Some((raw_key, derived_key)) = row else {
         return Err(AppError::Gone {
             code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
-            message: "guest share link is revoked, expired, exhausted, or branch has no active asset".into(),
+            message: "guest share link is revoked, expired, exhausted, or branch has no active asset"
+                .into(),
         });
     };
 
@@ -1308,6 +1678,8 @@ pub async fn guest_branch_asset_handler(
     Response::builder()
         .status(StatusCode::OK)
         .header(CONTENT_TYPE, "model/gltf-binary")
+        .header("Cache-Control", "no-store")
+        .header("Referrer-Policy", "no-referrer")
         .body(axum::body::Body::from(bytes))
         .map_err(|e| AppError::Internal(format!("build guest asset response: {e}")))
 }
@@ -1404,5 +1776,148 @@ mod tests {
             compute_merkle_root_hex(&leaves_a),
             compute_merkle_root_hex(&leaves_b)
         );
+    }
+
+    #[test]
+    fn bounded_override_ceilings_use_safe_non_saturating_math() {
+        assert_eq!(compute_bounded_poly_ceiling(100_000, 20.0), Some(120_000));
+        assert_eq!(compute_bounded_poly_ceiling(100_000, 25.0), Some(125_000));
+        assert_eq!(compute_bounded_poly_ceiling(100_000, 15.0), Some(115_000));
+
+        // i32::MAX * 1.25 must not saturate to i32::MAX.
+        let big = compute_bounded_poly_ceiling(i32::MAX, 25.0).expect("i32 max ceiling");
+        assert_eq!(big, 2_684_354_558i64);
+        assert!(big > i32::MAX as i64);
+
+        assert_eq!(compute_bounded_vram_ceiling(100, 25.0), Some(125.0));
+
+        // Non-finite / out-of-range percentages are rejected.
+        assert_eq!(compute_bounded_poly_ceiling(100_000, f64::NAN), None);
+        assert_eq!(compute_bounded_poly_ceiling(100_000, f64::INFINITY), None);
+        assert_eq!(compute_bounded_poly_ceiling(100_000, f64::NEG_INFINITY), None);
+        assert_eq!(compute_bounded_poly_ceiling(100_000, 0.0), None);
+        assert_eq!(compute_bounded_poly_ceiling(100_000, -5.0), None);
+        assert_eq!(compute_bounded_poly_ceiling(100_000, 25.01), None);
+        assert_eq!(compute_bounded_vram_ceiling(100, f64::NAN), None);
+        assert_eq!(compute_bounded_vram_ceiling(100, 26.0), None);
+    }
+
+    #[test]
+    fn budget_gate_recomputes_override_against_lowered_scene_limits() {
+        let reason = "Approved hero showcase vehicle tolerance for Q4 marketing launch.";
+        // 115k tris / 95 MB within +20% of 100k / 100 -> passes.
+        assert!(evaluate_budget_gate(
+            "OVERRIDDEN",
+            Some(20.0),
+            Some(reason),
+            115_000,
+            95.0,
+            100_000,
+            100
+        ));
+
+        // Scene budgets lowered to 80k tris / 80 MB -> +20% cap is 96k tris / 96 MB;
+        // triangle count now exceeds the capped budget and MUST fail.
+        assert!(!evaluate_budget_gate(
+            "OVERRIDDEN",
+            Some(20.0),
+            Some(reason),
+            115_000,
+            95.0,
+            80_000,
+            80
+        ));
+
+        // Lowered VRAM budget: +20% of 70 MB = 84 MB < 95 MB -> MUST fail.
+        assert!(!evaluate_budget_gate(
+            "OVERRIDDEN",
+            Some(20.0),
+            Some(reason),
+            115_000,
+            95.0,
+            100_000,
+            70
+        ));
+
+        // PASSED status is also verified against current scene limits.
+        assert!(!evaluate_budget_gate(
+            "PASSED", None, None, 115_000, 95.0, 100_000, 100
+        ));
+        assert!(evaluate_budget_gate(
+            "PASSED", None, None, 100_000, 100.0, 100_000, 100
+        ));
+
+        // Non-finite / invalid override pct rejected.
+        assert!(!evaluate_budget_gate(
+            "OVERRIDDEN",
+            Some(f64::NAN),
+            Some(reason),
+            115_000,
+            95.0,
+            100_000,
+            100
+        ));
+        assert!(!evaluate_budget_gate(
+            "OVERRIDDEN",
+            Some(25.01),
+            Some(reason),
+            115_000,
+            95.0,
+            100_000,
+            100
+        ));
+    }
+
+    #[test]
+    fn override_reason_uses_unicode_char_count_not_utf8_byte_len() {
+        // 7 chars but 21 UTF-8 bytes: must be rejected despite >= 20 bytes.
+        let too_short_multibyte = "测".repeat(7);
+        assert_eq!(too_short_multibyte.len(), 21);
+        assert_eq!(too_short_multibyte.chars().count(), 7);
+        assert!(!is_valid_override_reason(&too_short_multibyte));
+        assert!(!evaluate_budget_gate(
+            "OVERRIDDEN",
+            Some(20.0),
+            Some(&too_short_multibyte),
+            115_000,
+            95.0,
+            100_000,
+            100
+        ));
+
+        // 20 Unicode chars (60 UTF-8 bytes) must be accepted.
+        let twenty_chars = "测".repeat(20);
+        assert!(is_valid_override_reason(&twenty_chars));
+        assert!(evaluate_budget_gate(
+            "OVERRIDDEN",
+            Some(20.0),
+            Some(&twenty_chars),
+            115_000,
+            95.0,
+            100_000,
+            100
+        ));
+
+        // Trimmed character count is what matters.
+        let padded = format!("  {}  ", "测".repeat(19));
+        assert!(!is_valid_override_reason(&padded));
+    }
+
+    #[test]
+    fn guest_asset_ticket_key_and_payload_roundtrip() {
+        let hash = "a".repeat(64);
+        assert_eq!(
+            guest_asset_ticket_key(&hash),
+            format!("{GUEST_ASSET_TICKET_PREFIX}{hash}")
+        );
+        let ticket = GuestAssetTicket {
+            link_id: Uuid::from_u128(1),
+            branch_id: Uuid::from_u128(2),
+        };
+        let json = serde_json::to_string(&ticket).expect("serialize ticket");
+        assert!(json.contains("\"link_id\""));
+        assert!(json.contains("\"branch_id\""));
+        let roundtrip: GuestAssetTicket = serde_json::from_str(&json).expect("deserialize ticket");
+        assert_eq!(roundtrip, ticket);
     }
 }

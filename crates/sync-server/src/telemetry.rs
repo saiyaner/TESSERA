@@ -25,17 +25,27 @@ pub fn init_json_tracing() {
         .try_init();
 }
 
+fn is_valid_nonzero_hex_id(value: &str, expected_len: usize) -> bool {
+    value.len() == expected_len
+        && value.bytes().all(|b| b.is_ascii_hexdigit())
+        && value.bytes().any(|b| b != b'0')
+}
+
 /// Parses a W3C `traceparent` header (`00-<32-hex-trace-id>-<16-hex-parent-id>-<2-hex-flags>`)
 /// or synthesizes a fresh 128-bit `trace_id` and 64-bit `span_id`.
+///
+/// Per W3C Trace Context, the version must be `00`, trace-id (32 hex chars) and
+/// parent-id (16 hex chars) must be valid non-all-zero lowercase/uppercase hex,
+/// and flags must be exactly 2 ASCII hex characters (`SA2-19`).
 pub fn extract_or_generate_trace_context(raw: Option<&str>) -> (String, String, String) {
     if let Some(val) = raw {
         let parts: Vec<&str> = val.trim().split('-').collect();
         if parts.len() == 4
             && parts[0] == "00"
-            && parts[1].len() == 32
-            && parts[2].len() == 16
-            && parts[1].bytes().all(|b| b.is_ascii_hexdigit())
-            && parts[2].bytes().all(|b| b.is_ascii_hexdigit())
+            && is_valid_nonzero_hex_id(parts[1], 32)
+            && is_valid_nonzero_hex_id(parts[2], 16)
+            && parts[3].len() == 2
+            && parts[3].bytes().all(|b| b.is_ascii_hexdigit())
         {
             let mut span_bytes = [0u8; 8];
             OsRng.fill_bytes(&mut span_bytes);
@@ -48,8 +58,18 @@ pub fn extract_or_generate_trace_context(raw: Option<&str>) -> (String, String, 
 
     let mut trace_bytes = [0u8; 16];
     let mut span_bytes = [0u8; 8];
-    OsRng.fill_bytes(&mut trace_bytes);
-    OsRng.fill_bytes(&mut span_bytes);
+    loop {
+        OsRng.fill_bytes(&mut trace_bytes);
+        if trace_bytes.iter().any(|&b| b != 0) {
+            break;
+        }
+    }
+    loop {
+        OsRng.fill_bytes(&mut span_bytes);
+        if span_bytes.iter().any(|&b| b != 0) {
+            break;
+        }
+    }
     let trace_id = hex::encode(trace_bytes);
     let span_id = hex::encode(span_bytes);
     let traceparent = format!("00-{trace_id}-{span_id}-01");
@@ -84,4 +104,47 @@ pub async fn traceparent_middleware(req: Request, next: Next) -> Response {
             .insert(HeaderName::from_static(TRACEPARENT_HEADER), hv);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_traceparent_is_preserved() {
+        let incoming = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+        let (trace_id, span_id, out) = extract_or_generate_trace_context(Some(incoming));
+        assert_eq!(trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+        assert_eq!(span_id.len(), 16);
+        assert!(out.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+        assert!(out.ends_with("-01"));
+    }
+
+    #[test]
+    fn invalid_flags_force_fresh_trace_context() {
+        for bad in [
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-1",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-001",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-zz",
+            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-",
+        ] {
+            let (trace_id, _span_id, out) = extract_or_generate_trace_context(Some(bad));
+            assert_ne!(
+                trace_id, "4bf92f3577b34da6a3ce929d0e0e4736",
+                "invalid traceparent {bad} must be rejected"
+            );
+            assert!(out.ends_with("-01"));
+        }
+    }
+
+    #[test]
+    fn all_zero_trace_or_parent_ids_are_rejected() {
+        let zero_trace = "00-00000000000000000000000000000000-00f067aa0ba902b7-01";
+        let (trace_id, _, _) = extract_or_generate_trace_context(Some(zero_trace));
+        assert_ne!(trace_id, "00000000000000000000000000000000");
+
+        let zero_parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01";
+        let (trace_id, _, _) = extract_or_generate_trace_context(Some(zero_parent));
+        assert_ne!(trace_id, "4bf92f3577b34da6a3ce929d0e0e4736");
+    }
 }

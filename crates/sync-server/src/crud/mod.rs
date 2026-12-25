@@ -5,6 +5,7 @@
 //! verified JWT claims so PostgreSQL `FORCE ROW LEVEL SECURITY` is enforced on
 //! every single SELECT and INSERT.
 
+use crate::auth::rbac::*;
 use crate::auth::AuthenticatedUser;
 use crate::db::begin_tenant_tx;
 use crate::error::AppError;
@@ -17,12 +18,44 @@ use serde::Deserialize;
 use shared_protocol::rest::{
     AnnotationSeverity, AnnotationStatus, BranchDto, BranchSnapshotResponse, BranchStatus,
     CreateAnnotationRequest, CreateBranchRequest, CreateOrganizationRequest, CreateSceneRequest,
-    CreateWorkspaceRequest, OrgStatus, OrgTier, OrganizationDto, ReviewStatus, SceneDto,
+    CreateWorkspaceRequest, OrgRole, OrgStatus, OrgTier, OrganizationDto, ReviewStatus, SceneDto,
     SetActiveAssetVersionRequest, SpatialAnnotationDto, TechnicalBudgetSpec,
-    UpdateAnnotationRequest, UpdateSceneRequest, Vec3, WorkspaceDto,
+    UpdateAnnotationRequest, UpdateSceneRequest, Vec3, WorkspaceDto, WorkspaceRole,
 };
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
+
+// Projection row aliases (avoid clippy::type_complexity on sqlx tuples).
+type OrgRow = (Uuid, String, String, String, String, i64, i64, DateTime<Utc>);
+type WorkspaceRow = (Uuid, Uuid, String, String, i32, i32, i32, i32, DateTime<Utc>);
+type SceneRow = (
+    Uuid,
+    Uuid,
+    Uuid,
+    String,
+    String,
+    Option<String>,
+    i32,
+    i32,
+    i32,
+    i32,
+    DateTime<Utc>,
+);
+type BranchRow = (
+    Uuid,
+    Uuid,
+    Uuid,
+    String,
+    bool,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    String,
+    String,
+    bool,
+    Option<DateTime<Utc>>,
+);
 
 /// Encodes an empty granular `SemanticScene`, inserts an `INITIAL` snapshot row into
 /// `crdt_snapshots`, and sets both `base_snapshot_id` and `head_snapshot_id` on the branch.
@@ -152,6 +185,42 @@ fn parse_annotation_status(s: &str) -> AnnotationStatus {
     }
 }
 
+/// Validates an organization slug: 1..=64 lowercase ASCII alphanumeric or hyphen.
+fn validate_org_slug(slug: &str) -> Result<(), AppError> {
+    if slug.is_empty()
+        || slug.len() > 64
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_ORGANIZATION",
+            message: "slug must be 1-64 lowercase alphanumeric or hyphen characters".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Rejects technical budgets outside the positive PostgreSQL `INTEGER` range.
+fn validate_budget_bounds(budget: &TechnicalBudgetSpec) -> Result<(), AppError> {
+    let max_allowed = i32::MAX as u32;
+    let fields = [
+        ("max_poly_budget", budget.max_poly_budget),
+        ("max_vram_mb", budget.max_vram_mb),
+        ("max_draw_calls", budget.max_draw_calls),
+        ("max_texture_res", budget.max_texture_res),
+    ];
+    for (field, value) in fields {
+        if value == 0 || value > max_allowed {
+            return Err(AppError::BadRequest {
+                code: "ERR_INVALID_BUDGET",
+                message: format!("{field} must be between 1 and {max_allowed}"),
+            });
+        }
+    }
+    Ok(())
+}
+
 // =============================================================================
 // 1. Organizations (`GET/POST /api/v1/organizations`)
 // =============================================================================
@@ -161,7 +230,7 @@ pub async fn list_organizations_handler(
     AuthenticatedUser(claims): AuthenticatedUser,
 ) -> Result<Json<Vec<OrganizationDto>>, AppError> {
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
-    let rows: Vec<(Uuid, String, String, String, String, i64, i64, DateTime<Utc>)> =
+    let rows: Vec<OrgRow> =
         sqlx::query_as(
             "SELECT id, name, slug, tier::text, status::text, storage_quota_bytes, storage_used_bytes, created_at
              FROM organizations
@@ -194,24 +263,28 @@ pub async fn create_organization_handler(
     AuthenticatedUser(claims): AuthenticatedUser,
     Json(req): Json<CreateOrganizationRequest>,
 ) -> Result<(StatusCode, Json<OrganizationDto>), AppError> {
-    if req.name.trim().len() < 2 || req.slug.trim().len() < 2 {
+    let name = req.name.trim();
+    let slug = req.slug.trim();
+    if name.len() < 2 {
         return Err(AppError::BadRequest {
             code: "ERR_INVALID_ORGANIZATION",
-            message: "organization name and slug must be at least 2 characters".into(),
+            message: "organization name must be at least 2 characters".into(),
         });
     }
+    validate_org_slug(slug)?;
 
     let org_id = Uuid::new_v4();
     let mut tx = begin_tenant_tx(&state.db, org_id, claims.sub).await?;
-    let row: (Uuid, String, String, String, String, i64, i64, DateTime<Utc>) = sqlx::query_as(
+    // Tier is server-controlled: newly self-created organizations always start on FREE.
+    let row: OrgRow = sqlx::query_as(
         "INSERT INTO organizations (id, name, slug, tier)
          VALUES ($1, $2, $3, $4::org_tier_enum)
          RETURNING id, name, slug, tier::text, status::text, storage_quota_bytes, storage_used_bytes, created_at",
     )
     .bind(org_id)
-    .bind(req.name.trim())
-    .bind(req.slug.trim().to_lowercase())
-    .bind(org_tier_sql(req.tier))
+    .bind(name)
+    .bind(slug)
+    .bind(org_tier_sql(OrgTier::Free))
     .fetch_one(&mut *tx)
     .await?;
 
@@ -250,7 +323,7 @@ pub async fn list_workspaces_handler(
     AuthenticatedUser(claims): AuthenticatedUser,
 ) -> Result<Json<Vec<WorkspaceDto>>, AppError> {
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
-    let rows: Vec<(Uuid, Uuid, String, String, i32, i32, i32, i32, DateTime<Utc>)> =
+    let rows: Vec<WorkspaceRow> =
         sqlx::query_as(
             "SELECT id, org_id, name, slug,
                     default_max_poly_budget, default_max_vram_mb,
@@ -290,15 +363,17 @@ pub async fn create_workspace_handler(
     AuthenticatedUser(claims): AuthenticatedUser,
     Json(req): Json<CreateWorkspaceRequest>,
 ) -> Result<(StatusCode, Json<WorkspaceDto>), AppError> {
+    require_org_role(&claims, &[OrgRole::OrgOwner, OrgRole::OrgAdmin])?;
     if req.name.trim().len() < 2 || req.slug.trim().len() < 2 {
         return Err(AppError::BadRequest {
             code: "ERR_INVALID_WORKSPACE",
             message: "workspace name and slug must be at least 2 characters".into(),
         });
     }
+    validate_budget_bounds(&req.default_budget)?;
 
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
-    let row: (Uuid, Uuid, String, String, i32, i32, i32, i32, DateTime<Utc>) = sqlx::query_as(
+    let row: WorkspaceRow = sqlx::query_as(
         "INSERT INTO workspaces (
             org_id, name, slug,
             default_max_poly_budget, default_max_vram_mb,
@@ -366,19 +441,7 @@ pub async fn list_scenes_handler(
     Query(q): Query<ListScenesQuery>,
 ) -> Result<Json<Vec<SceneDto>>, AppError> {
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
-    let rows: Vec<(
-        Uuid,
-        Uuid,
-        Uuid,
-        String,
-        String,
-        Option<String>,
-        i32,
-        i32,
-        i32,
-        i32,
-        DateTime<Utc>,
-    )> = sqlx::query_as(
+    let rows: Vec<SceneRow> = sqlx::query_as(
         "SELECT id, org_id, workspace_id, name, slug, description,
                 max_poly_budget, max_vram_mb, max_draw_calls, max_texture_res, created_at
          FROM scenes
@@ -429,21 +492,17 @@ pub async fn create_scene_handler(
             message: "scene name and slug must be at least 2 characters".into(),
         });
     }
+    validate_budget_bounds(&req.budget)?;
 
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
-    let row: (
-        Uuid,
-        Uuid,
-        Uuid,
-        String,
-        String,
-        Option<String>,
-        i32,
-        i32,
-        i32,
-        i32,
-        DateTime<Utc>,
-    ) = sqlx::query_as(
+    require_workspace_role(
+        &mut tx,
+        &claims,
+        req.workspace_id,
+        &[WorkspaceRole::Admin, WorkspaceRole::TechArtist],
+    )
+    .await?;
+    let row: SceneRow = sqlx::query_as(
         "INSERT INTO scenes (
             org_id, workspace_id, name, slug, description,
             max_poly_budget, max_vram_mb, max_draw_calls, max_texture_res, created_by
@@ -517,21 +576,13 @@ pub async fn update_scene_handler(
             });
         }
     }
+    if let Some(ref budget) = req.budget {
+        validate_budget_bounds(budget)?;
+    }
 
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
-    let row: Option<(
-        Uuid,
-        Uuid,
-        Uuid,
-        String,
-        String,
-        Option<String>,
-        i32,
-        i32,
-        i32,
-        i32,
-        DateTime<Utc>,
-    )> = sqlx::query_as(
+    require_scene_workspace_role(&mut tx, &claims, scene_id, &[WorkspaceRole::Admin]).await?;
+    let row: Option<SceneRow> = sqlx::query_as(
         "UPDATE scenes
          SET name            = COALESCE($3, name),
              description     = COALESCE($4, description),
@@ -581,6 +632,7 @@ pub async fn delete_scene_handler(
     Path(scene_id): Path<Uuid>,
 ) -> Result<StatusCode, AppError> {
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+    require_scene_workspace_role(&mut tx, &claims, scene_id, &[WorkspaceRole::Admin]).await?;
 
     let (locked_count,): (i64,) = sqlx::query_as(
         "SELECT COUNT(*) FROM scene_branches
@@ -647,21 +699,7 @@ async fn list_branches_inner(
     scene_id: Option<Uuid>,
 ) -> Result<Json<Vec<BranchDto>>, AppError> {
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
-    let rows: Vec<(
-        Uuid,
-        Uuid,
-        Uuid,
-        String,
-        bool,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        String,
-        String,
-        bool,
-        Option<DateTime<Utc>>,
-    )> = sqlx::query_as(
+    let rows: Vec<BranchRow> = sqlx::query_as(
         "SELECT id, org_id, scene_id, name, is_main, parent_branch_id,
                 base_snapshot_id, head_snapshot_id, active_asset_version_id,
                 status::text, review_status::text, is_release_locked, release_locked_at
@@ -765,21 +803,15 @@ async fn create_branch_inner(
         }
     }
 
-    let mut row: (
-        Uuid,
-        Uuid,
-        Uuid,
-        String,
-        bool,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        String,
-        String,
-        bool,
-        Option<DateTime<Utc>>,
-    ) = sqlx::query_as(
+    require_scene_workspace_role(
+        &mut tx,
+        claims,
+        scene_id,
+        &[WorkspaceRole::Admin, WorkspaceRole::TechArtist],
+    )
+    .await?;
+
+    let mut row: BranchRow = sqlx::query_as(
         "INSERT INTO scene_branches (
             org_id, scene_id, name, is_main, parent_branch_id,
             base_snapshot_id, head_snapshot_id, active_asset_version_id,
@@ -851,6 +883,17 @@ pub async fn set_branch_active_asset_handler(
     Json(req): Json<SetActiveAssetVersionRequest>,
 ) -> Result<Json<BranchDto>, AppError> {
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+    require_branch_workspace_role(
+        &mut tx,
+        &claims,
+        branch_id,
+        &[
+            WorkspaceRole::Admin,
+            WorkspaceRole::TechArtist,
+            WorkspaceRole::Reviewer,
+        ],
+    )
+    .await?;
     let branch: Option<(Uuid, bool)> = sqlx::query_as(
         "SELECT scene_id, is_release_locked
          FROM scene_branches
@@ -888,21 +931,7 @@ pub async fn set_branch_active_asset_handler(
         )));
     }
 
-    let row: (
-        Uuid,
-        Uuid,
-        Uuid,
-        String,
-        bool,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        String,
-        String,
-        bool,
-        Option<DateTime<Utc>>,
-    ) = sqlx::query_as(
+    let row: BranchRow = sqlx::query_as(
         "UPDATE scene_branches
          SET active_asset_version_id = $1,
              updated_at = NOW()
@@ -1077,6 +1106,17 @@ async fn create_annotation_inner(
     }
 
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+    require_branch_workspace_role(
+        &mut tx,
+        claims,
+        branch_id,
+        &[
+            WorkspaceRole::Admin,
+            WorkspaceRole::TechArtist,
+            WorkspaceRole::Reviewer,
+        ],
+    )
+    .await?;
     let branch: Option<(Uuid, bool)> = sqlx::query_as(
         "SELECT scene_id, is_release_locked
          FROM scene_branches
@@ -1188,11 +1228,20 @@ pub async fn update_annotation_handler(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let Some((_branch_id, is_locked)) = target else {
+    let Some((branch_id, is_locked)) = target else {
         return Err(AppError::NotFound(format!(
             "annotation {annotation_id} not found"
         )));
     };
+    // Severity/status changes can resolve BLOCKER annotations to bypass Gate 4,
+    // so only Workspace ADMIN or REVIEWER may mutate annotations.
+    require_branch_workspace_role(
+        &mut tx,
+        &claims,
+        branch_id,
+        &[WorkspaceRole::Admin, WorkspaceRole::Reviewer],
+    )
+    .await?;
     if is_locked {
         return Err(AppError::Conflict {
             code: "ERR_BRANCH_RELEASE_LOCKED",
@@ -1247,4 +1296,47 @@ pub async fn update_annotation_handler(
         guest_display_name: r.guest_display_name,
         created_at: r.created_at,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn org_slug_validation_enforces_lowercase_format_and_length() {
+        assert!(validate_org_slug("studio").is_ok());
+        assert!(validate_org_slug("studio-01").is_ok());
+        assert!(validate_org_slug("a").is_ok());
+        assert!(validate_org_slug(&"a".repeat(64)).is_ok());
+
+        assert!(validate_org_slug("").is_err());
+        assert!(validate_org_slug(&"a".repeat(65)).is_err());
+        assert!(validate_org_slug("Studio").is_err());
+        assert!(validate_org_slug("studio_01").is_err());
+        assert!(validate_org_slug("studio 01").is_err());
+    }
+
+    #[test]
+    fn budget_bounds_reject_zero_and_i32_overflow() {
+        let valid = TechnicalBudgetSpec {
+            max_poly_budget: 150_000,
+            max_vram_mb: 128,
+            max_draw_calls: 120,
+            max_texture_res: 2048,
+        };
+        assert!(validate_budget_bounds(&valid).is_ok());
+
+        for bad in [
+            TechnicalBudgetSpec { max_poly_budget: 0, ..valid.clone() },
+            TechnicalBudgetSpec { max_vram_mb: 0, ..valid.clone() },
+            TechnicalBudgetSpec { max_draw_calls: 0, ..valid.clone() },
+            TechnicalBudgetSpec { max_texture_res: 0, ..valid.clone() },
+            TechnicalBudgetSpec { max_poly_budget: u32::MAX, ..valid.clone() },
+            TechnicalBudgetSpec { max_texture_res: (i32::MAX as u32) + 1, ..valid },
+        ] {
+            let err = validate_budget_bounds(&bad).unwrap_err();
+            assert_eq!(err.code(), "ERR_INVALID_BUDGET");
+            assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        }
+    }
 }

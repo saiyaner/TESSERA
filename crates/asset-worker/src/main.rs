@@ -5,9 +5,11 @@ use asset_worker::reapers::{
 };
 use asset_worker::s3::WorkerS3Client;
 use asset_worker::worker::{
-    build_worker_pool, claim_next_job, execute_claimed_job, run_job_reaper_once,
-    JOB_REAPER_INTERVAL_SECONDS, WORKER_LEASE_SECONDS,
+    build_worker_pool, run_job_reaper_once, JOB_REAPER_INTERVAL_SECONDS,
 };
+// Wave 2 W2-D: job consumer loop will consume these primitives.
+#[allow(unused_imports)]
+use asset_worker::worker::{claim_next_job, execute_claimed_job, WORKER_LEASE_SECONDS};
 use std::time::Duration;
 use tokio::sync::watch;
 use tracing_subscriber::EnvFilter;
@@ -46,7 +48,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| "local-kms-ed25519".to_string());
 
     // Shared shutdown signal — spawned tasks check this to stop cleanly.
-    let (shutdown_tx, _shutdown_rx) = watch::channel(false);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     tracing::info!(worker_id = %worker_id, kms_key_id = %kms_key_id, "tessera-asset-worker booted");
 
@@ -140,29 +142,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    // Wait for SIGTERM or SIGINT
-    tokio::select! {
-        biased;
-        _ = async {
-            let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("failed to listen for SIGTERM");
-            sig.recv().await;
-            tracing::info!("received SIGTERM");
-            let _ = shutdown_tx.send(true);
-        } => {}
-        _ = async {
-            let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                .expect("failed to listen for SIGINT");
-            sig.recv().await;
-            tracing::info!("received SIGINT");
-            let _ = shutdown_tx.send(true);
-        } => {}
-    };
+    // Wait for SIGTERM/SIGINT on Unix or Ctrl+C on Windows/other platforms.
+    shutdown_signal().await;
+    let _ = shutdown_tx.send(true);
 
     tracing::info!("shutdown signal received, waiting for background tasks...");
-
-    // Abort signal handlers since we've already triggered shutdown
-    // Drop pool and s3 references to allow graceful exit
 
     // Join all background tasks — they'll complete their current iteration and exit
     jr_handle.await.ok();
@@ -172,4 +156,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     tracing::info!("all background tasks drained, exiting cleanly");
     Ok(())
+}
+
+/// Cross-platform shutdown signal: SIGTERM or SIGINT on Unix, Ctrl+C elsewhere.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut sigterm =
+            signal(SignalKind::terminate()).expect("failed to listen for SIGTERM");
+        let mut sigint =
+            signal(SignalKind::interrupt()).expect("failed to listen for SIGINT");
+        tokio::select! {
+            _ = sigterm.recv() => tracing::info!("received SIGTERM"),
+            _ = sigint.recv() => tracing::info!("received SIGINT"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        match tokio::signal::ctrl_c().await {
+            Ok(()) => tracing::info!("received Ctrl+C"),
+            Err(err) => tracing::error!(error = %err, "failed to listen for Ctrl+C"),
+        }
+    }
 }

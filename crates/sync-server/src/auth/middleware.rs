@@ -1,20 +1,17 @@
 //! Axum middleware extractors and HTTP utility functions for authentication.
 //!
 //! Provides `AuthenticatedUser` (Bearer token extractor), refresh cookie builders,
-//! Ed25519 key parsing, and org slug generation.
+//! cookie clearing helpers, Ed25519 key parsing, and org slug generation.
 
 use crate::error::AppError;
-use axum::extract::{FromRef, FromRequestParts, State};
+use axum::extract::{FromRef, FromRequestParts};
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
-use ed25519_dalek::pkcs8::{DecodePrivateKey, EncodePrivateKey};
+use axum_extra::extract::cookie::{Cookie, SameSite};
 use ed25519_dalek::SigningKey;
-use jsonwebtoken::{DecodingKey, EncodingKey};
 use shared_protocol::rest::OrgRole;
-use std::sync::Arc;
 
-use super::service::{AuthService, JwtClaims, parse_ed25519_private_key as _parse_ed25519_private_key};
+use super::service::{parse_ed25519_private_key as _parse_ed25519_private_key, AuthService, JwtClaims};
 
 // =============================================================================
 // AuthenticatedUser Extractor
@@ -82,6 +79,18 @@ pub fn build_refresh_cookie(token: String) -> Cookie<'static> {
     build_refresh_cookie_with_secure(token, cookie_secure_flag())
 }
 
+/// Builds a `Max-Age=0` removal cookie for the refresh token cookie.
+pub fn clear_refresh_cookie() -> Cookie<'static> {
+    let mut cookie = Cookie::build((super::service::REFRESH_COOKIE_NAME, ""))
+        .http_only(true)
+        .same_site(SameSite::Strict)
+        .path("/api/v1/auth")
+        .secure(cookie_secure_flag())
+        .build();
+    cookie.make_removal();
+    cookie
+}
+
 // =============================================================================
 // Public utilities used by handlers
 // =============================================================================
@@ -119,4 +128,3 @@ pub(super) fn parse_org_role(s: &str) -> OrgRole {
         _ => OrgRole::Member,
     }
 }
-

@@ -23,9 +23,8 @@ use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
-use shared_protocol::rest::{
-    IssueWsTicketRequest, IssueWsTicketResponse, LoginRequest, LoginResponse, MfaEnrollResponse,
-    MfaVerifyRequest, OrgRole, RefreshTokenResponse, RegisterRequest, SessionDto, UserProfileDto, UserStatus};
+use shared_protocol::rest::{OrgRole, SessionDto};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -45,29 +44,130 @@ pub const REFRESH_COOKIE_NAME: &str = "tessera_refresh_token";
 /// Password reset token TTL = 15 minutes (900 seconds).
 pub const PASSWORD_RESET_TOKEN_TTL_SECS: u64 = 900;
 
+/// Maximum accepted email byte length (RFC 5321 path limit).
+pub const MAX_EMAIL_LENGTH: usize = 254;
+/// Maximum accepted password byte length before Argon2id hashing.
+pub const MAX_PASSWORD_BYTES: usize = 256;
+
 /// Minimum password length for registration (upgraded to 8 per OWASP).
 pub(super) const MIN_PASSWORD_LENGTH_REGISTRATION: usize = 8;
 /// Minimum password length for password reset.
 pub(super) const MIN_PASSWORD_LENGTH_RESET: usize = 8;
 
+/// How long a consumed refresh token is retained for reuse detection.
+const CONSUMED_REFRESH_RETENTION_SECS: u64 = 300;
+
+/// Pre-computed valid Argon2id PHC hash used to equalize login timing when an
+/// email does not exist (prevents account-enumeration via Argon2id timing delta).
+/// The plaintext is a fixed non-secret string and is never used for any account.
+pub(super) const DUMMY_ARGON2ID_PHC_HASH: &str =
+    "$argon2id$v=19$m=65536,t=3,p=4$qJC5fEdR6mZtKoMgmh8yhQ$YXZVEEvg5Atg+HjdPYqgGYsXRaopdjXiF2q1n05jzv0";
+
 // =============================================================================
-// Environment Helpers
+// Environment & Input Validation Helpers
 // =============================================================================
 
-/// Returns `true` when running in a production environment (`TESSERA_ENV`, `APP_ENV`, or `RUST_ENV`).
-pub fn is_production_env() -> bool {
-    for var in ["TESSERA_ENV", "APP_ENV", "RUST_ENV"] {
-        if let Ok(val) = std::env::var(var) {
-            let norm = val.trim().to_ascii_lowercase();
-            if norm == "production" || norm == "prod" {
-                return true;
-            }
+/// Pure resolver for production-mode detection.
+///
+/// - Any of `TESSERA_ENV` / `APP_ENV` / `RUST_ENV` equal to `production`/`prod`
+///   forces production mode.
+/// - An explicit `development`/`dev`/`test`/`testing`/`local` value opts out of
+///   production mode.
+/// - In release builds (`is_release_build == true`), an unset/unknown
+///   environment fails closed into production mode unless
+///   `ALLOW_DEV_AUTH_KEYS=true` is explicitly set.
+pub fn resolve_production_env(
+    is_release_build: bool,
+    tessera_env: Option<&str>,
+    app_env: Option<&str>,
+    rust_env: Option<&str>,
+    allow_dev_auth_keys: Option<&str>,
+) -> bool {
+    let values = [tessera_env, app_env, rust_env];
+    for val in values.iter().flatten() {
+        let norm = val.trim().to_ascii_lowercase();
+        if norm == "production" || norm == "prod" {
+            return true;
         }
     }
-    false
+
+    let explicit_non_prod = values.iter().flatten().any(|val| {
+        matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "development" | "dev" | "test" | "testing" | "local"
+        )
+    });
+    if explicit_non_prod {
+        return false;
+    }
+
+    if !is_release_build {
+        return false;
+    }
+
+    let allow_dev = allow_dev_auth_keys
+        .map(|val| val.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+    !allow_dev
 }
 
-/// Resolves persistent Ed25519 JWT and AES-256-GCM TOTP keys.
+/// Returns `true` when running in a production environment (`TESSERA_ENV`, `APP_ENV`, or `RUST_ENV`).
+///
+/// Release builds fail closed: unset/unknown environment variables are treated
+/// as production unless `ALLOW_DEV_AUTH_KEYS=true` is explicitly configured.
+pub fn is_production_env() -> bool {
+    let tessera_env = std::env::var("TESSERA_ENV").ok();
+    let app_env = std::env::var("APP_ENV").ok();
+    let rust_env = std::env::var("RUST_ENV").ok();
+    let allow_dev = std::env::var("ALLOW_DEV_AUTH_KEYS").ok();
+    resolve_production_env(
+        !cfg!(debug_assertions),
+        tessera_env.as_deref(),
+        app_env.as_deref(),
+        rust_env.as_deref(),
+        allow_dev.as_deref(),
+    )
+}
+
+/// Trims and lowercases an email address for canonical lookup / rate limiting.
+pub fn canonicalize_email(raw: &str) -> String {
+    raw.trim().to_lowercase()
+}
+
+/// Validates email presence, format and length (≤ 254 bytes).
+pub fn validate_email(email: &str) -> Result<(), AppError> {
+    if email.is_empty() || email.len() > MAX_EMAIL_LENGTH || !email.contains('@') {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_EMAIL",
+            message: format!("valid email address is required (max {MAX_EMAIL_LENGTH} characters)"),
+        });
+    }
+    Ok(())
+}
+
+/// Rejects passwords larger than [`MAX_PASSWORD_BYTES`] bytes before Argon2id runs.
+pub fn validate_password_max_length(password: &str) -> Result<(), AppError> {
+    if password.len() > MAX_PASSWORD_BYTES {
+        return Err(AppError::BadRequest {
+            code: "ERR_PASSWORD_TOO_LONG",
+            message: format!("password must not exceed {MAX_PASSWORD_BYTES} bytes"),
+        });
+    }
+    Ok(())
+}
+
+/// Enforces minimum and maximum password bounds before Argon2id hashing.
+pub fn validate_password_policy(password: &str, min_length: usize) -> Result<(), AppError> {
+    if password.len() < min_length {
+        return Err(AppError::BadRequest {
+            code: "ERR_WEAK_PASSWORD",
+            message: format!("password must be at least {min_length} characters"),
+        });
+    }
+    validate_password_max_length(password)
+}
+
+/// Loads persistent Ed25519 and AES-256-GCM auth keys.
 ///
 /// Fails fast when missing/empty in production (`is_prod = true`), and derives
 /// deterministic dev keys when omitted in local development.
@@ -147,6 +247,53 @@ pub(super) fn parse_ed25519_private_key(raw: &str) -> Result<SigningKey, AppErro
     Ok(SigningKey::from_bytes(&arr))
 }
 
+/// Constant-time byte slice comparison (no early exit on mismatch).
+pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Computes the matching TOTP time-step for `code` at `unix_secs` with ±1 step
+/// clock-skew tolerance, using constant-time comparisons.
+///
+/// Returns `None` when `code` is malformed or does not match.
+pub fn totp_step_for_code(secret: &[u8], code: &str, unix_secs: u64) -> Option<i64> {
+    let trimmed = code.trim();
+    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    let current_step = (unix_secs / 30) as i64;
+    let mut matched = None;
+    for delta in [-1i64, 0, 1] {
+        let Some(step) = current_step.checked_add(delta) else {
+            continue;
+        };
+        if step < 0 {
+            continue;
+        }
+        let expected = AuthService::compute_totp_code(secret, (step as u64) * 30);
+        if constant_time_eq(expected.as_bytes(), trimmed.as_bytes()) {
+            matched = Some(step);
+        }
+    }
+    matched
+}
+
+/// Result of verifying and consuming a TOTP code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TotpCheckResult {
+    Valid { step: i64 },
+    InvalidCode,
+    Replayed,
+}
+
 /// Verified JWT claims extracted from EdDSA access tokens.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JwtClaims {
@@ -171,6 +318,21 @@ pub struct WsTicketPayload {
     pub display_name: String,
 }
 
+/// Redis record backing a rotating refresh token (family + absolute expiry).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct RefreshSessionRecord {
+    family_id: String,
+    user_id: Uuid,
+    org_id: Uuid,
+    abs_expires_at: i64,
+    consumed: bool,
+    claims: JwtClaims,
+}
+
+fn hash_refresh_token(token: &str) -> String {
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
 // =============================================================================
 // AuthService
 // =============================================================================
@@ -181,7 +343,7 @@ pub struct AuthService {
     pub(super) encoding_key: Arc<EncodingKey>,
     pub(super) decoding_key: Arc<DecodingKey>,
     pub(super) totp_aes_key: [u8; 32],
-    pub(super) redis: ConnectionManager,
+    pub(crate) redis: ConnectionManager,
 }
 
 impl AuthService {
@@ -247,6 +409,7 @@ impl AuthService {
     }
 
     /// Signs a 15-minute EdDSA (Ed25519) access JWT.
+    #[allow(clippy::too_many_arguments)]
     pub fn issue_access_token(
         &self,
         user_id: Uuid,
@@ -348,25 +511,62 @@ impl AuthService {
         format!("{:06}", bin_code % 1_000_000)
     }
 
-    /// Verifies a 6-digit TOTP code with ±1 time-step (30s) clock-skew tolerance.
+    /// Verifies a 6-digit TOTP code with ±1 time-step (30s) constant-time comparison.
     pub fn verify_totp_code(&self, encrypted_secret: &[u8], code: &str) -> Result<bool, AppError> {
+        Ok(self.verify_totp_code_step(encrypted_secret, code)?.is_some())
+    }
+
+    /// Verifies a 6-digit TOTP code and returns the matched 30-second time-step.
+    ///
+    /// Uses constant-time byte comparison and accepts ±1 time-step clock skew.
+    pub fn verify_totp_code_step(
+        &self,
+        encrypted_secret: &[u8],
+        code: &str,
+    ) -> Result<Option<i64>, AppError> {
         let trimmed = code.trim();
         if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            return Ok(false);
+            return Ok(None);
         }
         let secret = self.decrypt_totp_secret(encrypted_secret)?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
+        Ok(totp_step_for_code(&secret, trimmed, now))
+    }
 
-        for delta in [-30i64, 0, 30] {
-            let ts = (now as i64 + delta).max(0) as u64;
-            if Self::compute_totp_code(&secret, ts) == trimmed {
-                return Ok(true);
-            }
+    /// Verifies and atomically consumes a TOTP code inside the caller's tenant
+    /// transaction. Replays of the same time-step return [`TotpCheckResult::Replayed`].
+    pub async fn verify_and_consume_totp_in_tx(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        user_id: Uuid,
+        encrypted_secret: &[u8],
+        code: &str,
+    ) -> Result<TotpCheckResult, AppError> {
+        let Some(step) = self.verify_totp_code_step(encrypted_secret, code)? else {
+            return Ok(TotpCheckResult::InvalidCode);
+        };
+
+        let consumed: Option<bool> =
+            sqlx::query_scalar("SELECT fn_auth_consume_totp_step($1, $2)")
+                .bind(user_id)
+                .bind(step)
+                .fetch_one(&mut **tx)
+                .await?;
+
+        if consumed == Some(true) {
+            Ok(TotpCheckResult::Valid { step })
+        } else {
+            Ok(TotpCheckResult::Replayed)
         }
-        Ok(false)
+    }
+
+    /// Hashes a rate-limit bucket key with SHA-256 for bounded-length Redis keys.
+    pub(crate) fn rate_limit_redis_key(bucket_key: &str) -> String {
+        let digest = Sha256::digest(bucket_key.as_bytes());
+        format!("tessera:rl:{}", hex::encode(digest))
     }
 
     /// Redis Token Bucket rate limiter using an atomic Lua script.
@@ -411,8 +611,9 @@ impl AuthService {
 
         let now_ms = Utc::now().timestamp_millis();
         let mut conn = self.redis.clone();
+        let redis_key = Self::rate_limit_redis_key(bucket_key);
         let allowed: i32 = script
-            .key(format!("tessera:rl:{bucket_key}"))
+            .key(redis_key)
             .arg(capacity)
             .arg(refill_per_sec)
             .arg(now_ms)
@@ -420,142 +621,309 @@ impl AuthService {
             .await?;
 
         if allowed == 0 {
-            return Err(AppError::TooManyRequests(format!(
-                "rate limit exceeded for bucket '{bucket_key}'"
-            )));
+            return Err(AppError::TooManyRequests(
+                "rate limit exceeded; please retry later".into(),
+            ));
         }
         Ok(())
     }
 
-    /// Issues a 256-bit rotating refresh token stored hashed (`SHA-256`) in Redis.
+    /// Issues a 256-bit rotating refresh token stored hashed (`SHA-256`) in Redis,
+    /// indexed under a new token family and the user's active session set.
     pub async fn issue_refresh_token(
         &self,
         claims_payload: &JwtClaims,
     ) -> Result<String, AppError> {
+        let family_id = Uuid::new_v4().to_string();
+        let now = Utc::now().timestamp();
+        let abs_expires_at = now + REFRESH_TOKEN_TTL_SECS as i64;
+        self.issue_refresh_record(claims_payload, &family_id, abs_expires_at)
+            .await
+    }
+
+    async fn issue_refresh_record(
+        &self,
+        claims_payload: &JwtClaims,
+        family_id: &str,
+        abs_expires_at: i64,
+    ) -> Result<String, AppError> {
+        let now = Utc::now().timestamp();
+        let ttl = abs_expires_at - now;
+        if ttl <= 0 {
+            return Err(AppError::Unauthorized(
+                "refresh session has reached its absolute expiry".into(),
+            ));
+        }
+
         let mut raw = [0u8; 32];
         OsRng.fill_bytes(&mut raw);
         let token = hex::encode(raw);
-        let hash = hex::encode(Sha256::digest(token.as_bytes()));
-        let key = format!("tessera:refresh:{hash}");
-        let serialized = serde_json::to_string(claims_payload)
+        let hash = hash_refresh_token(&token);
+
+        let record = RefreshSessionRecord {
+            family_id: family_id.to_string(),
+            user_id: claims_payload.sub,
+            org_id: claims_payload.org_id,
+            abs_expires_at,
+            consumed: false,
+            claims: claims_payload.clone(),
+        };
+        let serialized = serde_json::to_string(&record)
             .map_err(|e| AppError::Internal(format!("serialize refresh session: {e}")))?;
+
+        let token_key = format!("tessera:refresh:{hash}");
+        let user_sessions_key = format!("tessera:sessions:{}", claims_payload.sub);
+        let family_key = format!("tessera:family:{family_id}");
 
         let mut conn = self.redis.clone();
         let _: () = conn
-            .set_ex(&key, serialized, REFRESH_TOKEN_TTL_SECS)
+            .set_ex(&token_key, serialized, ttl as u64)
             .await?;
+        let _: i64 = conn.sadd(&user_sessions_key, &hash).await?;
+        let _: i64 = conn
+            .expire(&user_sessions_key, REFRESH_TOKEN_TTL_SECS as i64)
+            .await?;
+        let _: i64 = conn.sadd(&family_key, &hash).await?;
+        let _: i64 = conn.expire(&family_key, ttl).await?;
         Ok(token)
     }
 
-    /// Atomically rotates a refresh token via `GETDEL` (replay detection).
+    /// Atomically rotates a refresh token, tracking family lineage for reuse
+    /// detection and enforcing the family's absolute expiry.
+    ///
+    /// Reusing a previously consumed token revokes the entire token family.
     pub async fn rotate_refresh_token(
         &self,
         old_token: &str,
     ) -> Result<(String, JwtClaims), AppError> {
-        let hash = hex::encode(Sha256::digest(old_token.as_bytes()));
-        let key = format!("tessera:refresh:{hash}");
+        let old_hash = hash_refresh_token(old_token);
+        let old_key = format!("tessera:refresh:{old_hash}");
         let mut conn = self.redis.clone();
 
-        let existing: Option<String> = redis::cmd("GETDEL")
-            .arg(&key)
-            .query_async(&mut conn)
+        // Atomically mark an unconsumed token as consumed while retaining a short
+        // tombstone for reuse detection. Returns:
+        //   1 = claimed now, 0 = already consumed (reuse!), -1 = missing/invalid.
+        let script = redis::Script::new(
+            r#"
+            local cur = redis.call('GET', KEYS[1])
+            if not cur then return {-1, ''} end
+            local ok, obj = pcall(cjson.decode, cur)
+            if not ok then return {-1, ''} end
+            if obj.consumed then return {0, cur} end
+            obj.consumed = true
+            local ttl = redis.call('PTTL', KEYS[1])
+            if ttl < 1 then ttl = 1 end
+            local retention_ms = tonumber(ARGV[1])
+            if ttl > retention_ms then ttl = retention_ms end
+            redis.call('SET', KEYS[1], cjson.encode(obj), 'PX', ttl)
+            return {1, cur}
+            "#,
+        );
+        let retention_ms = (CONSUMED_REFRESH_RETENTION_SECS * 1000) as i64;
+        let (status, raw_json): (i64, String) = script
+            .key(&old_key)
+            .arg(retention_ms)
+            .invoke_async(&mut conn)
             .await?;
 
-        let raw_json = existing
-            .ok_or_else(|| AppError::Unauthorized("refresh token invalid or already rotated".into()))?;
-        let claims: JwtClaims = serde_json::from_str(&raw_json)
+        let now = Utc::now().timestamp();
+        match status {
+            1 => {}
+            0 => {
+                if let Ok(record) = serde_json::from_str::<RefreshSessionRecord>(&raw_json) {
+                    tracing::warn!(
+                        user_id = %record.user_id,
+                        "refresh token reuse detected; revoking token family"
+                    );
+                    let _ = self
+                        .revoke_family(&mut conn, &record.family_id, record.user_id)
+                        .await;
+                    let user_key = format!("tessera:sessions:{}", record.user_id);
+                    let _: i64 = conn.srem(&user_key, &old_hash).await.unwrap_or(0);
+                }
+                return Err(AppError::Unauthorized(
+                    "refresh token reuse detected; session revoked".into(),
+                ));
+            }
+            _ => {
+                return Err(AppError::Unauthorized(
+                    "refresh token invalid or expired".into(),
+                ));
+            }
+        }
+
+        let record: RefreshSessionRecord = serde_json::from_str(&raw_json)
             .map_err(|e| AppError::Internal(format!("deserialize refresh session: {e}")))?;
 
-        // Track this token hash under the user's session index for enumeration/revocation.
-        let user_key = format!("tessera:sessions:{}", claims.sub);
-        let _ = redis::AsyncCommands::sadd::<_, _, i64>(&mut conn, &user_key, &hash).await;
-
-        let new_token = self.issue_refresh_token(&claims).await?;
-        Ok((new_token, claims))
-    }
-    
-    /// List all active sessions (refresh tokens) for a given user_id.
-    /// Returns Vec of session info (sub, org_role, iat, exp) stored in Redis.
-    pub async fn list_user_sessions(&self, user_id: Uuid) -> Result<Vec<SessionDto>, AppError> {
-        let user_key = format!("tessera:sessions:{}", user_id);
-        let mut conn = self.redis.clone();
-        
-        // Get all token hashes indexed under this user
-        let hashes: Vec<String> = redis::AsyncCommands::smembers(&mut conn, &user_key).await?;
-        
-        if hashes.is_empty() {
-            return Ok(Vec::new());
+        if record.abs_expires_at <= now {
+            let _: i64 = conn.del(&old_key).await.unwrap_or(0);
+            let user_key = format!("tessera:sessions:{}", record.user_id);
+            let _: i64 = conn.srem(&user_key, &old_hash).await.unwrap_or(0);
+            return Err(AppError::Unauthorized("refresh session expired".into()));
         }
-        
-        let mut sessions = Vec::new();
-        for hash in hashes {
+
+        // Remove the rotated token from the user's active session index.
+        let user_key = format!("tessera:sessions:{}", record.user_id);
+        let _: i64 = conn.srem(&user_key, &old_hash).await?;
+
+        let new_token = self
+            .issue_refresh_record(&record.claims, &record.family_id, record.abs_expires_at)
+            .await?;
+        Ok((new_token, record.claims))
+    }
+
+    /// Deletes every token in a refresh family and removes its hashes from the
+    /// user's active session index.
+    async fn revoke_family(
+        &self,
+        conn: &mut ConnectionManager,
+        family_id: &str,
+        user_id: Uuid,
+    ) -> Result<(), AppError> {
+        let family_key = format!("tessera:family:{family_id}");
+        let user_key = format!("tessera:sessions:{user_id}");
+        let hashes: Vec<String> = conn.smembers(&family_key).await?;
+        for hash in &hashes {
             let token_key = format!("tessera:refresh:{hash}");
-            let raw: Option<String> = redis::cmd("GET")
-                .arg(&token_key)
-                .query_async(&mut conn)
-                .await?;
-            
-            if let Some(json_str) = raw {
-                match serde_json::from_str::<JwtClaims>(&json_str) {
-                    Ok(claims) => {
-                        sessions.push(SessionDto {
-                            session_id: claims.session_id,
-                            user_id: claims.sub,
-                            org_id: claims.org_id,
-                            org_role: claims.org_role,
-                            issued_at: chrono::DateTime::from_timestamp(claims.iat as i64, 0).unwrap_or_default(),
-                            expires_at: chrono::DateTime::from_timestamp(claims.exp as i64, 0).unwrap_or_default(),
-                            mfa_verified: claims.mfa_verified,
-                        });
-                    }
-                    Err(e) => tracing::warn!(%e, hash = %hash, "failed to deserialize session JWT claims"),
+            let _: i64 = conn.del(&token_key).await?;
+            let _: i64 = conn.srem(&user_key, hash).await?;
+        }
+        let _: i64 = conn.del(&family_key).await?;
+        Ok(())
+    }
+
+    /// Revokes a single refresh token supplied in plaintext (e.g. logout cookie)
+    /// along with its entire token family.
+    pub async fn revoke_refresh_token(&self, raw_token: &str) -> Result<(), AppError> {
+        let trimmed = raw_token.trim();
+        if trimmed.is_empty() {
+            return Ok(());
+        }
+        let hash = hash_refresh_token(trimmed);
+        let key = format!("tessera:refresh:{hash}");
+        let mut conn = self.redis.clone();
+        let raw: Option<String> = conn.get(&key).await?;
+        if let Some(json) = raw {
+            match serde_json::from_str::<RefreshSessionRecord>(&json) {
+                Ok(record) => {
+                    self.revoke_family(&mut conn, &record.family_id, record.user_id)
+                        .await?;
+                }
+                Err(_) => {
+                    let _: i64 = conn.del(&key).await?;
                 }
             }
         }
-        
+        Ok(())
+    }
+
+    /// List all active sessions (refresh tokens) for a given user_id.
+    /// Returns Vec of session info (sub, org_role, iat, exp) stored in Redis.
+    pub async fn list_user_sessions(&self, user_id: Uuid) -> Result<Vec<SessionDto>, AppError> {
+        let user_key = format!("tessera:sessions:{user_id}");
+        let mut conn = self.redis.clone();
+
+        let hashes: Vec<String> = conn.smembers(&user_key).await?;
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let now = Utc::now().timestamp();
+        let mut sessions = Vec::new();
+        for hash in hashes {
+            let token_key = format!("tessera:refresh:{hash}");
+            let raw: Option<String> = conn.get(&token_key).await?;
+            let Some(json_str) = raw else {
+                let _: i64 = conn.srem(&user_key, &hash).await.unwrap_or(0);
+                continue;
+            };
+
+            match serde_json::from_str::<RefreshSessionRecord>(&json_str) {
+                Ok(record) => {
+                    if record.consumed || record.abs_expires_at <= now {
+                        let _: i64 = conn.srem(&user_key, &hash).await.unwrap_or(0);
+                        continue;
+                    }
+                    sessions.push(SessionDto {
+                        session_id: record.claims.session_id,
+                        user_id: record.claims.sub,
+                        org_id: record.claims.org_id,
+                        org_role: record.claims.org_role,
+                        issued_at: chrono::DateTime::from_timestamp(
+                            record.claims.iat as i64,
+                            0,
+                        )
+                        .unwrap_or_default(),
+                        expires_at: chrono::DateTime::from_timestamp(record.abs_expires_at, 0)
+                            .unwrap_or_default(),
+                        mfa_verified: record.claims.mfa_verified,
+                    });
+                }
+                Err(e) => tracing::warn!(%e, "failed to deserialize session record"),
+            }
+        }
+
         Ok(sessions)
     }
-    
+
     /// Revoke all sessions (refresh tokens) for a user. Called on logout / password change.
     pub async fn revoke_all_sessions(&self, user_id: Uuid) -> Result<usize, AppError> {
-        let user_key = format!("tessera:sessions:{}", user_id);
+        let user_key = format!("tessera:sessions:{user_id}");
         let mut conn = self.redis.clone();
-        
-        // Get all token hashes
-        let hashes: Vec<String> = redis::AsyncCommands::smembers(&mut conn, &user_key).await?;
-        
+
+        let hashes: Vec<String> = conn.smembers(&user_key).await?;
         let revoked = hashes.len();
-        // Delete each refresh token
+        let mut family_ids: HashSet<String> = HashSet::new();
+
         for hash in &hashes {
             let key = format!("tessera:refresh:{hash}");
-            let _: () = conn.del(&key).await.unwrap_or(());
+            let raw: Option<String> = conn.get(&key).await?;
+            let _: i64 = conn.del(&key).await.unwrap_or(0);
+            if let Some(json) = raw {
+                if let Ok(record) = serde_json::from_str::<RefreshSessionRecord>(&json) {
+                    family_ids.insert(record.family_id);
+                }
+            }
         }
-        
-        // Clear the session index
-        let _: () = conn.del(&user_key).await?;
-        
+
+        // Delete any consumed tombstones still tracked under each family.
+        for family_id in family_ids {
+            let family_key = format!("tessera:family:{family_id}");
+            let members: Vec<String> = conn.smembers(&family_key).await?;
+            for hash in members {
+                let key = format!("tessera:refresh:{hash}");
+                let _: i64 = conn.del(&key).await.unwrap_or(0);
+            }
+            let _: i64 = conn.del(&family_key).await.unwrap_or(0);
+        }
+
+        let _: i64 = conn.del(&user_key).await?;
+
         tracing::info!(%user_id, revoked_count = revoked, "revoked all sessions");
         Ok(revoked)
     }
-    
+
     /// Revoke a single session by user_id and token hash (alias for revoke_session_by_hash).
     pub async fn revoke_session(&self, user_id: Uuid, token_hash: String) -> Result<(), AppError> {
         self.revoke_session_by_hash(user_id, token_hash).await
     }
-    
+
     /// Revoke a specific refresh token by its SHA-256 hex hash.
-    pub async fn revoke_session_by_hash(&self, user_id: Uuid, token_hash: String) -> Result<(), AppError> {
+    pub async fn revoke_session_by_hash(
+        &self,
+        user_id: Uuid,
+        token_hash: String,
+    ) -> Result<(), AppError> {
         let key = format!("tessera:refresh:{token_hash}");
         let mut conn = self.redis.clone();
-        
-        // Atomic delete from both places
-        let _: () = conn.del(&key).await?;
-        let user_key = format!("tessera:sessions:{}", user_id);
-        let _: () = conn.srem(&user_key, &token_hash).await?;
-        
+
+        let _: i64 = conn.del(&key).await?;
+        let user_key = format!("tessera:sessions:{user_id}");
+        let _: i64 = conn.srem(&user_key, &token_hash).await?;
+
         Ok(())
     }
-    
+
     /// Issues a single-use 30-second WebSocket upgrade ticket stored in Redis.
     pub async fn issue_ws_ticket(&self, payload: &WsTicketPayload) -> Result<String, AppError> {
         let mut raw = [0u8; 32];
@@ -579,8 +947,11 @@ impl AuthService {
             .query_async(&mut conn)
             .await?;
 
-        let json = raw
-            .ok_or_else(|| AppError::Unauthorized("WebSocket ticket expired, unknown, or already consumed".into()))?;
+        let json = raw.ok_or_else(|| {
+            AppError::Unauthorized(
+                "WebSocket ticket expired, unknown, or already consumed".into(),
+            )
+        })?;
         serde_json::from_str(&json)
             .map_err(|e| AppError::Internal(format!("deserialize ws ticket: {e}")))
     }

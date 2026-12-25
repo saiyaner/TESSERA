@@ -2,23 +2,28 @@
 
 use axum::body::Body;
 use axum::extract::FromRef;
-use axum::http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
-use axum::http::{HeaderName, HeaderValue, Method, Request};
+use axum::http::header::{ACCEPT, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, PRAGMA};
+use axum::http::{HeaderName, HeaderValue, Method, Request, StatusCode};
 use axum::middleware;
 use axum::middleware::Next;
-use axum::response::Response as AxumResponse;
+use axum::response::{IntoResponse, Response as AxumResponse};
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
+use shared_protocol::rest::ApiErrorResponse;
 use sqlx::PgPool;
+use std::time::Duration;
 use tower_http::cors::CorsLayer;
 use tower_http::trace::TraceLayer;
+use uuid::Uuid;
+
+use crate::auth::is_production_env;
 
 // =============================================================================
 // Security Headers Middleware (SEC-06 fix)
 // =============================================================================
 
 /// OWASP-recommended security headers applied to every API response.
-const SECURITY_HEADERS: [(&str, &str); 6] = [
+const SECURITY_HEADERS: [(&str, &str); 5] = [
     // Prevent clickjacking — never allow iframe embedding
     ("X-Frame-Options", "DENY"),
     // Prevent MIME-type sniffing
@@ -32,18 +37,23 @@ const SECURITY_HEADERS: [(&str, &str); 6] = [
         "Content-Security-Policy",
         "default-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
     ),
-    // HTTPS upgrade for mixed-content safety
-    (
-        "Strict-Transport-Security",
-        "max-age=31536000; includeSubDomains",
-    ),
 ];
 
 /// Axum middleware that injects security headers into every response.
+///
+/// `Strict-Transport-Security` is only emitted in production (`SA2-22`) so local
+/// HTTP development is not pinned to HTTPS by the browser. Token/secret-bearing
+/// auth and guest-review responses carry `Cache-Control: no-store` + `Pragma: no-cache`.
 async fn security_headers_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Result<AxumResponse, AxumResponse> {
+    let path = req.uri().path();
+    let no_store = path == "/api/v1/auth"
+        || path.starts_with("/api/v1/auth/")
+        || path == "/api/v1/guest-reviews"
+        || path.starts_with("/api/v1/guest-reviews/");
+
     let mut response = next.run(req).await;
     for (name, value) in &SECURITY_HEADERS {
         response
@@ -53,7 +63,42 @@ async fn security_headers_middleware(
                 HeaderValue::from_static(value),
             );
     }
+    if is_production_env() {
+        response.headers_mut().insert(
+            HeaderName::from_static("strict-transport-security"),
+            HeaderValue::from_static("max-age=31536000; includeSubDomains"),
+        );
+    }
+    if no_store {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        response
+            .headers_mut()
+            .insert(PRAGMA, HeaderValue::from_static("no-cache"));
+    }
     Ok(response)
+}
+
+/// Sane upper bound for a single HTTP request (excluding long-lived WebSocket
+/// streams, whose upgrade response completes immediately).
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Axum middleware enforcing a request timeout (`AUDIT-P2-10`).
+async fn request_timeout_middleware(req: Request<Body>, next: Next) -> AxumResponse {
+    match tokio::time::timeout(REQUEST_TIMEOUT, next.run(req)).await {
+        Ok(response) => response,
+        Err(_) => {
+            let request_id = Uuid::new_v4();
+            tracing::warn!(%request_id, "request timed out");
+            let body = ApiErrorResponse {
+                code: "ERR_REQUEST_TIMEOUT".to_string(),
+                message: "request timed out".to_string(),
+                request_id: Some(request_id),
+            };
+            (StatusCode::REQUEST_TIMEOUT, Json(body)).into_response()
+        }
+    }
 }
 
 pub mod auth;
@@ -94,18 +139,86 @@ async fn healthz() -> Json<serde_json::Value> {
     }))
 }
 
+fn is_localhost_origin(lowercase_origin: &str) -> bool {
+    lowercase_origin.starts_with("http://localhost")
+        || lowercase_origin.starts_with("https://localhost")
+        || lowercase_origin.starts_with("http://127.0.0.1")
+        || lowercase_origin.starts_with("https://127.0.0.1")
+        || lowercase_origin.starts_with("http://[::1]")
+        || lowercase_origin.starts_with("https://[::1]")
+}
+
+/// Parses `CORS_ALLOWED_ORIGINS` into a strict allowlist.
+///
+/// In production the variable MUST be explicitly set, non-empty, contain only
+/// valid `HeaderValue` origins, and must not be `*` or localhost defaults.
+/// Invalid origins are rejected explicitly (never silently dropped).
+fn parse_cors_origins(is_prod: bool, raw: Option<&str>) -> Result<Vec<HeaderValue>, String> {
+    let raw = raw.map(str::trim).filter(|s| !s.is_empty());
+    let raw = match raw {
+        Some(value) => value.to_string(),
+        None if is_prod => {
+            return Err(
+                "CORS_ALLOWED_ORIGINS must be explicitly set to a non-empty comma-separated allowlist in production"
+                    .to_string(),
+            );
+        }
+        None => "http://localhost:5173,http://127.0.0.1:5173".to_string(),
+    };
+
+    let mut origins = Vec::new();
+    for part in raw.split(',').map(str::trim) {
+        if part.is_empty() {
+            continue;
+        }
+        if part == "*" {
+            if is_prod {
+                return Err(
+                    "CORS_ALLOWED_ORIGINS must not contain wildcard '*' in production".into(),
+                );
+            }
+            origins.push(HeaderValue::from_static("*"));
+            continue;
+        }
+        if is_prod && is_localhost_origin(&part.to_ascii_lowercase()) {
+            return Err(format!(
+                "CORS_ALLOWED_ORIGINS must not use localhost origin '{part}' in production"
+            ));
+        }
+        let remainder = part
+            .strip_prefix("http://")
+            .or_else(|| part.strip_prefix("https://"))
+            .ok_or_else(|| {
+                format!("invalid origin '{part}' in CORS_ALLOWED_ORIGINS: must start with http:// or https://")
+            })?;
+        if remainder.is_empty()
+            || remainder
+                .chars()
+                .any(|c| c.is_whitespace() || matches!(c, '/' | '?' | '#'))
+        {
+            return Err(format!(
+                "invalid origin '{part}' in CORS_ALLOWED_ORIGINS: origin must be scheme://host[:port]"
+            ));
+        }
+        let origin = part.parse::<HeaderValue>().map_err(|e| {
+            format!("invalid origin '{part}' in CORS_ALLOWED_ORIGINS: {e}")
+        })?;
+        origins.push(origin);
+    }
+    if origins.is_empty() {
+        return Err("CORS_ALLOWED_ORIGINS contains no valid origins".into());
+    }
+    Ok(origins)
+}
+
 /// Builds a strict allowlist CORS layer from `CORS_ALLOWED_ORIGINS`
-/// (comma-separated, defaulting to `http://localhost:5173,http://127.0.0.1:5173`)
-/// with `allow_credentials(true)` for rotating HttpOnly refresh cookies.
+/// (comma-separated, defaulting to `http://localhost:5173,http://127.0.0.1:5173`
+/// in non-production) with `allow_credentials(true)` for rotating HttpOnly
+/// refresh cookies. Fails fast on misconfiguration (`AUDIT-P2-11`).
 pub fn build_cors_layer() -> CorsLayer {
-    let raw = std::env::var("CORS_ALLOWED_ORIGINS")
-        .unwrap_or_else(|_| "http://localhost:5173,http://127.0.0.1:5173".to_string());
-    let origins: Vec<HeaderValue> = raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .filter_map(|origin| origin.parse::<HeaderValue>().ok())
-        .collect();
+    let raw = std::env::var("CORS_ALLOWED_ORIGINS").ok();
+    let origins = parse_cors_origins(is_production_env(), raw.as_deref())
+        .unwrap_or_else(|message| panic!("invalid CORS configuration: {message}"));
 
     CorsLayer::new()
         .allow_origin(origins)
@@ -263,7 +376,39 @@ pub fn build_router(state: AppState) -> Router {
         )
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(middleware::from_fn(telemetry::traceparent_middleware))
+        .layer(middleware::from_fn(request_timeout_middleware))
         .layer(build_cors_layer())
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_cors_origins_prod_requires_explicit_valid_non_local_origins() {
+        assert!(parse_cors_origins(true, None).is_err());
+        assert!(parse_cors_origins(true, Some("   ")).is_err());
+        assert!(parse_cors_origins(true, Some("*")).is_err());
+        assert!(parse_cors_origins(true, Some("http://localhost:5173")).is_err());
+        assert!(parse_cors_origins(true, Some("https://127.0.0.1:8443")).is_err());
+        assert!(parse_cors_origins(true, Some("https://app.tessera.studio, bad\norigin")).is_err());
+        assert!(parse_cors_origins(true, Some("not-a-url")).is_err());
+        assert!(parse_cors_origins(true, Some("https://app.tessera.studio/path")).is_err());
+        assert!(parse_cors_origins(true, Some(", ,")).is_err());
+
+        let origins = parse_cors_origins(true, Some("https://app.tessera.studio")).unwrap();
+        assert_eq!(origins.len(), 1);
+        assert_eq!(origins[0].to_str().unwrap(), "https://app.tessera.studio");
+    }
+
+    #[test]
+    fn parse_cors_origins_dev_defaults_and_rejects_invalid_entries() {
+        let origins = parse_cors_origins(false, None).unwrap();
+        assert_eq!(origins.len(), 2);
+        assert_eq!(origins[0].to_str().unwrap(), "http://localhost:5173");
+        assert_eq!(origins[1].to_str().unwrap(), "http://127.0.0.1:5173");
+        assert!(parse_cors_origins(false, Some("http://localhost:5173\nbad")).is_err());
+    }
 }
