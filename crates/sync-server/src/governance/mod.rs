@@ -7,7 +7,7 @@
 
 use crate::auth::rbac;
 use crate::auth::service::TotpCheckResult;
-use crate::auth::{AuthService, AuthenticatedUser, JwtClaims};
+use crate::auth::{AuthService, AuthenticatedUser, ClientIp, JwtClaims};
 use crate::db::begin_tenant_tx;
 use crate::error::AppError;
 use crate::AppState;
@@ -23,10 +23,11 @@ use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use shared_protocol::rest::{
-    ApprovalDecision, ApproveReleaseRequest, AuditActorType, AuditChainVerificationDto,
-    AuditLogDto, BoundedBudgetOverrideRequest, CreateGuestShareLinkRequest,
-    GuestReviewBootstrapDto, GuestShareLinkDto, ReleaseApprovalDto, ReleaseGateCheckDto,
-    ReleaseGateEvaluationDto, ReviewStatus, WorkspaceRole,
+    AnnotationSeverity, AnnotationStatus, ApprovalDecision, ApproveReleaseRequest, AuditActorType,
+    AuditChainVerificationDto, AuditLogDto, BoundedBudgetOverrideRequest,
+    CreateGuestShareLinkRequest, GuestReviewBootstrapDto, GuestShareLinkDto, ReleaseApprovalDto,
+    ReleaseGateCheckDto, ReleaseGateEvaluationDto, ReviewStatus, SpatialAnnotationDto, Vec3,
+    WorkspaceRole,
 };
 use sqlx::{PgPool, Postgres, Transaction};
 use uuid::Uuid;
@@ -42,12 +43,108 @@ pub const GUEST_ASSET_TICKET_PREFIX: &str = "tessera:guest_asset:";
 
 pub const MIN_GUEST_MAX_VIEWS: u32 = 1;
 pub const MAX_GUEST_MAX_VIEWS: u32 = 10_000;
+pub const MIN_GUEST_TTL_HOURS: u32 = 1;
+/// Maximum guest share link lifetime = 1 year (8,760 hours).
+pub const MAX_GUEST_TTL_HOURS: u32 = 8_760;
+/// Maximum object size served to anonymous guest downloads (128 MiB).
+pub const MAX_GUEST_ASSET_DOWNLOAD_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum guest annotation title length (Unicode scalar values).
+pub const MAX_GUEST_ANNOTATION_TITLE_CHARS: usize = 200;
+/// Maximum guest annotation body length (Unicode scalar values).
+pub const MAX_GUEST_ANNOTATION_BODY_CHARS: usize = 4_000;
+/// Maximum guest display name length (Unicode scalar values).
+pub const MAX_GUEST_DISPLAY_NAME_CHARS: usize = 120;
 
 /// Response when creating a new Guest Share Link (returns raw 256-bit token once).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreatedGuestShareLinkResponse {
     pub raw_token: String,
     pub link: GuestShareLinkDto,
+}
+
+/// Release gate response including the current branch CRDT sequence so clients
+/// can pass `expected_branch_sequence` when approving a release.
+#[derive(Debug, Clone, Serialize)]
+pub struct ReleaseGateResponseDto {
+    #[serde(flatten)]
+    pub evaluation: ReleaseGateEvaluationDto,
+    pub current_branch_sequence: i64,
+}
+
+/// Metadata view of a guest share link — never includes raw token or token hash.
+#[derive(Debug, Clone, Serialize)]
+pub struct GuestShareLinkListItemDto {
+    pub id: Uuid,
+    pub branch_id: Uuid,
+    pub label: String,
+    pub watermark_text: String,
+    pub allow_commenting: bool,
+    pub max_views: u32,
+    pub view_count: u32,
+    pub expires_at: DateTime<Utc>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub created_by: Uuid,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct GuestShareLinkListRow {
+    id: Uuid,
+    branch_id: Uuid,
+    label: String,
+    watermark_text: String,
+    allow_commenting: bool,
+    max_views: i32,
+    view_count: i32,
+    expires_at: DateTime<Utc>,
+    revoked_at: Option<DateTime<Utc>>,
+    created_by: Uuid,
+    created_at: DateTime<Utc>,
+}
+
+/// Guest annotation position accepts both `[x, y, z]` arrays (web client) and
+/// legacy `{x, y, z}` objects.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+pub enum GuestAnnotationPosition {
+    Array([f64; 3]),
+    Object(Vec3),
+}
+
+impl GuestAnnotationPosition {
+    fn into_vec3(self) -> Vec3 {
+        match self {
+            GuestAnnotationPosition::Array([x, y, z]) => Vec3 { x, y, z },
+            GuestAnnotationPosition::Object(vec) => vec,
+        }
+    }
+}
+
+/// Token-gated guest annotation payload (token supplied in the URL path).
+#[derive(Debug, Deserialize)]
+pub struct CreateGuestAnnotationRequest {
+    #[serde(default)]
+    pub asset_version_id: Option<Uuid>,
+    #[serde(default)]
+    pub position: Option<GuestAnnotationPosition>,
+    #[serde(default)]
+    pub normal: Option<Vec3>,
+    #[serde(default)]
+    pub camera_position: Option<Vec3>,
+    #[serde(default)]
+    pub camera_target: Option<Vec3>,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub severity: Option<AnnotationSeverity>,
+    #[serde(default, alias = "guest_name", alias = "display_name")]
+    pub guest_display_name: Option<String>,
+    #[serde(default)]
+    pub author_label: Option<String>,
+    #[serde(default)]
+    pub anchor_node_path: Option<String>,
 }
 
 // Query row type aliases (keeps clippy `type_complexity` clean).
@@ -407,12 +504,13 @@ pub async fn evaluate_release_gates_in_tx(
     Ok((scene_id, active_asset_id, head_snapshot_id, evaluation))
 }
 
-/// Evaluates the 6 Pre-Release Gates (read-only endpoint helper).
-pub async fn get_release_gate_evaluation(
+/// Evaluates the 6 Pre-Release Gates (read-only endpoint helper) and returns
+/// the current branch CRDT sequence alongside the evaluation.
+pub async fn get_release_gate_evaluation_with_sequence(
     pool: &PgPool,
     claims: &JwtClaims,
     branch_id: Uuid,
-) -> Result<ReleaseGateEvaluationDto, AppError> {
+) -> Result<(ReleaseGateEvaluationDto, i64), AppError> {
     let mut tx = begin_tenant_tx(pool, claims.org_id, claims.sub).await?;
     let (_scene_id, _av_id, _head_id, eval) = evaluate_release_gates_in_tx(
         &mut tx,
@@ -422,8 +520,28 @@ pub async fn get_release_gate_evaluation(
         claims.mfa_verified,
     )
     .await?;
+    let (current_branch_sequence,): (i64,) = sqlx::query_as(
+        "SELECT last_crdt_sequence
+         FROM scene_branches
+         WHERE org_id = $1 AND id = $2",
+    )
+    .bind(claims.org_id)
+    .bind(branch_id)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
-    Ok(eval)
+    Ok((eval, current_branch_sequence))
+}
+
+/// Evaluates the 6 Pre-Release Gates (read-only endpoint helper).
+pub async fn get_release_gate_evaluation(
+    pool: &PgPool,
+    claims: &JwtClaims,
+    branch_id: Uuid,
+) -> Result<ReleaseGateEvaluationDto, AppError> {
+    Ok(get_release_gate_evaluation_with_sequence(pool, claims, branch_id)
+        .await?
+        .0)
 }
 
 // =============================================================================
@@ -445,9 +563,28 @@ pub async fn approve_release_atomic(
     branch_id: Uuid,
     req: &ApproveReleaseRequest,
 ) -> Result<ReleaseApprovalDto, AppError> {
-    Ok(approve_release_atomic_inner(pool, auth, claims, branch_id, req)
-        .await?
-        .dto)
+    Ok(
+        approve_release_atomic_inner(pool, auth, claims, branch_id, req, None)
+            .await?
+            .dto,
+    )
+}
+
+/// Extended release approval entry point with optional optimistic branch
+/// sequence guard (`expected_branch_sequence`).
+pub async fn approve_release_atomic_with_sequence(
+    pool: &PgPool,
+    auth: &AuthService,
+    claims: &JwtClaims,
+    branch_id: Uuid,
+    req: &ApproveReleaseRequest,
+    expected_branch_sequence: Option<i64>,
+) -> Result<ReleaseApprovalDto, AppError> {
+    Ok(
+        approve_release_atomic_inner(pool, auth, claims, branch_id, req, expected_branch_sequence)
+            .await?
+            .dto,
+    )
 }
 
 async fn approve_release_atomic_inner(
@@ -456,6 +593,7 @@ async fn approve_release_atomic_inner(
     claims: &JwtClaims,
     branch_id: Uuid,
     req: &ApproveReleaseRequest,
+    expected_branch_sequence: Option<i64>,
 ) -> Result<ReleaseApprovalCommit, AppError> {
     // Rate-limit release approval / TOTP attempts per user (`AUDIT-P1-14`).
     auth.check_rate_limit(&format!("release_approve:{}", claims.sub), 5, 0.05)
@@ -503,6 +641,16 @@ async fn approve_release_atomic_inner(
                 req.expected_head_snapshot_id, current_head_id
             ),
         });
+    }
+    if let Some(expected_seq) = expected_branch_sequence {
+        if last_crdt_seq != expected_seq {
+            return Err(AppError::Conflict {
+                code: "ERR_RELEASE_HEAD_DRIFT",
+                message: format!(
+                    "expected branch sequence {expected_seq} but current branch sequence is {last_crdt_seq}"
+                ),
+            });
+        }
     }
 
     // Step 4: Live TOTP MFA verification against stored AES-256-GCM encrypted secret
@@ -899,11 +1047,13 @@ pub async fn create_guest_share_link(
     branch_id: Uuid,
     req: &CreateGuestShareLinkRequest,
 ) -> Result<CreatedGuestShareLinkResponse, AppError> {
-    if !(MIN_GUEST_MAX_VIEWS..=MAX_GUEST_MAX_VIEWS).contains(&req.max_views) || req.ttl_hours == 0 {
+    if !(MIN_GUEST_MAX_VIEWS..=MAX_GUEST_MAX_VIEWS).contains(&req.max_views)
+        || !(MIN_GUEST_TTL_HOURS..=MAX_GUEST_TTL_HOURS).contains(&req.ttl_hours)
+    {
         return Err(AppError::BadRequest {
             code: "ERR_INVALID_GUEST_LINK_PARAMS",
             message: format!(
-                "max_views must be between {MIN_GUEST_MAX_VIEWS} and {MAX_GUEST_MAX_VIEWS}, and ttl_hours must be > 0"
+                "max_views must be between {MIN_GUEST_MAX_VIEWS} and {MAX_GUEST_MAX_VIEWS}, and ttl_hours must be between {MIN_GUEST_TTL_HOURS} and {MAX_GUEST_TTL_HOURS}"
             ),
         });
     }
@@ -928,7 +1078,24 @@ pub async fn create_guest_share_link(
     .fetch_one(&mut *tx)
     .await?;
 
-    let expires_at = Utc::now() + Duration::hours(req.ttl_hours as i64);
+    let ttl_duration = Duration::try_hours(i64::from(req.ttl_hours)).ok_or_else(|| {
+        AppError::BadRequest {
+            code: "ERR_INVALID_GUEST_LINK_PARAMS",
+            message: format!(
+                "ttl_hours {} is out of range (must be {MIN_GUEST_TTL_HOURS}..={MAX_GUEST_TTL_HOURS})",
+                req.ttl_hours
+            ),
+        }
+    })?;
+    let expires_at = Utc::now()
+        .checked_add_signed(ttl_duration)
+        .ok_or_else(|| AppError::BadRequest {
+            code: "ERR_INVALID_GUEST_LINK_PARAMS",
+            message: format!(
+                "ttl_hours {} overflows expires_at timestamp",
+                req.ttl_hours
+            ),
+        })?;
     let link_id = Uuid::new_v4();
 
     sqlx::query(
@@ -1486,19 +1653,49 @@ pub async fn release_gate_handler(
     State(state): State<AppState>,
     AuthenticatedUser(claims): AuthenticatedUser,
     Path(branch_id): Path<Uuid>,
-) -> Result<Json<ReleaseGateEvaluationDto>, AppError> {
-    let eval = get_release_gate_evaluation(&state.db, &claims, branch_id).await?;
-    Ok(Json(eval))
+) -> Result<Json<ReleaseGateResponseDto>, AppError> {
+    let (evaluation, current_branch_sequence) =
+        get_release_gate_evaluation_with_sequence(&state.db, &claims, branch_id).await?;
+    Ok(Json(ReleaseGateResponseDto {
+        evaluation,
+        current_branch_sequence,
+    }))
 }
 
 pub async fn approve_release_handler(
     State(state): State<AppState>,
     AuthenticatedUser(claims): AuthenticatedUser,
     Path(branch_id): Path<Uuid>,
-    Json(req): Json<ApproveReleaseRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<Json<ReleaseApprovalDto>, AppError> {
-    let outcome =
-        approve_release_atomic_inner(&state.db, &state.auth, &claims, branch_id, &req).await?;
+    if !body.is_object() {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_RELEASE_REQUEST",
+            message: "request body must be a JSON object".into(),
+        });
+    }
+    let expected_branch_sequence = match body.get("expected_branch_sequence") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(value) => Some(value.as_i64().ok_or_else(|| AppError::BadRequest {
+            code: "ERR_INVALID_RELEASE_REQUEST",
+            message: "expected_branch_sequence must be an integer".into(),
+        })?),
+    };
+    let req: ApproveReleaseRequest = serde_json::from_value(body).map_err(|e| {
+        AppError::BadRequest {
+            code: "ERR_INVALID_RELEASE_REQUEST",
+            message: format!("invalid release approval request: {e}"),
+        }
+    })?;
+    let outcome = approve_release_atomic_inner(
+        &state.db,
+        &state.auth,
+        &claims,
+        branch_id,
+        &req,
+        expected_branch_sequence,
+    )
+    .await?;
     if let Err(err) = state
         .ws_hub
         .reload_and_broadcast_branch_epoch(
@@ -1534,6 +1731,59 @@ pub async fn budget_override_handler(
     })))
 }
 
+/// `GET /api/v1/branches/{bid}/guest-links` — list guest share link metadata
+/// for the branch. Never returns raw tokens or token hashes.
+pub async fn list_guest_links_handler(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path(branch_id): Path<Uuid>,
+) -> Result<Json<Vec<GuestShareLinkListItemDto>>, AppError> {
+    let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+    rbac::require_branch_workspace_role(
+        &mut tx,
+        &claims,
+        branch_id,
+        &[
+            WorkspaceRole::Admin,
+            WorkspaceRole::TechArtist,
+            WorkspaceRole::Reviewer,
+            WorkspaceRole::Viewer,
+        ],
+    )
+    .await?;
+
+    let rows: Vec<GuestShareLinkListRow> = sqlx::query_as(
+        "SELECT id, branch_id, label, watermark_text, allow_commenting,
+                max_views, view_count, expires_at, revoked_at, created_by, created_at
+         FROM guest_share_links
+         WHERE org_id = $1 AND branch_id = $2
+         ORDER BY created_at DESC, id ASC",
+    )
+    .bind(claims.org_id)
+    .bind(branch_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    let items = rows
+        .into_iter()
+        .map(|row| GuestShareLinkListItemDto {
+            id: row.id,
+            branch_id: row.branch_id,
+            label: row.label,
+            watermark_text: row.watermark_text,
+            allow_commenting: row.allow_commenting,
+            max_views: row.max_views.max(0) as u32,
+            view_count: row.view_count.max(0) as u32,
+            expires_at: row.expires_at,
+            revoked_at: row.revoked_at,
+            created_by: row.created_by,
+            created_at: row.created_at,
+        })
+        .collect();
+    Ok(Json(items))
+}
+
 pub async fn create_guest_link_handler(
     State(state): State<AppState>,
     AuthenticatedUser(claims): AuthenticatedUser,
@@ -1546,13 +1796,19 @@ pub async fn create_guest_link_handler(
 
 pub async fn redeem_guest_link_handler(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Path(raw_token): Path<String>,
 ) -> Result<Json<GuestReviewBootstrapDto>, AppError> {
-    // Rate-limit redemption attempts keyed by the hashed share token (`AUDIT-P1-10`).
+    // Rate-limit redemption attempts keyed by the hashed share token and by IP
+    // so random tokens cannot bypass the limiter (`AUDIT-P1-10`).
     let token_hash = hex::encode(Sha256::digest(raw_token.as_bytes()));
     state
         .auth
         .check_rate_limit(&format!("guest_redeem:{token_hash}"), 20, 0.5)
+        .await?;
+    state
+        .auth
+        .check_rate_limit(&format!("guest_redeem_ip:{client_ip}"), 30, 0.2)
         .await?;
 
     let (link_id, branch_id, mut dto) =
@@ -1650,10 +1906,16 @@ pub async fn revoke_guest_link_handler(
 /// and returns `410 Gone` when exhausted (`AUDIT-P1-10`, `AUDIT-P2-08`).
 pub async fn guest_branch_asset_handler(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Path(branch_id): Path<Uuid>,
     headers: HeaderMap,
     Query(query): Query<GuestAssetQuery>,
 ) -> Result<Response, AppError> {
+    state
+        .auth
+        .check_rate_limit(&format!("guest_asset_ip:{client_ip}"), 60, 1.0)
+        .await?;
+
     let ticket = extract_bearer_ticket(&headers)
         .or_else(|| query.ticket.clone())
         .map(|t| t.trim().to_string())
@@ -1715,12 +1977,36 @@ pub async fn guest_branch_asset_handler(
     };
 
     let bytes = if let Some(ref dkey) = derived_key {
-        match state.s3.get_object_bytes(&state.s3.buckets.artifacts, dkey).await {
+        match state
+            .s3
+            .get_object_bytes_bounded(
+                &state.s3.buckets.artifacts,
+                dkey,
+                MAX_GUEST_ASSET_DOWNLOAD_BYTES,
+            )
+            .await
+        {
             Ok(b) => b,
-            Err(_) => state.s3.get_object_bytes(&state.s3.buckets.raw, &raw_key).await?,
+            Err(_) => {
+                state
+                    .s3
+                    .get_object_bytes_bounded(
+                        &state.s3.buckets.raw,
+                        &raw_key,
+                        MAX_GUEST_ASSET_DOWNLOAD_BYTES,
+                    )
+                    .await?
+            }
         }
     } else {
-        state.s3.get_object_bytes(&state.s3.buckets.raw, &raw_key).await?
+        state
+            .s3
+            .get_object_bytes_bounded(
+                &state.s3.buckets.raw,
+                &raw_key,
+                MAX_GUEST_ASSET_DOWNLOAD_BYTES,
+            )
+            .await?
     };
 
     Response::builder()
@@ -1730,6 +2016,334 @@ pub async fn guest_branch_asset_handler(
         .header("Referrer-Policy", "no-referrer")
         .body(axum::body::Body::from(bytes))
         .map_err(|e| AppError::Internal(format!("build guest asset response: {e}")))
+}
+
+fn guest_annotation_severity_sql(severity: AnnotationSeverity) -> &'static str {
+    match severity {
+        AnnotationSeverity::Info => "INFO",
+        AnnotationSeverity::Minor => "MINOR",
+        AnnotationSeverity::Blocker => "BLOCKER",
+    }
+}
+
+/// `POST /api/v1/guest-reviews/{token}/annotations` — token-gated guest
+/// annotation creation. Rejects expired/revoked links with `410 Gone`,
+/// disabled commenting with `403`, and never leaks raw tokens.
+pub async fn create_guest_annotation_handler(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Path(raw_token): Path<String>,
+    Json(req): Json<CreateGuestAnnotationRequest>,
+) -> Result<(StatusCode, Json<SpatialAnnotationDto>), AppError> {
+    if raw_token.is_empty() || raw_token.len() > 256 {
+        return Err(AppError::Gone {
+            code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
+            message: "guest share link is invalid, revoked, expired, or exhausted".into(),
+        });
+    }
+    let token_hash = hex::encode(Sha256::digest(raw_token.as_bytes()));
+
+    state
+        .auth
+        .check_rate_limit(&format!("guest_annotation:{token_hash}"), 10, 0.2)
+        .await?;
+    state
+        .auth
+        .check_rate_limit(&format!("guest_annotation_ip:{client_ip}"), 30, 0.2)
+        .await?;
+
+    // Validate the guest link without consuming a view: call the SECURITY
+    // DEFINER redemption function inside a transaction and roll it back.
+    let mut lookup_tx = state.db.begin().await?;
+    let redeemed: Option<RedeemGuestLinkRow> = sqlx::query_as(
+        "SELECT id, org_id, scene_id, branch_id, scene_name, branch_name,
+                watermark_text, allow_commenting, max_views, view_count, expires_at
+         FROM fn_redeem_guest_share_link($1)",
+    )
+    .bind(&token_hash)
+    .fetch_optional(&mut *lookup_tx)
+    .await?;
+    lookup_tx.rollback().await?;
+
+    let Some((
+        link_id,
+        org_id,
+        scene_id,
+        branch_id,
+        _scene_name,
+        _branch_name,
+        _watermark_text,
+        allow_commenting,
+        _max_views,
+        _view_count,
+        _expires_at,
+    )) = redeemed
+    else {
+        return Err(AppError::Gone {
+            code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
+            message: "guest share link is invalid, revoked, expired, or exhausted".into(),
+        });
+    };
+
+    if !allow_commenting {
+        return Err(AppError::Forbidden {
+            code: "ERR_GUEST_COMMENTING_DISABLED",
+            message: "commenting is disabled for this guest share link".into(),
+        });
+    }
+
+    let title_raw = req.title.trim();
+    let body_raw = req.body.trim();
+    if title_raw.is_empty() && body_raw.is_empty() {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_ANNOTATION",
+            message: "annotation title or body is required".into(),
+        });
+    }
+    let title: String = if title_raw.is_empty() {
+        body_raw.chars().take(80).collect()
+    } else {
+        title_raw.to_string()
+    };
+    if title.chars().count() > MAX_GUEST_ANNOTATION_TITLE_CHARS {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_ANNOTATION",
+            message: format!(
+                "annotation title must be at most {MAX_GUEST_ANNOTATION_TITLE_CHARS} characters"
+            ),
+        });
+    }
+    if body_raw.chars().count() > MAX_GUEST_ANNOTATION_BODY_CHARS {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_ANNOTATION",
+            message: format!(
+                "annotation body must be at most {MAX_GUEST_ANNOTATION_BODY_CHARS} characters"
+            ),
+        });
+    }
+    let guest_display_name = req
+        .guest_display_name
+        .as_deref()
+        .or(req.author_label.as_deref())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("Guest Reviewer")
+        .to_string();
+    let anchor_node_path = req
+        .anchor_node_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|path| !path.is_empty())
+        .map(str::to_string);
+    if guest_display_name.chars().count() > MAX_GUEST_DISPLAY_NAME_CHARS {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_ANNOTATION",
+            message: format!(
+                "guest display name must be at most {MAX_GUEST_DISPLAY_NAME_CHARS} characters"
+            ),
+        });
+    }
+    let severity = req.severity.unwrap_or(AnnotationSeverity::Minor);
+
+    let mut tx = begin_tenant_tx(&state.db, org_id, Uuid::nil()).await?;
+
+    // Re-verify link metadata under tenant RLS inside the write transaction.
+    let link_state: Option<(bool, DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "SELECT allow_commenting, expires_at, revoked_at
+         FROM guest_share_links
+         WHERE org_id = $1 AND id = $2
+         FOR SHARE",
+    )
+    .bind(org_id)
+    .bind(link_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((allow_commenting_now, expires_at, revoked_at)) = link_state else {
+        return Err(AppError::Gone {
+            code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
+            message: "guest share link is invalid, revoked, expired, or exhausted".into(),
+        });
+    };
+    if revoked_at.is_some() || expires_at <= Utc::now() {
+        return Err(AppError::Gone {
+            code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
+            message: "guest share link is revoked or expired".into(),
+        });
+    }
+    if !allow_commenting_now {
+        return Err(AppError::Forbidden {
+            code: "ERR_GUEST_COMMENTING_DISABLED",
+            message: "commenting is disabled for this guest share link".into(),
+        });
+    }
+
+    let branch: Option<(Uuid, bool, Option<Uuid>)> = sqlx::query_as(
+        "SELECT scene_id, is_release_locked, active_asset_version_id
+         FROM scene_branches
+         WHERE org_id = $1 AND id = $2
+         FOR UPDATE",
+    )
+    .bind(org_id)
+    .bind(branch_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((branch_scene_id, is_locked, active_asset_version_id)) = branch else {
+        return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+    };
+    if branch_scene_id != scene_id {
+        return Err(AppError::Gone {
+            code: "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED",
+            message: "guest share link branch mismatch".into(),
+        });
+    }
+    if is_locked {
+        return Err(AppError::Conflict {
+            code: "ERR_BRANCH_RELEASE_LOCKED",
+            message: "cannot add annotations to a release-locked branch".into(),
+        });
+    }
+
+    let asset_version_id = match req.asset_version_id.or(active_asset_version_id) {
+        Some(id) => id,
+        None => {
+            return Err(AppError::BadRequest {
+                code: "ERR_INVALID_ANNOTATION",
+                message: "asset_version_id is required (branch has no active asset version)".into(),
+            })
+        }
+    };
+    let asset_exists: Option<(Uuid,)> = sqlx::query_as(
+        "SELECT id FROM asset_versions
+         WHERE org_id = $1 AND scene_id = $2 AND branch_id = $3 AND id = $4",
+    )
+    .bind(org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .bind(asset_version_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if asset_exists.is_none() {
+        return Err(AppError::BadRequest {
+            code: "ERR_INVALID_ANNOTATION",
+            message: "asset_version_id does not belong to the shared branch".into(),
+        });
+    }
+
+    let (next_pin,): (i32,) = sqlx::query_as(
+        "SELECT COALESCE(MAX(pin_number), 0) + 1
+         FROM spatial_annotations
+         WHERE org_id = $1 AND branch_id = $2",
+    )
+    .bind(org_id)
+    .bind(branch_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let position = req
+        .position
+        .map(GuestAnnotationPosition::into_vec3)
+        .unwrap_or(Vec3 {
+            x: 0.0,
+            y: 0.0,
+            z: 0.0,
+        });
+    let normal = req.normal.unwrap_or(Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    });
+    let camera_position = req.camera_position.unwrap_or(Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    });
+    let camera_target = req.camera_target.unwrap_or(Vec3 {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    });
+
+    let (annotation_id, created_at): (Uuid, DateTime<Utc>) = sqlx::query_as(
+        "INSERT INTO spatial_annotations (
+            org_id, scene_id, branch_id, asset_version_id, pin_number,
+            pos_x, pos_y, pos_z, norm_x, norm_y, norm_z,
+            cam_pos_x, cam_pos_y, cam_pos_z, cam_target_x, cam_target_y, cam_target_z,
+            title, body, severity, status, author_guest_link_id, guest_display_name
+         )
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17,
+                 $18, $19, $20::annotation_severity_enum, 'OPEN', $21, $22)
+         RETURNING id, created_at",
+    )
+    .bind(org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .bind(asset_version_id)
+    .bind(next_pin)
+    .bind(position.x)
+    .bind(position.y)
+    .bind(position.z)
+    .bind(normal.x)
+    .bind(normal.y)
+    .bind(normal.z)
+    .bind(camera_position.x)
+    .bind(camera_position.y)
+    .bind(camera_position.z)
+    .bind(camera_target.x)
+    .bind(camera_target.y)
+    .bind(camera_target.z)
+    .bind(&title)
+    .bind(body_raw)
+    .bind(guest_annotation_severity_sql(severity))
+    .bind(link_id)
+    .bind(&guest_display_name)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO audit_logs (
+            org_id, actor_type, actor_guest_link_id,
+            action, resource_type, resource_id, branch_id, after_state
+         ) VALUES ($1, 'GUEST', $2, 'GUEST_ANNOTATION_CREATED', 'spatial_annotation', $3, $4, $5)",
+    )
+    .bind(org_id)
+    .bind(link_id)
+    .bind(annotation_id)
+    .bind(branch_id)
+    .bind(serde_json::json!({
+        "annotation_id": annotation_id,
+        "pin_number": next_pin,
+        "severity": guest_annotation_severity_sql(severity),
+        "title": title,
+        "anchor_node_path": anchor_node_path
+    }))
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(SpatialAnnotationDto {
+            id: annotation_id,
+            branch_id,
+            asset_version_id,
+            pin_number: next_pin as u32,
+            position,
+            normal,
+            camera_position,
+            camera_target,
+            title,
+            body: body_raw.to_string(),
+            severity,
+            status: AnnotationStatus::Open,
+            author_user_id: None,
+            author_guest_link_id: Some(link_id),
+            guest_display_name: Some(guest_display_name),
+            created_at,
+        }),
+    ))
 }
 
 pub async fn list_audit_logs_handler(

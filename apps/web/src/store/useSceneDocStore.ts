@@ -520,6 +520,7 @@ export interface SceneDocState {
 
   connectLiveBranchWs: (branchId: string) => Promise<void>;
   disconnectLiveBranchWs: () => void;
+  resetTenantSceneState: () => void;
   resetForLogout: () => void;
   hydrateSandboxScene: () => void;
   sendLiveCursor: (pos: [number, number, number]) => void;
@@ -964,17 +965,24 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
     liveWsClientInstance = null;
     prevClient?.disconnect();
     locksMap = {};
-    set({
+    set((s) => ({
       liveWsState: "DISCONNECTED",
       collaborators: [],
       remoteCursors: [],
       rollbackBanner: null,
       offlineOps: [],
-      nodes: materializeTree(sceneBinding.getNodesSnapshot(), locksMap),
-    });
+      // Never re-materialize from `sceneBinding`: after a tenant reset the old
+      // binding is empty/stale and must not resurrect previous-tenant nodes.
+      nodes: s.nodes.map((n) => (n.lockedBy ? { ...n, lockedBy: null } : n)),
+    }));
   },
 
-  resetForLogout: () => {
+  /**
+   * Full tenant-scene isolation reset: disconnects live WS, clears nodes/locks/GLB,
+   * resets org-scoped selection/annotations/branch IDs, and installs a fresh Y.Doc.
+   * Does NOT touch IndexedDB (that is reserved for logoutAccount -> resetForLogout).
+   */
+  resetTenantSceneState: () => {
     connectToken += 1;
     clearStateVectorTimer();
     const prevClient = liveWsClientInstance;
@@ -1013,6 +1021,13 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
       offlineOps: [],
       rollbackBanner: null,
     });
+
+    // Clear org-scoped annotations, active branch/scene IDs, and selection.
+    useGovernanceStore.getState().resetForLogout();
+  },
+
+  resetForLogout: () => {
+    get().resetTenantSceneState();
 
     // Clear the last-active tenant DB and the current-user namespaced DB so logout
     // always purges offline queues even if auth state changed first (`SA7-06`).

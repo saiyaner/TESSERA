@@ -292,9 +292,9 @@ export function DashboardShell({
               <Activity className="h-4 w-4 text-[#34D399]" />
               <StatusDot tone="sage" label={`Gates ${passedGates}/6`} />
             </div>
-            <GhostButton onClick={() => navigateTo("/guest-preview")} className="hidden sm:inline-flex">
+            <GhostButton onClick={() => navigateTo("/dashboard/team")} className="hidden sm:inline-flex">
               <ExternalLink className="h-3.5 w-3.5" />
-              Guest Preview
+              Guest Share Links
             </GhostButton>
             <GhostButton onClick={() => openSceneInStudio(activeSceneId)}>
               <Box className="h-3.5 w-3.5 text-[#F2542D]" />

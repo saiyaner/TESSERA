@@ -4,12 +4,13 @@
 //! cookie clearing helpers, Ed25519 key parsing, and org slug generation.
 
 use crate::error::AppError;
-use axum::extract::{FromRef, FromRequestParts};
-use axum::http::header::AUTHORIZATION;
+use axum::extract::{ConnectInfo, FromRef, FromRequestParts};
+use axum::http::header::{HeaderMap, AUTHORIZATION};
 use axum::http::request::Parts;
 use axum_extra::extract::cookie::{Cookie, SameSite};
 use ed25519_dalek::SigningKey;
 use shared_protocol::rest::OrgRole;
+use std::net::{IpAddr, SocketAddr};
 
 use super::service::{parse_ed25519_private_key as _parse_ed25519_private_key, AuthService, JwtClaims};
 
@@ -42,6 +43,94 @@ where
         let auth = AuthService::from_ref(state);
         let claims = auth.verify_access_token(token)?;
         Ok(AuthenticatedUser(claims))
+    }
+}
+
+// =============================================================================
+// Client IP Extraction (per-IP rate-limit bucket hardening)
+// =============================================================================
+
+/// Parses a single forwarded-IP candidate. Rejects oversized/garbage input and
+/// only accepts syntactically valid IPv4/IPv6 addresses (optionally with port).
+fn parse_ip_candidate(raw: &str) -> Option<IpAddr> {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    trimmed.parse::<SocketAddr>().ok().map(|sa| sa.ip())
+}
+
+/// Reads the first valid client IP from trusted proxy headers if present.
+fn forwarded_client_ip(headers: &HeaderMap) -> Option<IpAddr> {
+    if let Some(value) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        for candidate in value.split(',') {
+            if let Some(ip) = parse_ip_candidate(candidate) {
+                return Some(ip);
+            }
+        }
+    }
+    headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_ip_candidate)
+}
+
+/// Returns `true` when `ip` belongs to a local/private network that commonly
+/// fronts the service (loopback, RFC1918, ULA, link-local, unspecified).
+fn is_trusted_proxy_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+                || v6.is_unspecified()
+        }
+    }
+}
+
+/// Resolves a bounded, validated client IP string for rate-limit bucket keys.
+///
+/// Uses the TCP peer address from `ConnectInfo<SocketAddr>` when available;
+/// trusted local proxy peers may supply the first valid `X-Forwarded-For` /
+/// `X-Real-IP` address. Falls back to the forwarding header only when peer
+/// metadata is absent, and finally to `"unknown"`.
+pub fn resolve_client_ip(peer: Option<IpAddr>, headers: &HeaderMap) -> String {
+    if let Some(peer_ip) = peer {
+        if is_trusted_proxy_ip(peer_ip) {
+            if let Some(forwarded) = forwarded_client_ip(headers) {
+                return forwarded.to_string();
+            }
+        }
+        return peer_ip.to_string();
+    }
+    if let Some(forwarded) = forwarded_client_ip(headers) {
+        return forwarded.to_string();
+    }
+    "unknown".to_string()
+}
+
+/// Axum extractor yielding a validated, bounded client IP key.
+#[derive(Debug, Clone)]
+pub struct ClientIp(pub String);
+
+impl<S> FromRequestParts<S> for ClientIp
+where
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0.ip());
+        Ok(ClientIp(resolve_client_ip(peer, &parts.headers)))
     }
 }
 

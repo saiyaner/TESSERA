@@ -37,6 +37,12 @@ export function TeamRbacGuestPage() {
   const [revokeBusyId, setRevokeBusyId] = useState<string | null>(null);
   const [revokeError, setRevokeError] = useState<string | null>(null);
 
+  const modalHasToken = Boolean(lastOneTimeGuestToken);
+  const latestGuestLinkId = guestLinks[0]?.id ?? null;
+  const oneTimePreviewPath = lastOneTimeGuestToken
+    ? `/guest/${encodeURIComponent(lastOneTimeGuestToken)}`
+    : null;
+
   const tokenModalRef = useFocusTrap<HTMLDivElement>(
     Boolean(lastOneTimeGuestToken),
     clearOneTimeGuestToken
@@ -47,6 +53,12 @@ export function TeamRbacGuestPage() {
     void navigator.clipboard?.writeText(lastOneTimeGuestToken);
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
+  };
+
+  const handleOpenTokenPreview = () => {
+    if (!oneTimePreviewPath) return;
+    clearOneTimeGuestToken();
+    navigateTo(oneTimePreviewPath);
   };
 
   const handleRoleChange = async (memberId: string, role: WorkspaceRole) => {
@@ -288,6 +300,11 @@ export function TeamRbacGuestPage() {
 
         <div className="lg:col-span-8">
           <SectionHeader title={`Issued Guest Links (${guestLinks.length}) • SHA-256 Stored Only`} />
+          <div className="border-b border-[#242429] bg-[#111113] px-4 py-2 font-telemetry text-caption text-[#9898A0]">
+            Raw tokens are shown only once at creation (only their SHA-256 digest is stored).
+            To open a preview, copy the one-time token or use &ldquo;Open Preview&rdquo; from
+            the token modal right after minting — a tokenless preview URL returns 410 Gone.
+          </div>
           {revokeError ? (
             <div
               role="alert"
@@ -320,10 +337,25 @@ export function TeamRbacGuestPage() {
                     <StatusDot tone={revoked ? "crimson" : "sage"} label={revoked ? "REVOKED" : "ACTIVE"} />
                     {!revoked ? (
                       <>
-                        <GhostButton onClick={() => navigateTo("/guest-preview")}>
-                          <ExternalLink className="h-3 w-3" />
-                          Open Preview
-                        </GhostButton>
+                        {modalHasToken && oneTimePreviewPath && g.id === latestGuestLinkId ? (
+                          <GhostButton
+                            onClick={() => {
+                              clearOneTimeGuestToken();
+                              navigateTo(oneTimePreviewPath);
+                            }}
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Open Preview
+                          </GhostButton>
+                        ) : (
+                          <GhostButton
+                            disabled
+                            title="Raw token hanya ditampilkan sekali saat link dibuat. Salin token dari modal satu kali dan buka /guest/<token> secara manual, atau mint link baru untuk membuka preview."
+                          >
+                            <ExternalLink className="h-3 w-3" />
+                            Open Preview
+                          </GhostButton>
+                        )}
                         <GhostButton
                           disabled={revokeBusyId === g.id}
                           onClick={() => void handleRevokeGuestLink(g.id)}
@@ -375,10 +407,17 @@ export function TeamRbacGuestPage() {
               <div className="break-all rounded-[4px] border border-[#323238] bg-[#111113] p-3 font-telemetry text-label text-[#34D399]">
                 {lastOneTimeGuestToken}
               </div>
-              <div className="flex justify-end gap-2">
+              <p className="font-telemetry text-caption text-[#9898A0]">
+                Preview URL: <span className="break-all text-[#EDEDEC]">{oneTimePreviewPath}</span>
+              </p>
+              <div className="flex flex-wrap justify-end gap-2">
                 <GhostButton onClick={handleCopy}>
                   <Copy className="h-3.5 w-3.5" />
                   {copied ? "Copied" : "Copy Token"}
+                </GhostButton>
+                <GhostButton onClick={handleOpenTokenPreview}>
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  Open Preview
                 </GhostButton>
                 <PrimaryButton onClick={clearOneTimeGuestToken}>Done</PrimaryButton>
               </div>

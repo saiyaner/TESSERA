@@ -14,13 +14,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use shared_protocol::rest::{
     AnnotationSeverity, AnnotationStatus, BranchDto, BranchSnapshotResponse, BranchStatus,
     CreateAnnotationRequest, CreateBranchRequest, CreateOrganizationRequest, CreateSceneRequest,
-    CreateWorkspaceRequest, OrgRole, OrgStatus, OrgTier, OrganizationDto, ReviewStatus, SceneDto,
-    SetActiveAssetVersionRequest, SpatialAnnotationDto, TechnicalBudgetSpec,
-    UpdateAnnotationRequest, UpdateSceneRequest, Vec3, WorkspaceDto, WorkspaceRole,
+    CreateWorkspaceRequest, MemberStatus, OrgRole, OrgStatus, OrgTier, OrganizationDto,
+    ReviewStatus, SceneDto, SetActiveAssetVersionRequest, SpatialAnnotationDto,
+    TechnicalBudgetSpec, UpdateAnnotationRequest, UpdateSceneRequest, UpdateWorkspaceRoleRequest,
+    Vec3, WorkspaceDto, WorkspaceRole,
 };
 use sqlx::{Postgres, Transaction};
 use uuid::Uuid;
@@ -363,7 +364,6 @@ pub async fn create_workspace_handler(
     AuthenticatedUser(claims): AuthenticatedUser,
     Json(req): Json<CreateWorkspaceRequest>,
 ) -> Result<(StatusCode, Json<WorkspaceDto>), AppError> {
-    require_org_role(&claims, &[OrgRole::OrgOwner, OrgRole::OrgAdmin])?;
     if req.name.trim().len() < 2 || req.slug.trim().len() < 2 {
         return Err(AppError::BadRequest {
             code: "ERR_INVALID_WORKSPACE",
@@ -373,6 +373,38 @@ pub async fn create_workspace_handler(
     validate_budget_bounds(&req.default_budget)?;
 
     let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+
+    // Verify the active organization_members role from the DB (never trust the
+    // JWT org_role claim alone) and derive workspace ADMIN/can_approve_release
+    // strictly from that verified row.
+    let verified_org_role: Option<(String,)> = sqlx::query_as(
+        "SELECT role::text
+         FROM organization_members
+         WHERE org_id = $1 AND user_id = $2 AND status = 'ACTIVE'
+         FOR SHARE",
+    )
+    .bind(claims.org_id)
+    .bind(claims.sub)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some((verified_org_role,)) = verified_org_role else {
+        return Err(AppError::Forbidden {
+            code: "ERR_FORBIDDEN_ORG_ROLE",
+            message: "active organization membership with admin role is required".into(),
+        });
+    };
+    let verified_workspace_role = match verified_org_role.as_str() {
+        "ORG_OWNER" | "ORG_ADMIN" => WorkspaceRole::Admin,
+        _ => {
+            return Err(AppError::Forbidden {
+                code: "ERR_FORBIDDEN_ORG_ROLE",
+                message: "organization role is not permitted for this action".into(),
+            })
+        }
+    };
+    let can_approve_release = verified_workspace_role == WorkspaceRole::Admin;
+
     let row: WorkspaceRow = sqlx::query_as(
         "INSERT INTO workspaces (
             org_id, name, slug,
@@ -397,12 +429,14 @@ pub async fn create_workspace_handler(
 
     sqlx::query(
         "INSERT INTO workspace_members (org_id, workspace_id, user_id, role, can_approve_release, status)
-         VALUES ($1, $2, $3, 'ADMIN', TRUE, 'ACTIVE')
+         VALUES ($1, $2, $3, $4::workspace_role_enum, $5, 'ACTIVE')
          ON CONFLICT (org_id, workspace_id, user_id) DO NOTHING",
     )
     .bind(claims.org_id)
     .bind(row.0)
     .bind(claims.sub)
+    .bind(workspace_role_sql(verified_workspace_role))
+    .bind(can_approve_release)
     .execute(&mut *tx)
     .await?;
 
@@ -424,6 +458,205 @@ pub async fn create_workspace_handler(
             created_at: row.8,
         }),
     ))
+}
+
+// =============================================================================
+// 2b. Workspace Members (`/api/v1/workspaces/{workspace_id}/members`)
+// =============================================================================
+
+#[derive(Debug, sqlx::FromRow)]
+struct WorkspaceMemberRow {
+    id: Uuid,
+    org_id: Uuid,
+    workspace_id: Uuid,
+    user_id: Uuid,
+    role: String,
+    can_approve_release: bool,
+    status: String,
+    email: String,
+    display_name: String,
+    org_role: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspaceMemberRecordDto {
+    pub id: Uuid,
+    pub org_id: Uuid,
+    pub workspace_id: Uuid,
+    pub user_id: Uuid,
+    pub role: WorkspaceRole,
+    pub can_approve_release: bool,
+    pub status: MemberStatus,
+    pub email: String,
+    pub display_name: String,
+    pub org_role: OrgRole,
+}
+
+fn parse_workspace_role_api(raw: &str) -> WorkspaceRole {
+    match raw {
+        "ADMIN" => WorkspaceRole::Admin,
+        "TECH_ARTIST" => WorkspaceRole::TechArtist,
+        "REVIEWER" => WorkspaceRole::Reviewer,
+        _ => WorkspaceRole::Viewer,
+    }
+}
+
+fn workspace_role_sql(role: WorkspaceRole) -> &'static str {
+    match role {
+        WorkspaceRole::Admin => "ADMIN",
+        WorkspaceRole::TechArtist => "TECH_ARTIST",
+        WorkspaceRole::Reviewer => "REVIEWER",
+        WorkspaceRole::Viewer => "VIEWER",
+    }
+}
+
+fn parse_member_status_api(raw: &str) -> MemberStatus {
+    match raw {
+        "INVITED" => MemberStatus::Invited,
+        "SUSPENDED" => MemberStatus::Suspended,
+        "REMOVED" => MemberStatus::Removed,
+        _ => MemberStatus::Active,
+    }
+}
+
+fn parse_org_role_api(raw: &str) -> OrgRole {
+    match raw {
+        "ORG_OWNER" => OrgRole::OrgOwner,
+        "ORG_ADMIN" => OrgRole::OrgAdmin,
+        _ => OrgRole::Member,
+    }
+}
+
+fn map_workspace_member_row(row: WorkspaceMemberRow) -> WorkspaceMemberRecordDto {
+    WorkspaceMemberRecordDto {
+        id: row.id,
+        org_id: row.org_id,
+        workspace_id: row.workspace_id,
+        user_id: row.user_id,
+        role: parse_workspace_role_api(&row.role),
+        can_approve_release: row.can_approve_release,
+        status: parse_member_status_api(&row.status),
+        email: row.email,
+        display_name: row.display_name,
+        org_role: parse_org_role_api(&row.org_role),
+    }
+}
+
+/// `GET /api/v1/workspaces/{workspace_id}/members` — tenant-scoped member listing.
+pub async fn list_workspace_members_handler(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path(workspace_id): Path<Uuid>,
+) -> Result<Json<Vec<WorkspaceMemberRecordDto>>, AppError> {
+    let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+
+    let workspace_exists: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM workspaces WHERE org_id = $1 AND id = $2")
+            .bind(claims.org_id)
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if workspace_exists.is_none() {
+        return Err(AppError::NotFound(format!(
+            "workspace {workspace_id} not found"
+        )));
+    }
+
+    require_workspace_role(
+        &mut tx,
+        &claims,
+        workspace_id,
+        &[
+            WorkspaceRole::Admin,
+            WorkspaceRole::TechArtist,
+            WorkspaceRole::Reviewer,
+            WorkspaceRole::Viewer,
+        ],
+    )
+    .await?;
+
+    let rows: Vec<WorkspaceMemberRow> = sqlx::query_as(
+        "SELECT wm.id, wm.org_id, wm.workspace_id, wm.user_id,
+                wm.role::text AS role, wm.can_approve_release,
+                wm.status::text AS status, u.email, u.display_name,
+                COALESCE(om.role::text, 'MEMBER') AS org_role
+         FROM workspace_members wm
+         JOIN users u ON u.id = wm.user_id
+         LEFT JOIN organization_members om
+           ON om.org_id = wm.org_id AND om.user_id = wm.user_id
+         WHERE wm.org_id = $1 AND wm.workspace_id = $2
+         ORDER BY wm.created_at ASC, wm.id ASC",
+    )
+    .bind(claims.org_id)
+    .bind(workspace_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+
+    Ok(Json(
+        rows.into_iter().map(map_workspace_member_row).collect(),
+    ))
+}
+
+/// `PATCH /api/v1/workspaces/{workspace_id}/members/{member_id}` — Workspace
+/// ADMIN-gated update of a member's role and `can_approve_release` grant.
+pub async fn update_workspace_member_handler(
+    State(state): State<AppState>,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path((workspace_id, member_id)): Path<(Uuid, Uuid)>,
+    Json(req): Json<UpdateWorkspaceRoleRequest>,
+) -> Result<Json<WorkspaceMemberRecordDto>, AppError> {
+    let mut tx = begin_tenant_tx(&state.db, claims.org_id, claims.sub).await?;
+
+    let workspace_exists: Option<(Uuid,)> =
+        sqlx::query_as("SELECT id FROM workspaces WHERE org_id = $1 AND id = $2")
+            .bind(claims.org_id)
+            .bind(workspace_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if workspace_exists.is_none() {
+        return Err(AppError::NotFound(format!(
+            "workspace {workspace_id} not found"
+        )));
+    }
+
+    require_workspace_role(&mut tx, &claims, workspace_id, &[WorkspaceRole::Admin]).await?;
+
+    let role_sql = workspace_role_sql(req.role);
+    let row: Option<WorkspaceMemberRow> = sqlx::query_as(
+        "WITH updated AS (
+            UPDATE workspace_members
+            SET role = $4::workspace_role_enum,
+                can_approve_release = $5,
+                updated_at = NOW()
+            WHERE org_id = $1 AND workspace_id = $2 AND id = $3
+            RETURNING id, org_id, workspace_id, user_id, role, can_approve_release, status
+         )
+         SELECT wm.id, wm.org_id, wm.workspace_id, wm.user_id,
+                wm.role::text AS role, wm.can_approve_release,
+                wm.status::text AS status, u.email, u.display_name,
+                COALESCE(om.role::text, 'MEMBER') AS org_role
+         FROM updated wm
+         JOIN users u ON u.id = wm.user_id
+         LEFT JOIN organization_members om
+           ON om.org_id = wm.org_id AND om.user_id = wm.user_id",
+    )
+    .bind(claims.org_id)
+    .bind(workspace_id)
+    .bind(member_id)
+    .bind(role_sql)
+    .bind(req.can_approve_release)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    let Some(row) = row else {
+        return Err(AppError::NotFound(format!(
+            "workspace member {member_id} not found"
+        )));
+    };
+    tx.commit().await?;
+
+    Ok(Json(map_workspace_member_row(row)))
 }
 
 // =============================================================================

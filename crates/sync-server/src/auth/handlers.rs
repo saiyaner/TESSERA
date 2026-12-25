@@ -4,7 +4,7 @@ use crate::auth::{middleware::*, service::*};
 use crate::db;
 use crate::error::AppError;
 use crate::AppState;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::Json;
 use axum_extra::extract::cookie::CookieJar;
@@ -235,6 +235,7 @@ pub async fn register_handler(
 pub async fn login_handler(
     State(state): State<AppState>,
     jar: CookieJar,
+    ClientIp(client_ip): ClientIp,
     Json(req): Json<LoginRequest>,
 ) -> Result<(HeaderMap, CookieJar, Json<LoginResponse>), AppError> {
     // Canonicalize before rate limiting and SQL lookup so whitespace variants
@@ -246,6 +247,11 @@ pub async fn login_handler(
     state
         .auth
         .check_rate_limit(&format!("login:{login_email}"), 10, 0.5)
+        .await?;
+    // Independent per-IP bucket so random emails cannot bypass lockout.
+    state
+        .auth
+        .check_rate_limit(&format!("login_ip:{client_ip}"), 30, 0.5)
         .await?;
 
     let row: Option<LoginUserRow> = sqlx::query_as(
@@ -405,7 +411,7 @@ pub async fn refresh_handler(
         Some(org_role_str),
         Some(can_approve),
         Some(member_status),
-        Some(_totp_enabled),
+        Some(totp_enabled),
     )) = ctx
     else {
         let _ = state.auth.revoke_refresh_token(&new_refresh).await;
@@ -422,14 +428,31 @@ pub async fn refresh_handler(
     }
 
     let fresh_org_role = parse_org_role(&org_role_str);
+    // Enforce mandatory MFA against fresh DB state; never carry stale JWT
+    // `mfa_verified` through a refresh when MFA is required but disabled.
+    if AuthService::is_mfa_mandatory(fresh_org_role, can_approve) && !totp_enabled {
+        let _ = state.auth.revoke_refresh_token(&new_refresh).await;
+        return Err(AppError::Forbidden {
+            code: "ERR_MFA_REQUIRED",
+            message: "mandatory TOTP MFA is required for this account; session revoked".into(),
+        });
+    }
+
+    let mfa_verified = old_claims.mfa_verified && totp_enabled;
+    let mfa_verified_at = if mfa_verified {
+        old_claims.mfa_verified_at
+    } else {
+        None
+    };
+
     let access_token = state.auth.issue_access_token(
         old_claims.sub,
         old_claims.org_id,
         old_claims.session_id,
         fresh_org_role,
         can_approve,
-        old_claims.mfa_verified,
-        old_claims.mfa_verified_at,
+        mfa_verified,
+        mfa_verified_at,
     )?;
     let jar = jar.add(build_refresh_cookie(new_refresh));
     Ok((
@@ -583,6 +606,7 @@ pub async fn issue_ws_ticket_handler(
 
 pub async fn request_password_reset_handler(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Json(req): Json<PasswordResetRequest>,
 ) -> Result<Json<PasswordResetResponse>, AppError> {
     let email = canonicalize_email(&req.email);
@@ -591,6 +615,10 @@ pub async fn request_password_reset_handler(
     state
         .auth
         .check_rate_limit(&format!("password_reset:{email}"), 3, 0.1)
+        .await?;
+    state
+        .auth
+        .check_rate_limit(&format!("password_reset_ip:{client_ip}"), 20, 0.2)
         .await?;
 
     let result: Option<(Option<Uuid>, Option<String>)> = sqlx::query_as(
@@ -627,6 +655,7 @@ pub async fn request_password_reset_handler(
 
 pub async fn verify_password_reset_token_handler(
     State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
     Json(req): Json<PasswordResetVerifyRequest>,
 ) -> Result<Json<PasswordResetTokenValidatedResponse>, AppError> {
     let trimmed = req.token.trim();
@@ -641,6 +670,10 @@ pub async fn verify_password_reset_token_handler(
     state
         .auth
         .check_rate_limit(&format!("password_reset_verify:{hash}"), 10, 0.2)
+        .await?;
+    state
+        .auth
+        .check_rate_limit(&format!("password_reset_verify_ip:{client_ip}"), 20, 0.2)
         .await?;
 
     let key = format!("tessera:pwd_reset:{hash}");
@@ -705,6 +738,7 @@ pub async fn verify_password_reset_token_handler(
 pub async fn complete_password_reset_handler(
     State(state): State<AppState>,
     jar: CookieJar,
+    ClientIp(client_ip): ClientIp,
     Json(req): Json<PasswordResetCompleteRequest>,
 ) -> Result<(CookieJar, Json<PasswordResetCompleteResponse>), AppError> {
     let trimmed = req.token.trim();
@@ -720,6 +754,10 @@ pub async fn complete_password_reset_handler(
     state
         .auth
         .check_rate_limit(&format!("password_reset_complete:{hash}"), 5, 0.1)
+        .await?;
+    state
+        .auth
+        .check_rate_limit(&format!("password_reset_complete_ip:{client_ip}"), 10, 0.1)
         .await?;
 
     let key = format!("tessera:pwd_reset:{hash}");
@@ -788,6 +826,42 @@ pub async fn revoke_current_session_handler(
         state.auth.revoke_refresh_token(cookie.value()).await?;
     }
     let jar = jar.add(clear_refresh_cookie());
+    Ok((
+        jar,
+        Json(SessionRevokeResponse {
+            revoked: true,
+            message: "session revoked".into(),
+        }),
+    ))
+}
+
+/// `DELETE /api/v1/auth/sessions/{session_id}` — revoke one of the caller's own
+/// refresh sessions by its session id (clears cookie if it is the current session).
+pub async fn revoke_session_by_id_handler(
+    State(state): State<AppState>,
+    jar: CookieJar,
+    AuthenticatedUser(claims): AuthenticatedUser,
+    Path(session_id): Path<Uuid>,
+) -> Result<(CookieJar, Json<SessionRevokeResponse>), AppError> {
+    let revoked = state
+        .auth
+        .revoke_user_session_by_id(claims.sub, session_id)
+        .await?;
+    if !revoked {
+        return Err(AppError::NotFound(format!(
+            "session {session_id} not found"
+        )));
+    }
+
+    let jar = if claims.session_id == session_id {
+        if let Some(cookie) = jar.get(REFRESH_COOKIE_NAME) {
+            let _ = state.auth.revoke_refresh_token(cookie.value()).await;
+        }
+        jar.add(clear_refresh_cookie())
+    } else {
+        jar
+    };
+
     Ok((
         jar,
         Json(SessionRevokeResponse {

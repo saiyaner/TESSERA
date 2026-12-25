@@ -269,6 +269,10 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/auth/sessions",
             get(auth::list_sessions_handler).delete(auth::revoke_current_session_handler),
         )
+        .route(
+            "/api/v1/auth/sessions/{session_id}",
+            delete(auth::revoke_session_by_id_handler),
+        )
         .route("/api/v1/ws-tickets", post(auth::issue_ws_ticket_handler))
         // Core Multi-Tenant CRUD Domains (Organizations, Workspaces, Scenes, Branches, Spatial Annotations)
         .route(
@@ -278,6 +282,14 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/workspaces",
             get(crud::list_workspaces_handler).post(crud::create_workspace_handler),
+        )
+        .route(
+            "/api/v1/workspaces/{workspace_id}/members",
+            get(crud::list_workspace_members_handler),
+        )
+        .route(
+            "/api/v1/workspaces/{workspace_id}/members/{member_id}",
+            patch(crud::update_workspace_member_handler),
         )
         .route(
             "/api/v1/scenes",
@@ -351,7 +363,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route(
             "/api/v1/branches/{bid}/guest-links",
-            post(governance::create_guest_link_handler),
+            get(governance::list_guest_links_handler).post(governance::create_guest_link_handler),
         )
         .route(
             "/api/v1/guest-links/{lid}",
@@ -364,6 +376,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/v1/guest-reviews/{token}",
             get(governance::redeem_guest_link_handler),
+        )
+        .route(
+            "/api/v1/guest-reviews/{token}/annotations",
+            post(governance::create_guest_annotation_handler),
         )
         .route("/api/v1/audit-logs", get(governance::list_audit_logs_handler))
         .route(
@@ -378,7 +394,14 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn(telemetry::traceparent_middleware))
         .layer(middleware::from_fn(request_timeout_middleware))
         .layer(build_cors_layer())
-        .layer(TraceLayer::new_for_http())
+        .layer(TraceLayer::new_for_http().make_span_with(|req: &Request<Body>| {
+            let route = telemetry::route_template_for_request(req);
+            tracing::info_span!(
+                "http_trace",
+                http.method = %req.method(),
+                http.route = %route
+            )
+        }))
         .with_state(state)
 }
 

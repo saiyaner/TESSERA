@@ -32,6 +32,43 @@ import {
 const EMPTY_NODES: SceneGraphNode[] = [];
 const EMPTY_MESH_OPS: NonNullable<SceneGraphNode["meshOps"]> = [];
 const CSG_DEBOUNCE_MS = 120;
+const GLB_FETCH_CACHE_TTL_MS = 2_000;
+
+/**
+ * In-flight/short-lived URL fetch cache for GLB assets. Guest share tickets are
+ * single-use (`GETDEL` on Redis), so React StrictMode's mount/unmount/remount
+ * cycle must never issue a second GET for the same URL within the same mount.
+ */
+const glbFetchCache = new Map<string, Promise<ArrayBuffer>>();
+
+function fetchGlbArrayBuffer(url: string): Promise<ArrayBuffer> {
+  const cached = glbFetchCache.get(url);
+  if (cached) return cached;
+
+  const promise = fetch(url).then(async (response) => {
+    if (!response.ok) {
+      throw new Error(`Failed to fetch GLB asset (${response.status})`);
+    }
+    return response.arrayBuffer();
+  });
+  glbFetchCache.set(url, promise);
+
+  const evict = () => {
+    if (glbFetchCache.get(url) === promise) {
+      glbFetchCache.delete(url);
+    }
+  };
+  promise.then(
+    () => {
+      // Retain resolved bytes briefly for StrictMode remounts, then evict.
+      setTimeout(evict, GLB_FETCH_CACHE_TTL_MS);
+    },
+    () => {
+      evict();
+    }
+  );
+  return promise;
+}
 
 function disposeMaterialValue(mat: THREE.Material | THREE.Material[] | undefined): void {
   if (!mat) return;
@@ -140,57 +177,76 @@ export function LoadedGlbModel({
     let handedOff = false;
     // Detach the previous model first; its disposal effect runs once state commits.
     setLoadedScene(null);
-    const loader = new GLTFLoader();
 
-    loader.load(
-      url,
-      (gltf: GLTF) => {
-        if (cancelled) {
-          releaseLoadedRoot(gltf.scene);
-          return;
-        }
-        const root = gltf.scene;
-        localRoot = root;
+    void fetchGlbArrayBuffer(url)
+      .then((buffer) => {
+        if (cancelled) return;
+        const loader = new GLTFLoader();
+        try {
+          // Parse a fresh copy of the bytes per mount so GPU disposal on unmount
+          // stays isolated while the network fetch is deduplicated per URL.
+          loader.parse(
+            buffer.slice(0),
+            "",
+            (gltf: GLTF) => {
+              if (cancelled) {
+                releaseLoadedRoot(gltf.scene);
+                return;
+              }
+              const root = gltf.scene;
+              localRoot = root;
 
-        root.traverse((obj) => {
-          if (obj instanceof THREE.Mesh) {
-            obj.castShadow = true;
-            obj.receiveShadow = true;
-            if (obj.geometry && !obj.geometry.boundsTree) {
-              obj.geometry.computeBoundsTree();
+              root.traverse((obj) => {
+                if (obj instanceof THREE.Mesh) {
+                  obj.castShadow = true;
+                  obj.receiveShadow = true;
+                  if (obj.geometry && !obj.geometry.boundsTree) {
+                    obj.geometry.computeBoundsTree();
+                  }
+                }
+              });
+
+              const box = new THREE.Box3().setFromObject(root);
+              if (!box.isEmpty()) {
+                const size = new THREE.Vector3();
+                const center = new THREE.Vector3();
+                box.getSize(size);
+                box.getCenter(center);
+                const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+                const scale = 2.6 / maxDim;
+                root.scale.setScalar(scale);
+                root.position.set(
+                  -center.x * scale,
+                  -box.min.y * scale - 0.72,
+                  -center.z * scale
+                );
+              }
+
+              handedOff = true;
+              setLoadedScene(root);
+              onLoadedRef.current?.();
+              invalidate();
+            },
+            () => {
+              if (!cancelled) {
+                setLoadedScene(null);
+                invalidate();
+              }
             }
-          }
-        });
-
-        const box = new THREE.Box3().setFromObject(root);
-        if (!box.isEmpty()) {
-          const size = new THREE.Vector3();
-          const center = new THREE.Vector3();
-          box.getSize(size);
-          box.getCenter(center);
-          const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-          const scale = 2.6 / maxDim;
-          root.scale.setScalar(scale);
-          root.position.set(
-            -center.x * scale,
-            -box.min.y * scale - 0.72,
-            -center.z * scale
           );
+        } catch {
+          if (!cancelled) {
+            setLoadedScene(null);
+            invalidate();
+          }
         }
-
-        handedOff = true;
-        setLoadedScene(root);
-        onLoadedRef.current?.();
-        invalidate();
-      },
-      undefined,
-      () => {
+      })
+      .catch(() => {
         if (!cancelled) {
           setLoadedScene(null);
           invalidate();
         }
-      }
-    );
+      });
 
     return () => {
       cancelled = true;

@@ -40,6 +40,18 @@ jobs:
       - name: wasm-inspector integration tests
         run: cargo test -p wasm-inspector --test inspector_tests --locked
 
+      - name: shared-protocol WS protocol fuzz tests
+        run: cargo test -p shared-protocol --test ws_fuzz_tests --locked
+
+      - name: wasm-mesh-kernel property fuzz tests
+        run: cargo test -p wasm-mesh-kernel --test fuzz_property_tests --locked
+
+      - name: asset-worker sanitizer fuzz tests
+        run: cargo test -p asset-worker --test sanitizer_fuzz_tests --locked
+
+      - name: sync-server 3-way merge stress tests
+        run: cargo test -p sync-server --test merge_stress_tests --locked
+
       - name: Clippy (all targets, deny warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -94,3 +106,28 @@ jobs:
 
       - name: Verify checked-in WASM artifact checksums
         run: npm run verify:wasm
+
+  playwright-sandbox-smoke:
+    name: Playwright E2E (sandbox smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: npx playwright install --with-deps chromium
+
+      - name: Run sandbox smoke E2E tests
+        run: npm --prefix apps/web run test:e2e:sandbox

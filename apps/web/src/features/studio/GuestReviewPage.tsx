@@ -11,6 +11,11 @@ import {
 import { API_BASE_URL, ApiClientError, apiClient } from "../../api/client";
 import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
 import { navigateTo } from "../../router/useAppRouter";
+import {
+  getLoadedSandboxFixtures,
+  isSandboxEnabled,
+  loadSandboxFixtures,
+} from "../../sandbox/runtime";
 import { useAuthStore } from "../../store/useAuthStore";
 import type { GuestReviewBootstrapDto, SpatialAnnotationDto } from "../../types/protocol";
 import { ViewportCanvas } from "./ViewportCanvas";
@@ -152,24 +157,29 @@ function CanvasWatermarkOverlay({ text, detail }: { text: string; detail: string
 /** Screen 12 — Token-Scoped External Guest Review (`/guest/:token`) with Canvas Watermark & Server `410 Gone`. */
 export function GuestReviewPage({ token: explicitToken }: { token?: string } = {}) {
   const currentUser = useAuthStore((s) => s.currentUser);
+  const isDemoSandbox = useAuthStore((s) => s.isDemoSandbox);
+  const activeToken = readGuestToken(explicitToken);
 
   const [status, setStatus] = useState<GuestReviewStatus>("loading");
   const [dto, setDto] = useState<GuestReviewBootstrapDto | null>(null);
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [reloadNonce, setReloadNonce] = useState(0);
+  const [sandboxPreview, setSandboxPreview] = useState(false);
 
   const [preset, setPreset] = useState<(typeof CAMERA_PRESETS)[number]>("Hero 3/4 Front");
   const [guestNote, setGuestNote] = useState("");
   const [guestPins, setGuestPins] = useState<SpatialAnnotationDto[]>([]);
   const [activePinId, setActivePinId] = useState<string | null>(null);
+  const [commentError, setCommentError] = useState<string | null>(null);
+  const [pinPending, setPinPending] = useState(false);
 
   const backTarget = currentUser ? "/dashboard" : "/";
   const backLabel = currentUser ? "Back to Dashboard" : "Back to TESSERA";
 
   useEffect(() => {
     let active = true;
-    const token = readGuestToken(explicitToken);
+    const token = activeToken;
 
     setDto(null);
     setErrorCode(null);
@@ -177,6 +187,9 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
     setGuestPins([]);
     setActivePinId(null);
     setGuestNote("");
+    setCommentError(null);
+    setPinPending(false);
+    setSandboxPreview(false);
 
     if (!token) {
       setStatus("gone");
@@ -186,6 +199,46 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
     }
 
     setStatus("loading");
+
+    // Explicit UI Sandbox Mode uses local, non-persistent fixtures instead of the
+    // live guest endpoint so no server persistence is implied.
+    if (isDemoSandbox) {
+      void (async () => {
+        const fx = isSandboxEnabled()
+          ? (getLoadedSandboxFixtures() ?? (await loadSandboxFixtures()))
+          : null;
+        if (!active) return;
+        if (!fx) {
+          setErrorCode("ERR_GUEST_SANDBOX_FIXTURES_UNAVAILABLE");
+          setErrorMessage("UI Sandbox fixtures are unavailable in this build.");
+          setStatus("error");
+          return;
+        }
+        const scene =
+          fx.SANDBOX_SCENES.find((s) => s.id === fx.SANDBOX_SCENE_ID) ??
+          fx.SANDBOX_SCENES[0];
+        const mainBranch =
+          fx.SANDBOX_BRANCHES.find((b) => b.is_main) ?? fx.SANDBOX_BRANCHES[0];
+        const sampleLink =
+          fx.SANDBOX_GUEST_LINKS.find((l) => !l.revoked_at) ?? fx.SANDBOX_GUEST_LINKS[0];
+        setDto({
+          scene_name: scene?.name ?? "UI Sandbox Scene",
+          branch_name: mainBranch?.name ?? "main",
+          watermark_text: sampleLink?.watermark_text ?? "CONFIDENTIAL • SANDBOX PREVIEW",
+          allow_commenting: sampleLink?.allow_commenting ?? true,
+          asset_download_url: "",
+          remaining_views: sampleLink
+            ? Math.max(0, sampleLink.max_views - sampleLink.view_count)
+            : 0,
+        });
+        setSandboxPreview(true);
+        setStatus("ready");
+      })();
+      return () => {
+        active = false;
+      };
+    }
+
     void apiClient
       .redeemGuestLink(token)
       .then((bootstrap) => {
@@ -215,7 +268,7 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
     return () => {
       active = false;
     };
-  }, [explicitToken, reloadNonce]);
+  }, [activeToken, reloadNonce, isDemoSandbox]);
 
   const assetUrl = resolveGuestAssetUrl(dto?.asset_download_url);
   const canComment = status === "ready" && Boolean(dto?.allow_commenting);
@@ -224,32 +277,78 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
     ? `${dto.scene_name} • ${dto.branch_name} • ${new Date().toISOString().slice(0, 10)}`
     : "";
 
-  const handleAddGuestPin = () => {
-    if (!canComment || status !== "ready") return;
+  const handleAddGuestPin = async () => {
+    if (!canComment || status !== "ready" || pinPending) return;
     const note = guestNote.trim();
     if (!note) return;
-    const nextNumber = guestPins.length + 1;
-    const pin: SpatialAnnotationDto = {
-      id: `guest-pin-${Date.now()}-${nextNumber}`,
-      branch_id: "",
-      asset_version_id: "",
-      pin_number: nextNumber,
-      position: { x: 0.4, y: 0.45, z: 0.6 },
-      normal: { x: 0, y: 1, z: 0 },
-      camera_position: { x: 2.8, y: 1.85, z: 3.0 },
-      camera_target: { x: 0.4, y: 0.45, z: 0.6 },
-      title: `Client: ${note}`,
-      body: "Guest review annotation request.",
-      severity: "INFO",
-      status: "OPEN",
-      author_user_id: null,
-      author_guest_link_id: null,
-      guest_display_name: "Guest Reviewer",
-      created_at: new Date().toISOString(),
-    };
-    setGuestPins((prev) => [...prev, pin]);
-    setActivePinId(pin.id);
-    setGuestNote("");
+    setCommentError(null);
+
+    // Local non-persistent pins are allowed ONLY when UI Sandbox Mode is explicitly active.
+    if (sandboxPreview) {
+      const nextNumber = guestPins.length + 1;
+      const pin: SpatialAnnotationDto = {
+        id: `sandbox-guest-pin-${Date.now()}-${nextNumber}`,
+        branch_id: "",
+        asset_version_id: "",
+        pin_number: nextNumber,
+        position: { x: 0.4, y: 0.45, z: 0.6 },
+        normal: { x: 0, y: 1, z: 0 },
+        camera_position: { x: 2.8, y: 1.85, z: 3.0 },
+        camera_target: { x: 0.4, y: 0.45, z: 0.6 },
+        title: `Client: ${note}`,
+        body: note,
+        severity: "INFO",
+        status: "OPEN",
+        author_user_id: null,
+        author_guest_link_id: null,
+        guest_display_name: "Sandbox Guest (not persisted)",
+        created_at: new Date().toISOString(),
+      };
+      setGuestPins((prev) => [...prev, pin]);
+      setActivePinId(pin.id);
+      setGuestNote("");
+      return;
+    }
+
+    const token = activeToken;
+    if (!token) return;
+    setPinPending(true);
+    try {
+      const persisted = await apiClient.createGuestAnnotation(token, {
+        body: note,
+        position: [0.4, 0.45, 0.6],
+        author_label: "Guest Reviewer",
+      });
+      setGuestPins((prev) => [
+        ...prev.filter((p) => p.id !== persisted.id),
+        persisted,
+      ]);
+      setActivePinId(persisted.id);
+      setGuestNote("");
+    } catch (err) {
+      if (err instanceof ApiClientError) {
+        if (err.status === 410 || err.code === "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED") {
+          setErrorCode(err.code);
+          setErrorMessage(err.message);
+          setStatus("gone");
+          return;
+        }
+        if (err.status === 403) {
+          setCommentError(
+            err.message || "Commenting is disabled for this guest review link."
+          );
+          setDto((prev) => (prev ? { ...prev, allow_commenting: false } : prev));
+          return;
+        }
+        setCommentError(err.message || "Failed to save the guest annotation.");
+        return;
+      }
+      setCommentError(
+        err instanceof Error ? err.message : "Failed to save the guest annotation."
+      );
+    } finally {
+      setPinPending(false);
+    }
   };
 
   if (status === "loading") {
@@ -343,7 +442,10 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
             {dto.scene_name} &bull; {dto.branch_name}
           </span>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {sandboxPreview ? (
+            <StatusDot tone="ochre" label="UI SANDBOX • NON-PERSISTENT" />
+          ) : null}
           <span className="inline-flex items-center gap-1.5 font-telemetry text-label text-[#9898A0]">
             <Eye className="h-3.5 w-3.5" />
             {dto.remaining_views} views remaining
@@ -380,6 +482,11 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
             </GhostButton>
           ))}
           <span className="h-4 w-[1px] bg-[#242429]" />
+          {sandboxPreview ? (
+            <span className="font-telemetry text-caption text-[#FBBF24]">
+              Sandbox pins stay local and are not persisted to the server.
+            </span>
+          ) : null}
           {canComment ? (
             <>
               <label htmlFor="guest-review-comment" className="sr-only">
@@ -388,20 +495,24 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
               <input
                 id="guest-review-comment"
                 value={guestNote}
+                disabled={pinPending}
                 onChange={(e) => setGuestNote(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
-                    handleAddGuestPin();
+                    void handleAddGuestPin();
                   }
                 }}
                 placeholder="Add client pin comment..."
                 maxLength={280}
-                className="w-44 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 text-label text-[#EDEDEC]"
+                className="w-44 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 text-label text-[#EDEDEC] disabled:opacity-50"
               />
-              <PrimaryButton onClick={handleAddGuestPin} disabled={!guestNote.trim()}>
+              <PrimaryButton
+                onClick={() => void handleAddGuestPin()}
+                disabled={!guestNote.trim() || pinPending}
+              >
                 <MessageSquarePlus className="h-3.5 w-3.5" />
-                Pin Note
+                {pinPending ? "Saving..." : "Pin Note"}
               </PrimaryButton>
             </>
           ) : (
@@ -410,6 +521,14 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
               Commenting disabled by studio owner
             </span>
           )}
+          {commentError ? (
+            <div
+              role="alert"
+              className="basis-full font-telemetry text-caption text-[#F87171]"
+            >
+              {commentError}
+            </div>
+          ) : null}
         </div>
       </div>
     </div>

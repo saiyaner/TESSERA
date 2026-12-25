@@ -1,6 +1,6 @@
 //! Structured JSON `tracing` and W3C `traceparent` OpenTelemetry propagation middleware.
 
-use axum::extract::Request;
+use axum::extract::{MatchedPath, Request};
 use axum::http::header::HeaderName;
 use axum::http::HeaderValue;
 use axum::middleware::Next;
@@ -11,6 +11,18 @@ use tracing::Instrument;
 use tracing_subscriber::EnvFilter;
 
 pub const TRACEPARENT_HEADER: &str = "traceparent";
+
+/// Returns the router's matched route template (for example
+/// `/api/v1/guest-reviews/{token}`) or `"/unmatched"` when no route matched.
+///
+/// Raw request paths must never be recorded in spans as they can contain
+/// secret path parameters such as guest share tokens.
+pub fn route_template_for_request<B>(req: &axum::http::Request<B>) -> String {
+    req.extensions()
+        .get::<MatchedPath>()
+        .map(|path| path.as_str().to_string())
+        .unwrap_or_else(|| "/unmatched".to_string())
+}
 
 /// Initializes structured JSON logging compatible with OpenTelemetry log collectors.
 pub fn init_json_tracing() {
@@ -86,7 +98,7 @@ pub async fn traceparent_middleware(req: Request, next: Next) -> Response {
     let (trace_id, span_id, traceparent) = extract_or_generate_trace_context(incoming);
 
     let method = req.method().clone();
-    let path = req.uri().path().to_string();
+    let route = route_template_for_request(&req);
 
     let span = tracing::info_span!(
         "http_request",
@@ -94,7 +106,7 @@ pub async fn traceparent_middleware(req: Request, next: Next) -> Response {
         span_id = %span_id,
         traceparent = %traceparent,
         http.method = %method,
-        http.route = %path
+        http.route = %route
     );
 
     let mut response = next.run(req).instrument(span).await;

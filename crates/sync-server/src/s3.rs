@@ -919,6 +919,88 @@ impl S3Client {
             .map_err(|e| AppError::Internal(format!("s3 get_object_bytes body: {e}")))
     }
 
+    /// Bounded object GET for anonymous/guest asset downloads.
+    ///
+    /// Rejects a declared `Content-Length` larger than `max_bytes` up front and
+    /// otherwise streams at most `max_bytes + 1` bytes, aborting with
+    /// `413 ERR_UPLOAD_SIZE_EXCEEDED` before buffering beyond `max_bytes`.
+    pub async fn get_object_bytes_bounded(
+        &self,
+        bucket: &str,
+        key: &str,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, AppError> {
+        let max_allowed = max_bytes as u64;
+        let uri = format!(
+            "/{}/{}",
+            Self::uri_encode(bucket, true),
+            Self::uri_encode(key, false)
+        );
+        let empty_hash = hex::encode(Sha256::digest(b""));
+        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[]);
+
+        let resp = self
+            .http
+            .get(format!("{}{}", self.endpoint, uri))
+            .headers(headers)
+            .send()
+            .await
+            .map_err(|e| AppError::Internal(format!("s3 get_object_bytes_bounded: {e}")))?;
+
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(AppError::Internal(format!(
+                "s3 get_object_bytes_bounded failed ({status}): {body}"
+            )));
+        }
+
+        let declared_len = resp
+            .headers()
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        if let Some(len) = declared_len {
+            if len > max_allowed {
+                return Err(AppError::PayloadTooLarge {
+                    code: "ERR_UPLOAD_SIZE_EXCEEDED",
+                    message: format!(
+                        "S3 object exceeds maximum allowed download size: declared {len} bytes, max allowed {max_allowed} bytes"
+                    ),
+                });
+            }
+        }
+
+        let initial_capacity = declared_len
+            .map(|len| len.min(1024 * 1024) as usize)
+            .unwrap_or(0);
+        let mut out: Vec<u8> = Vec::with_capacity(initial_capacity);
+        let mut stream = resp.bytes_stream();
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res
+                .map_err(|e| AppError::Internal(format!("s3 get_object_bytes_bounded chunk: {e}")))?;
+            let next_len = out
+                .len()
+                .checked_add(chunk.len())
+                .ok_or_else(|| AppError::PayloadTooLarge {
+                    code: "ERR_UPLOAD_SIZE_EXCEEDED",
+                    message: format!(
+                        "S3 object exceeds maximum allowed download size of {max_allowed} bytes"
+                    ),
+                })?;
+            if next_len as u64 > max_allowed {
+                return Err(AppError::PayloadTooLarge {
+                    code: "ERR_UPLOAD_SIZE_EXCEEDED",
+                    message: format!(
+                        "S3 object exceeds maximum allowed download size of {max_allowed} bytes"
+                    ),
+                });
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
+    }
+
     /// Checks whether an object exists in MinIO (`HEAD /{bucket}/{key}`).
     pub async fn head_object_exists(&self, bucket: &str, key: &str) -> Result<bool, AppError> {
         let uri = format!(

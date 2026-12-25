@@ -98,6 +98,9 @@ pub enum ProtocolError {
 
     #[error("payload length mismatch: header declared {declared} bytes, actual buffer has {actual}")]
     PayloadLengthMismatch { declared: usize, actual: usize },
+
+    #[error("header field {field}={value} exceeds JavaScript safe integer boundary")]
+    UnsafeJsInteger { field: &'static str, value: u64 },
 }
 
 /// Discriminant table for binary WebSocket messages (`u16` Big-Endian).
@@ -156,7 +159,7 @@ impl TryFrom<u16> for WsMessageType {
 }
 
 /// Fixed Big-Endian header prefixing every binary WebSocket frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Tsify)]
 pub struct WsFrameHeader {
     pub magic: u16,
     pub protocol_version: u8,
@@ -166,6 +169,91 @@ pub struct WsFrameHeader {
     pub message_id: u64,
     pub correlation_id: u64,
     pub branch_sequence: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WsFrameHeaderSerde {
+    magic: u16,
+    protocol_version: u8,
+    flags: u8,
+    message_type: WsMessageType,
+    payload_len: u32,
+    message_id: u64,
+    correlation_id: u64,
+    branch_sequence: u64,
+}
+
+impl Serialize for WsFrameHeader {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate_js_safe_u64_fields()
+            .map_err(serde::ser::Error::custom)?;
+        WsFrameHeaderSerde {
+            magic: self.magic,
+            protocol_version: self.protocol_version,
+            flags: self.flags,
+            message_type: self.message_type,
+            payload_len: self.payload_len,
+            message_id: self.message_id,
+            correlation_id: self.correlation_id,
+            branch_sequence: self.branch_sequence,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WsFrameHeader {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let helper = WsFrameHeaderSerde::deserialize(deserializer)?;
+        let header = Self {
+            magic: helper.magic,
+            protocol_version: helper.protocol_version,
+            flags: helper.flags,
+            message_type: helper.message_type,
+            payload_len: helper.payload_len,
+            message_id: helper.message_id,
+            correlation_id: helper.correlation_id,
+            branch_sequence: helper.branch_sequence,
+        };
+        header
+            .validate_js_safe_u64_fields()
+            .map_err(serde::de::Error::custom)?;
+        Ok(header)
+    }
+}
+
+// On the wire `message_type` is encoded as its numeric `u16` discriminant and the
+// three `u64` fields are full Big-Endian integers. The Tsify contract exposes the
+// discriminant as the string literal union [`WsMessageType`] and the `u64` fields as
+// JS `number`s, so the serde JSON boundary validates them with
+// [`WsFrameHeader::validate_js_safe_u64_fields`] (wire framing itself keeps full u64).
+impl WsFrameHeader {
+    /// Returns the numeric Big-Endian `u16` wire discriminant for `message_type`.
+    pub const fn message_type_u16(&self) -> u16 {
+        self.message_type as u16
+    }
+
+    /// Returns `true` when all JSON-bridged `u64` header fields fit in JavaScript's
+    /// safe integer range (`0..=MAX_SAFE_JS_INTEGER`).
+    pub const fn has_js_safe_u64_fields(&self) -> bool {
+        is_js_safe_u64(self.message_id)
+            && is_js_safe_u64(self.correlation_id)
+            && is_js_safe_u64(self.branch_sequence)
+    }
+
+    /// Rejects any `u64` header field that would lose precision when represented
+    /// as a JavaScript `number` across a JSON bridge.
+    pub fn validate_js_safe_u64_fields(&self) -> Result<(), ProtocolError> {
+        for (field, value) in [
+            ("message_id", self.message_id),
+            ("correlation_id", self.correlation_id),
+            ("branch_sequence", self.branch_sequence),
+        ] {
+            if !is_js_safe_u64(value) {
+                return Err(ProtocolError::UnsafeJsInteger { field, value });
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Complete binary WebSocket frame (`header` + `payload`).
@@ -296,7 +384,7 @@ pub fn encode_frame(frame: &WsFrame) -> Result<Vec<u8>, ProtocolError> {
     buf.extend_from_slice(&h.magic.to_be_bytes());
     buf.push(h.protocol_version);
     buf.push(h.flags);
-    buf.extend_from_slice(&(h.message_type as u16).to_be_bytes());
+    buf.extend_from_slice(&h.message_type_u16().to_be_bytes());
     buf.extend_from_slice(&h.payload_len.to_be_bytes());
     buf.extend_from_slice(&h.message_id.to_be_bytes());
     buf.extend_from_slice(&h.correlation_id.to_be_bytes());
@@ -541,4 +629,63 @@ pub enum WsEvent {
         severity: AnnotationSeverity,
         summary: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header_with_ids(message_id: u64, correlation_id: u64, branch_sequence: u64) -> WsFrameHeader {
+        WsFrameHeader {
+            magic: PROTOCOL_MAGIC,
+            protocol_version: PROTOCOL_VERSION,
+            flags: frame_flags::RELIABLE,
+            message_type: WsMessageType::CrdtUpdate,
+            payload_len: 0,
+            message_id,
+            correlation_id,
+            branch_sequence,
+        }
+    }
+
+    #[test]
+    fn frame_header_exposes_numeric_wire_u16_and_js_safe_boundary_validation() {
+        let safe = header_with_ids(1, MAX_SAFE_JS_INTEGER, MAX_SAFE_JS_INTEGER);
+        assert_eq!(safe.message_type_u16(), 4);
+        assert_eq!(safe.message_type_u16(), WsMessageType::CrdtUpdate as u16);
+        assert!(safe.has_js_safe_u64_fields());
+        assert_eq!(safe.validate_js_safe_u64_fields(), Ok(()));
+        let json = serde_json::to_value(safe).expect("safe header serializes");
+        assert_eq!(json["message_type"], serde_json::json!("CrdtUpdate"));
+        assert_eq!(json["message_id"], serde_json::json!(1));
+        let decoded: WsFrameHeader =
+            serde_json::from_value(json).expect("safe header deserializes");
+        assert_eq!(decoded, safe);
+
+        let unsafe_boundary = MAX_SAFE_JS_INTEGER + 1;
+        for (bad, field, value) in [
+            (
+                header_with_ids(unsafe_boundary, 0, 0),
+                "message_id",
+                unsafe_boundary,
+            ),
+            (
+                header_with_ids(0, unsafe_boundary, 0),
+                "correlation_id",
+                unsafe_boundary,
+            ),
+            (
+                header_with_ids(0, 0, u64::MAX),
+                "branch_sequence",
+                u64::MAX,
+            ),
+        ] {
+            assert!(!bad.has_js_safe_u64_fields());
+            assert_eq!(
+                bad.validate_js_safe_u64_fields(),
+                Err(ProtocolError::UnsafeJsInteger { field, value })
+            );
+            assert!(serde_json::to_value(bad).is_err());
+        }
+    }
 }

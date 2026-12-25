@@ -359,6 +359,52 @@ impl DerefMut for RoomDocState {
 struct PubSubSupervisor {
     cancel_tx: watch::Sender<bool>,
     handle: JoinHandle<()>,
+    has_catch_up: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RemoteFrameOutcome {
+    Forward,
+    Ignored,
+    GapDetected { expected: u64, received: u64 },
+}
+
+enum PubSubRoute {
+    Forward(Vec<u8>),
+    Ignored,
+    GapDetected { expected: u64, received: u64 },
+}
+
+#[derive(Debug, Clone)]
+struct PubSubCatchUpContext {
+    pool: PgPool,
+    org_id: Uuid,
+    scene_id: Uuid,
+    actor_id: Uuid,
+}
+
+#[derive(Debug, Clone)]
+struct BranchDurableMeta {
+    head_snapshot_id: Option<Uuid>,
+    branch_sequence: u64,
+    review_status: ReviewStatus,
+    is_release_locked: bool,
+}
+
+#[derive(Debug, Clone)]
+struct BranchReplayMetadata {
+    meta: BranchDurableMeta,
+    snapshot_epoch_gap: bool,
+}
+
+fn parse_review_status_db(raw: &str) -> ReviewStatus {
+    match raw {
+        "QA_GATE" => ReviewStatus::QaGate,
+        "CLIENT_REVIEW" => ReviewStatus::ClientReview,
+        "APPROVED" => ReviewStatus::Approved,
+        "REJECTED" => ReviewStatus::Rejected,
+        _ => ReviewStatus::Wip,
+    }
 }
 
 /// Per-branch collaborative room maintaining the authoritative in-memory `yrs::Doc`
@@ -541,6 +587,44 @@ impl WsHub {
         }
     }
 
+    /// Loads the authoritative branch metadata needed for replay/reload decisions and
+    /// detects whether any snapshot/merge epoch after `cursor` is absent from
+    /// `crdt_update_log` (e.g. `POST_MERGE` / `RELEASE_LOCK` snapshots).
+    async fn load_branch_replay_metadata(
+        &self,
+        pool: &PgPool,
+        org_id: Uuid,
+        scene_id: Uuid,
+        branch_id: Uuid,
+        actor_id: Uuid,
+        cursor: u64,
+    ) -> Result<BranchReplayMetadata, AppError> {
+        let meta = load_branch_durable_meta(pool, org_id, scene_id, branch_id, actor_id).await?;
+        let cursor_i64 = replay_cursor_to_i64(cursor)?;
+        let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+        let snapshot_epoch_gap: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1
+                FROM crdt_snapshots s
+                WHERE s.org_id = $1
+                  AND s.scene_id = $2
+                  AND s.branch_id = $3
+                  AND s.branch_sequence > $4
+            )",
+        )
+        .bind(org_id)
+        .bind(scene_id)
+        .bind(branch_id)
+        .bind(cursor_i64)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(BranchReplayMetadata {
+            meta,
+            snapshot_epoch_gap,
+        })
+    }
+
     /// Returns (or lazily initializes) the room for `branch_id`.
     pub fn get_or_create_room(&self, branch_id: Uuid) -> Arc<BranchRoom> {
         self.rooms
@@ -620,13 +704,47 @@ impl WsHub {
     /// when `redis_url` is configured. The task reconnects with exponential backoff
     /// (`500ms..15s`) and is cancelled cleanly on room eviction / hub shutdown.
     pub async fn ensure_pubsub_subscriber(&self, branch_id: Uuid) {
+        self.spawn_pubsub_supervisor(branch_id, None).await;
+    }
+
+    /// Spawns the branch Pub/Sub subscriber with tenant DB context so reconnects and
+    /// sequence gaps trigger an authoritative DB catch-up/rehydration.
+    pub async fn ensure_pubsub_subscriber_with_catchup(
+        &self,
+        branch_id: Uuid,
+        pool: PgPool,
+        org_id: Uuid,
+        scene_id: Uuid,
+        actor_id: Uuid,
+    ) {
+        self.spawn_pubsub_supervisor(
+            branch_id,
+            Some(PubSubCatchUpContext {
+                pool,
+                org_id,
+                scene_id,
+                actor_id,
+            }),
+        )
+        .await;
+    }
+
+    async fn spawn_pubsub_supervisor(
+        &self,
+        branch_id: Uuid,
+        catch_up: Option<PubSubCatchUpContext>,
+    ) {
         let Some(redis_url) = self.redis_url.clone() else {
             return;
         };
         let room = self.get_or_create_room(branch_id);
         let mut guard = room.pubsub.lock().await;
+        let has_catch_up = catch_up.is_some();
         let needs_spawn = match guard.as_ref() {
-            Some(supervisor) => supervisor.handle.is_finished(),
+            Some(supervisor) => {
+                supervisor.handle.is_finished()
+                    || (has_catch_up && !supervisor.has_catch_up)
+            }
             None => true,
         };
         if !needs_spawn {
@@ -648,11 +766,16 @@ impl WsHub {
                 instance_id,
                 room_for_task,
                 room_tx,
+                catch_up,
                 cancel_rx,
             )
             .await;
         });
-        *guard = Some(PubSubSupervisor { cancel_tx, handle });
+        *guard = Some(PubSubSupervisor {
+            cancel_tx,
+            handle,
+            has_catch_up,
+        });
     }
 
     /// Evicts idle branch rooms (no active subscribers and last activity older than
@@ -860,76 +983,16 @@ impl WsHub {
         room: &Arc<BranchRoom>,
         target_sequence: u64,
     ) -> Result<(), AppError> {
-        if room.applied_sequence() >= target_sequence {
-            return Ok(());
-        }
-        let _guard = room.rehydrate_lock.lock().await;
-        loop {
-            let applied = room.applied_sequence();
-            if applied >= target_sequence {
-                break;
-            }
-            let rows: Vec<(i64, Vec<u8>)> = {
-                let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
-                let rows = sqlx::query_as(
-                    "SELECT branch_sequence, update_payload
-                     FROM crdt_update_log
-                     WHERE org_id = $1
-                       AND scene_id = $2
-                       AND branch_id = $3
-                       AND branch_sequence > $4
-                       AND branch_sequence <= $5
-                     ORDER BY branch_sequence ASC
-                     LIMIT 1000",
-                )
-                .bind(org_id)
-                .bind(scene_id)
-                .bind(branch_id)
-                .bind(applied as i64)
-                .bind(target_sequence as i64)
-                .fetch_all(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                rows
-            };
-            if rows.is_empty() {
-                // A merge/release snapshot may have advanced the branch sequence without
-                // a corresponding delta row; fall back to full DB rehydration in that case.
-                if room.applied_sequence() < target_sequence {
-                    self.rehydrate_branch_doc_inner(
-                        pool, org_id, scene_id, branch_id, actor_id,
-                    )
-                    .await?;
-                }
-                break;
-            }
-            let mut progressed = false;
-            {
-                let mut state = room.doc.write().unwrap_or_else(|p| p.into_inner());
-                for (seq, update_bytes) in rows {
-                    let seq = seq.max(0) as u64;
-                    if seq <= state.applied_sequence {
-                        continue;
-                    }
-                    let upd = Update::decode_v1(&update_bytes).map_err(|e| {
-                        AppError::Internal(format!("catch-up decode delta seq {seq}: {e}"))
-                    })?;
-                    {
-                        let mut ytxn = state.doc.transact_mut();
-                        ytxn.apply_update(upd).map_err(|e| {
-                            AppError::Internal(format!("catch-up apply delta seq {seq}: {e}"))
-                        })?;
-                    }
-                    state.applied_sequence = state.applied_sequence.max(seq);
-                    progressed = true;
-                }
-                state.last_active_at = Instant::now();
-            }
-            if !progressed {
-                break;
-            }
-        }
-        Ok(())
+        catch_up_room_to_inner(
+            pool,
+            org_id,
+            scene_id,
+            branch_id,
+            actor_id,
+            room,
+            target_sequence,
+        )
+        .await
     }
 
     /// Rejects raw binary GLB payloads on WebSocket frames (`FR-02` / `WORKFLOW §1.1`).
@@ -1159,14 +1222,11 @@ impl WsHub {
             message: format!("failed to decode Yrs v1 update: {e}"),
         })?;
 
-        // Ensure we have the authoritative base doc before deriving touched node paths.
+        // Ensure we have an authoritative base doc; it is caught up to the
+        // transaction's committed branch sequence before touched paths are derived.
         self.ensure_rehydrated(pool, org_id, scene_id, branch_id, actor_id)
             .await?;
         let room = self.get_or_create_room(branch_id);
-        let touched_node_paths = {
-            let state = room.doc.read().unwrap_or_else(|p| p.into_inner());
-            extract_touched_node_paths(&state.doc, update_bytes)?
-        };
 
         // Step 2: Tenant-scoped DB transaction
         let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
@@ -1233,6 +1293,27 @@ impl WsHub {
                 ),
             });
         }
+
+        // Step 4b: Catch the authoritative in-memory doc up to the branch sequence
+        // locked in this transaction BEFORE deriving touched scene.nodes paths so a
+        // stale room can never miss a locked-node edit and bypass AC-01.
+        let committed_sequence = current_seq.max(0) as u64;
+        if room.applied_sequence() < committed_sequence || !room.is_rehydrated() {
+            self.catch_up_room_to(
+                pool,
+                org_id,
+                scene_id,
+                branch_id,
+                actor_id,
+                &room,
+                committed_sequence,
+            )
+            .await?;
+        }
+        let touched_node_paths = {
+            let state = room.doc.read().unwrap_or_else(|p| p.into_inner());
+            extract_touched_node_paths(&state.doc, update_bytes)?
+        };
 
         // Step 5: Lock validation bound to actually-mutated Yrs node paths + exact proofs
         validate_node_operations_with_touched_in_tx(
@@ -1549,15 +1630,8 @@ impl WsHub {
         branch_id: Uuid,
         actor_id: Uuid,
     ) -> Result<(u64, usize), AppError> {
-        let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
-        let materialized = materialize_branch_doc_in_tx(&mut tx, org_id, scene_id, branch_id).await?;
-        tx.commit().await?;
-
-        let seq = materialized.branch_sequence;
-        let delta_count = materialized.delta_count;
         let room = self.get_or_create_room(branch_id);
-        room.swap_doc(materialized.doc, seq, true);
-        Ok((seq, delta_count))
+        rehydrate_room_from_db(pool, org_id, scene_id, branch_id, actor_id, &room).await
     }
 
     /// Reconnect catch-up (`ReplayFromSequence`): returns all durable updates strictly
@@ -1625,6 +1699,339 @@ impl WsHub {
     }
 }
 
+async fn rehydrate_room_from_db(
+    pool: &PgPool,
+    org_id: Uuid,
+    scene_id: Uuid,
+    branch_id: Uuid,
+    actor_id: Uuid,
+    room: &BranchRoom,
+) -> Result<(u64, usize), AppError> {
+    let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+    let materialized = materialize_branch_doc_in_tx(&mut tx, org_id, scene_id, branch_id).await?;
+    tx.commit().await?;
+
+    let seq = materialized.branch_sequence;
+    let delta_count = materialized.delta_count;
+    room.swap_doc(materialized.doc, seq, true);
+    Ok((seq, delta_count))
+}
+
+async fn catch_up_room_to_inner(
+    pool: &PgPool,
+    org_id: Uuid,
+    scene_id: Uuid,
+    branch_id: Uuid,
+    actor_id: Uuid,
+    room: &Arc<BranchRoom>,
+    target_sequence: u64,
+) -> Result<(), AppError> {
+    if room.applied_sequence() >= target_sequence && room.is_rehydrated() {
+        return Ok(());
+    }
+    let _guard = room.rehydrate_lock.lock().await;
+
+    if !room.is_rehydrated() {
+        rehydrate_room_from_db(pool, org_id, scene_id, branch_id, actor_id, room).await?;
+        if room.applied_sequence() >= target_sequence {
+            return Ok(());
+        }
+    }
+
+    loop {
+        let applied = room.applied_sequence();
+        if applied >= target_sequence {
+            break;
+        }
+        let rows: Vec<(i64, Vec<u8>)> = {
+            let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+            let rows = sqlx::query_as(
+                "SELECT branch_sequence, update_payload
+                 FROM crdt_update_log
+                 WHERE org_id = $1
+                   AND scene_id = $2
+                   AND branch_id = $3
+                   AND branch_sequence > $4
+                   AND branch_sequence <= $5
+                 ORDER BY branch_sequence ASC
+                 LIMIT 1000",
+            )
+            .bind(org_id)
+            .bind(scene_id)
+            .bind(branch_id)
+            .bind(applied as i64)
+            .bind(target_sequence as i64)
+            .fetch_all(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            rows
+        };
+        if rows.is_empty() {
+            // A merge/release snapshot may have advanced the branch sequence without
+            // a corresponding delta row; fall back to full DB rehydration in that case.
+            if room.applied_sequence() < target_sequence {
+                rehydrate_room_from_db(pool, org_id, scene_id, branch_id, actor_id, room).await?;
+            }
+            break;
+        }
+
+        // Reject any non-contiguous delta range (e.g. a merge/release epoch snapshot
+        // between `applied` and the next delta) and switch to full DB rehydration.
+        let mut expected = applied.saturating_add(1);
+        let mut has_gap = false;
+        for (seq, _) in &rows {
+            let seq = (*seq).max(0) as u64;
+            if seq < expected {
+                continue;
+            }
+            if seq != expected {
+                has_gap = true;
+                break;
+            }
+            expected = seq.saturating_add(1);
+        }
+        if has_gap {
+            rehydrate_room_from_db(pool, org_id, scene_id, branch_id, actor_id, room).await?;
+            break;
+        }
+
+        let mut progressed = false;
+        let mut discontinuity = false;
+        {
+            let mut state = room.doc.write().unwrap_or_else(|p| p.into_inner());
+            for (seq, update_bytes) in rows {
+                let seq = seq.max(0) as u64;
+                if seq <= state.applied_sequence {
+                    continue;
+                }
+                if seq != state.applied_sequence.saturating_add(1) {
+                    discontinuity = true;
+                    break;
+                }
+                let upd = Update::decode_v1(&update_bytes).map_err(|e| {
+                    AppError::Internal(format!("catch-up decode delta seq {seq}: {e}"))
+                })?;
+                {
+                    let mut ytxn = state.doc.transact_mut();
+                    ytxn.apply_update(upd).map_err(|e| {
+                        AppError::Internal(format!("catch-up apply delta seq {seq}: {e}"))
+                    })?;
+                }
+                state.applied_sequence = seq;
+                state.rehydrated = true;
+                state.last_active_at = Instant::now();
+                progressed = true;
+            }
+        }
+        if discontinuity {
+            rehydrate_room_from_db(pool, org_id, scene_id, branch_id, actor_id, room).await?;
+            break;
+        }
+        if !progressed {
+            if room.applied_sequence() < target_sequence {
+                rehydrate_room_from_db(pool, org_id, scene_id, branch_id, actor_id, room).await?;
+            }
+            break;
+        }
+    }
+    Ok(())
+}
+
+async fn load_branch_durable_meta(
+    pool: &PgPool,
+    org_id: Uuid,
+    scene_id: Uuid,
+    branch_id: Uuid,
+    actor_id: Uuid,
+) -> Result<BranchDurableMeta, AppError> {
+    let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
+    let row: Option<(Option<Uuid>, i64, String, bool)> = sqlx::query_as(
+        "SELECT head_snapshot_id, last_crdt_sequence, review_status::text, is_release_locked
+         FROM scene_branches
+         WHERE org_id = $1 AND scene_id = $2 AND id = $3",
+    )
+    .bind(org_id)
+    .bind(scene_id)
+    .bind(branch_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let Some((head_snapshot_id, last_crdt_sequence, review_status, is_release_locked)) = row else {
+        return Err(AppError::NotFound(format!("branch {branch_id} not found")));
+    };
+    Ok(BranchDurableMeta {
+        head_snapshot_id,
+        branch_sequence: last_crdt_sequence.max(0) as u64,
+        review_status: parse_review_status_db(&review_status),
+        is_release_locked,
+    })
+}
+
+async fn sync_room_to_db_head(
+    ctx: &PubSubCatchUpContext,
+    branch_id: Uuid,
+    room: &Arc<BranchRoom>,
+) -> Result<BranchDurableMeta, AppError> {
+    let meta = load_branch_durable_meta(
+        &ctx.pool,
+        ctx.org_id,
+        ctx.scene_id,
+        branch_id,
+        ctx.actor_id,
+    )
+    .await?;
+    catch_up_room_to_inner(
+        &ctx.pool,
+        ctx.org_id,
+        ctx.scene_id,
+        branch_id,
+        ctx.actor_id,
+        room,
+        meta.branch_sequence,
+    )
+    .await?;
+    Ok(meta)
+}
+
+fn build_branch_updated_reload_wire(
+    message_id: u64,
+    branch_id: Uuid,
+    meta: &BranchDurableMeta,
+    branch_sequence: u64,
+) -> Result<Vec<u8>, String> {
+    let event = WsEvent::BranchUpdated {
+        branch_id,
+        head_snapshot_id: meta.head_snapshot_id,
+        branch_sequence,
+        requires_full_reload: true,
+        review_status: meta.review_status,
+        is_release_locked: meta.is_release_locked,
+    };
+    build_direct_event_wire(
+        WsMessageType::BranchUpdated,
+        message_id,
+        branch_sequence,
+        &event,
+    )
+}
+
+async fn load_replay_reload_meta(
+    ws_hub: &WsHub,
+    pool: &PgPool,
+    org_id: Uuid,
+    scene_id: Uuid,
+    branch_id: Uuid,
+    actor_id: Uuid,
+    cursor: u64,
+) -> BranchDurableMeta {
+    match ws_hub
+        .load_branch_replay_metadata(pool, org_id, scene_id, branch_id, actor_id, cursor)
+        .await
+    {
+        Ok(metadata) => metadata.meta,
+        Err(error) => {
+            tracing::warn!(
+                %branch_id,
+                error = %error,
+                "failed to load branch metadata for replay full reload; using fallback metadata"
+            );
+            BranchDurableMeta {
+                head_snapshot_id: None,
+                branch_sequence: cursor,
+                review_status: ReviewStatus::Wip,
+                is_release_locked: false,
+            }
+        }
+    }
+}
+
+async fn resync_room_after_subscribe(
+    ctx: &PubSubCatchUpContext,
+    branch_id: Uuid,
+    room: &Arc<BranchRoom>,
+    room_tx: &broadcast::Sender<Vec<u8>>,
+) {
+    let was_rehydrated = room.is_rehydrated();
+    let before = room.applied_sequence();
+    match sync_room_to_db_head(ctx, branch_id, room).await {
+        Ok(meta) => {
+            let after = room.applied_sequence();
+            if !was_rehydrated || after != before {
+                if let Ok(wire) = build_branch_updated_reload_wire(
+                    0,
+                    branch_id,
+                    &meta,
+                    after.max(meta.branch_sequence),
+                ) {
+                    room.backpressure.record_attempt();
+                    let _ = room_tx.send(wire);
+                }
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                %branch_id,
+                error = %error,
+                "failed to resync branch room after Pub/Sub (re)connect"
+            );
+            room.mark_needs_rehydrate();
+        }
+    }
+}
+
+async fn resync_room_after_gap(
+    ctx: &PubSubCatchUpContext,
+    branch_id: Uuid,
+    room: &Arc<BranchRoom>,
+    room_tx: &broadcast::Sender<Vec<u8>>,
+) {
+    let before = room.applied_sequence();
+    match sync_room_to_db_head(ctx, branch_id, room).await {
+        Ok(meta) => {
+            let after = room.applied_sequence();
+            if let Ok(wire) = build_branch_updated_reload_wire(
+                0,
+                branch_id,
+                &meta,
+                after.max(meta.branch_sequence),
+            ) {
+                room.backpressure.record_attempt();
+                let _ = room_tx.send(wire);
+            }
+            tracing::info!(
+                %branch_id,
+                before,
+                after,
+                "resynced branch room after Pub/Sub sequence gap"
+            );
+        }
+        Err(error) => {
+            tracing::error!(
+                %branch_id,
+                error = %error,
+                "branch room gap catch-up failed; marking for rehydration"
+            );
+            room.mark_needs_rehydrate();
+            if let Ok(meta) = load_branch_durable_meta(
+                &ctx.pool,
+                ctx.org_id,
+                ctx.scene_id,
+                branch_id,
+                ctx.actor_id,
+            )
+            .await
+            {
+                if let Ok(wire) =
+                    build_branch_updated_reload_wire(0, branch_id, &meta, before)
+                {
+                    room.backpressure.record_attempt();
+                    let _ = room_tx.send(wire);
+                }
+            }
+        }
+    }
+}
+
 /// Validates that a replay cursor fits in PostgreSQL BIGINT (`SA3-05`).
 pub fn replay_cursor_to_i64(last_acked_branch_sequence: u64) -> Result<i64, AppError> {
     i64::try_from(last_acked_branch_sequence).map_err(|_| AppError::BadRequest {
@@ -1681,6 +2088,7 @@ async fn run_pubsub_supervisor(
     instance_id: Uuid,
     room: Arc<BranchRoom>,
     room_tx: broadcast::Sender<Vec<u8>>,
+    catch_up: Option<PubSubCatchUpContext>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let durable_ch = format!("tessera:branch:{branch_id}:durable");
@@ -1732,6 +2140,14 @@ async fn run_pubsub_supervisor(
         };
 
         tracing::info!(%branch_id, "subscribed to branch Redis Pub/Sub channels");
+        // Resync/catch up the active room after every successful subscribe/reconnect so
+        // updates committed while disconnected are never silently dropped.
+        if let Some(ctx) = catch_up.as_ref() {
+            resync_room_after_subscribe(ctx, branch_id, &room, &room_tx).await;
+            if *cancel_rx.borrow() {
+                break 'outer;
+            }
+        }
         let mut stream = pubsub.on_message();
         loop {
             tokio::select! {
@@ -1746,11 +2162,25 @@ async fn run_pubsub_supervisor(
                         Some(msg) => {
                             let raw = msg.get_payload_bytes();
                             match route_pubsub_payload(&room, branch_id, instance_id, raw) {
-                                Ok(Some(frame_bytes)) => {
+                                Ok(PubSubRoute::Forward(frame_bytes)) => {
                                     room.backpressure.record_attempt();
                                     let _ = room_tx.send(frame_bytes);
                                 }
-                                Ok(None) => {}
+                                Ok(PubSubRoute::Ignored) => {}
+                                Ok(PubSubRoute::GapDetected { expected, received }) => {
+                                    tracing::warn!(
+                                        %branch_id,
+                                        expected,
+                                        received,
+                                        "non-contiguous remote CrdtUpdate sequence; triggering DB catch-up"
+                                    );
+                                    if let Some(ctx) = catch_up.as_ref() {
+                                        resync_room_after_gap(ctx, branch_id, &room, &room_tx)
+                                            .await;
+                                    } else {
+                                        room.mark_needs_rehydrate();
+                                    }
+                                }
                                 Err(error) => {
                                     tracing::warn!(
                                         %branch_id,
@@ -1783,28 +2213,35 @@ fn route_pubsub_payload(
     expected_branch_id: Uuid,
     self_instance_id: Uuid,
     raw: &[u8],
-) -> Result<Option<Vec<u8>>, AppError> {
+) -> Result<PubSubRoute, AppError> {
     let Some(frame_bytes) = unwrap_pubsub_envelope(self_instance_id, raw) else {
-        return Ok(None);
+        return Ok(PubSubRoute::Ignored);
     };
     let frame = decode_frame(&frame_bytes).map_err(|e| AppError::BadRequest {
         code: "ERR_INVALID_WS_FRAME",
         message: format!("invalid Redis Pub/Sub WS frame: {e}"),
     })?;
-    handle_remote_pubsub_frame(room, expected_branch_id, &frame)?;
-    Ok(Some(frame_bytes))
+    match handle_remote_pubsub_frame(room, expected_branch_id, &frame)? {
+        RemoteFrameOutcome::Forward => Ok(PubSubRoute::Forward(frame_bytes)),
+        RemoteFrameOutcome::Ignored => Ok(PubSubRoute::Ignored),
+        RemoteFrameOutcome::GapDetected { expected, received } => {
+            Ok(PubSubRoute::GapDetected { expected, received })
+        }
+    }
 }
 
 /// Applies an already-validated remote frame to the in-memory room state before it is
 /// forwarded to local subscribers:
-/// - durable `CrdtUpdate` -> decode `WsEvent`, decode `yrs::Update`, apply to `room.doc`
-///   and advance `applied_sequence = max(applied_sequence, frame.branch_sequence)` (`AUDIT-P0-05`).
+/// - durable `CrdtUpdate` must be contiguous (`seq == applied_sequence + 1`): duplicates
+///   (`seq <= applied_sequence`) are ignored, and gaps (`seq > applied_sequence + 1`)
+///   mark the room for DB catch-up/rehydration WITHOUT advancing `applied_sequence`
+///   (`AUDIT-P0-05`).
 /// - `BranchUpdated` with `requires_full_reload = true` -> mark room for DB rehydration (`AUDIT-P0-06`).
 fn handle_remote_pubsub_frame(
     room: &BranchRoom,
     expected_branch_id: Uuid,
     frame: &WsFrame,
-) -> Result<(), AppError> {
+) -> Result<RemoteFrameOutcome, AppError> {
     match frame.header.message_type {
         WsMessageType::CrdtUpdate => {
             let event: WsEvent = serde_json::from_slice(&frame.payload).map_err(|e| {
@@ -1830,11 +2267,26 @@ fn handle_remote_pubsub_frame(
                     message: "remote CRDT update branch_id does not match Pub/Sub channel".into(),
                 });
             }
+
+            let mut state = room.doc.write().unwrap_or_else(|p| p.into_inner());
+            let received = frame.header.branch_sequence;
+            let applied = state.applied_sequence;
+            if received <= applied {
+                return Ok(RemoteFrameOutcome::Ignored);
+            }
+            if received != applied.saturating_add(1) {
+                state.rehydrated = false;
+                state.last_active_at = Instant::now();
+                return Ok(RemoteFrameOutcome::GapDetected {
+                    expected: applied.saturating_add(1),
+                    received,
+                });
+            }
+
             let update = Update::decode_v1(&update_bytes).map_err(|e| AppError::BadRequest {
                 code: "ERR_INVALID_YRS_UPDATE",
                 message: format!("failed to decode remote Yrs update: {e}"),
             })?;
-            let mut state = room.doc.write().unwrap_or_else(|p| p.into_inner());
             {
                 let mut ytxn = state.doc.transact_mut();
                 ytxn.apply_update(update).map_err(|e| {
@@ -1844,11 +2296,9 @@ fn handle_remote_pubsub_frame(
                     }
                 })?;
             }
-            state.applied_sequence = state
-                .applied_sequence
-                .max(frame.header.branch_sequence);
+            state.applied_sequence = received;
             state.last_active_at = Instant::now();
-            Ok(())
+            Ok(RemoteFrameOutcome::Forward)
         }
         WsMessageType::BranchUpdated => {
             let event: WsEvent = serde_json::from_slice(&frame.payload).map_err(|e| {
@@ -1878,9 +2328,9 @@ fn handle_remote_pubsub_frame(
             if requires_full_reload {
                 room.mark_needs_rehydrate();
             }
-            Ok(())
+            Ok(RemoteFrameOutcome::Forward)
         }
-        _ => Ok(()),
+        _ => Ok(RemoteFrameOutcome::Forward),
     }
 }
 
@@ -2047,7 +2497,16 @@ async fn handle_ws_connection(
     display_name: String,
     can_mutate: bool,
 ) {
-    state.ws_hub.ensure_pubsub_subscriber(branch_id).await;
+    state
+        .ws_hub
+        .ensure_pubsub_subscriber_with_catchup(
+            branch_id,
+            state.db.clone(),
+            org_id,
+            scene_id,
+            user_id,
+        )
+        .await;
     let room = state.ws_hub.get_or_create_room(branch_id);
     room.mark_subscriber_joined();
     let mut room_rx = room.tx.subscribe();
@@ -2562,7 +3021,8 @@ async fn handle_ws_connection(
                         let mut replay_ok = true;
 
                         // When starting from sequence 0, send full rehydrated room state first
-                        // if it fits inside the 256 KiB WS frame cap; otherwise advise REST snapshot bootstrap.
+                        // if it fits inside the 256 KiB WS frame cap; an oversized frame aborts
+                        // replay with BranchUpdated{requires_full_reload:true} instead of an ACK.
                         if req.last_acked_branch_sequence == 0 {
                             match state
                                 .ws_hub
@@ -2599,20 +3059,35 @@ async fn handle_ws_connection(
                                                 highest_seq = highest_seq.max(sequence);
                                                 req.last_acked_branch_sequence = sequence;
                                             }
-                                            Err(_) => {
+                                            Err(error) => {
+                                                tracing::warn!(
+                                                    %branch_id,
+                                                    branch_sequence = sequence,
+                                                    error = %error,
+                                                    "failed to encode replay snapshot frame; requesting full reload"
+                                                );
                                                 replay_ok = false;
-                                                if send_ack(
-                                                    &direct_tx,
-                                                    &error_ack(
-                                                        msg_id,
-                                                        None,
-                                                        "ERR_SNAPSHOT_TOO_LARGE_USE_REST",
-                                                    ),
-                                                    frame.header.correlation_id,
+                                                let meta = load_replay_reload_meta(
+                                                    &state.ws_hub,
+                                                    &state.db,
+                                                    org_id,
+                                                    scene_id,
+                                                    branch_id,
+                                                    user_id,
+                                                    highest_seq,
                                                 )
-                                                .is_err()
-                                                {
-                                                    break 'conn;
+                                                .await;
+                                                if let Ok(wire) = build_branch_updated_reload_wire(
+                                                    msg_id,
+                                                    branch_id,
+                                                    &meta,
+                                                    meta.branch_sequence,
+                                                ) {
+                                                    if send_direct_bytes(&direct_tx, wire)
+                                                        .is_err()
+                                                    {
+                                                        break 'conn;
+                                                    }
                                                 }
                                             }
                                         }
@@ -2621,6 +3096,56 @@ async fn handle_ws_connection(
                                         req.last_acked_branch_sequence = sequence;
                                     }
                                 }
+                                Err(err) => {
+                                    replay_ok = false;
+                                    if send_ack(
+                                        &direct_tx,
+                                        &error_ack(msg_id, None, err.code()),
+                                        frame.header.correlation_id,
+                                    )
+                                    .is_err()
+                                    {
+                                        break 'conn;
+                                    }
+                                }
+                            }
+                        }
+
+                        // Never silently skip a snapshot/merge epoch absent from
+                        // crdt_update_log: advise full reload instead.
+                        if replay_ok {
+                            match state
+                                .ws_hub
+                                .load_branch_replay_metadata(
+                                    &state.db,
+                                    org_id,
+                                    scene_id,
+                                    branch_id,
+                                    user_id,
+                                    req.last_acked_branch_sequence,
+                                )
+                                .await
+                            {
+                                Ok(metadata) if metadata.snapshot_epoch_gap => {
+                                    replay_ok = false;
+                                    tracing::info!(
+                                        %branch_id,
+                                        client_cursor = req.last_acked_branch_sequence,
+                                        latest_sequence = metadata.meta.branch_sequence,
+                                        "replay requested across snapshot/merge epoch; sending BranchUpdated full reload"
+                                    );
+                                    if let Ok(wire) = build_branch_updated_reload_wire(
+                                        msg_id,
+                                        branch_id,
+                                        &metadata.meta,
+                                        metadata.meta.branch_sequence,
+                                    ) {
+                                        if send_direct_bytes(&direct_tx, wire).is_err() {
+                                            break 'conn;
+                                        }
+                                    }
+                                }
+                                Ok(_) => {}
                                 Err(err) => {
                                     replay_ok = false;
                                     if send_ack(
@@ -2649,8 +3174,8 @@ async fn handle_ws_connection(
                                 .await
                             {
                                 Ok(deltas) => {
+                                    let mut replay_aborted = false;
                                     for d in deltas {
-                                        highest_seq = highest_seq.max(d.branch_sequence);
                                         let evt = WsEvent::CrdtUpdate {
                                             branch_id,
                                             client_op_id: d.client_op_id,
@@ -2669,78 +3194,49 @@ async fn handle_ws_connection(
                                                 {
                                                     break 'conn;
                                                 }
+                                                highest_seq =
+                                                    highest_seq.max(d.branch_sequence);
                                             }
                                             Err(error) => {
                                                 tracing::warn!(
                                                     %branch_id,
                                                     branch_sequence = d.branch_sequence,
                                                     error = %error,
-                                                    "failed to encode replay delta frame"
+                                                    "failed to encode replay delta frame; aborting replay and requesting full reload"
                                                 );
-                                            }
-                                        }
-                                    }
-                                    if let Ok(locks) = list_active_node_locks(
-                                        &state.db, org_id, scene_id, branch_id, user_id,
-                                    )
-                                    .await
-                                    {
-                                        for lock in locks {
-                                            let evt = WsEvent::NodeLockAcquired {
-                                                branch_id,
-                                                node_uuid_path: lock.node_uuid_path.clone(),
-                                                holder_user_id: lock.holder_user_id,
-                                                holder_session_id: lock.holder_session_id,
-                                                acquire_request_id: Uuid::nil(),
-                                                fencing_token: lock.fencing_token,
-                                                expires_at_epoch_ms: lock
-                                                    .expires_at
-                                                    .timestamp_millis()
-                                                    .max(0)
-                                                    as u64,
-                                            };
-                                            match build_direct_event_wire(
-                                                WsMessageType::NodeLockAcquired,
-                                                lock.fencing_token,
-                                                highest_seq,
-                                                &evt,
-                                            ) {
-                                                Ok(wire) => {
+                                                replay_aborted = true;
+                                                let meta = load_replay_reload_meta(
+                                                    &state.ws_hub,
+                                                    &state.db,
+                                                    org_id,
+                                                    scene_id,
+                                                    branch_id,
+                                                    user_id,
+                                                    highest_seq,
+                                                )
+                                                .await;
+                                                if let Ok(wire) = build_branch_updated_reload_wire(
+                                                    msg_id,
+                                                    branch_id,
+                                                    &meta,
+                                                    meta.branch_sequence.max(highest_seq),
+                                                ) {
                                                     if send_direct_bytes(&direct_tx, wire)
                                                         .is_err()
                                                     {
                                                         break 'conn;
                                                     }
                                                 }
-                                                Err(error) => {
-                                                    tracing::warn!(
-                                                        %branch_id,
-                                                        node = %lock.node_uuid_path,
-                                                        error = %error,
-                                                        "failed to encode active lock replay frame"
-                                                    );
-                                                }
+                                                break;
                                             }
                                         }
                                     }
-                                    if send_ack(
-                                        &direct_tx,
-                                        &FrameAck {
-                                            acked_message_id: msg_id,
-                                            client_op_id: None,
-                                            branch_sequence: highest_seq,
-                                            accepted: true,
-                                            error_code: None,
-                                            fencing_token: None,
-                                        },
-                                        frame.header.correlation_id,
-                                    )
-                                    .is_err()
-                                    {
-                                        break 'conn;
+                                    if replay_aborted {
+                                        replay_ok = false;
                                     }
                                 }
                                 Err(err) => {
+                                    replay_ok = false;
                                     if send_ack(
                                         &direct_tx,
                                         &error_ack(msg_id, None, err.code()),
@@ -2751,6 +3247,66 @@ async fn handle_ws_connection(
                                         break 'conn;
                                     }
                                 }
+                            }
+                        }
+
+                        if replay_ok {
+                            if let Ok(locks) = list_active_node_locks(
+                                &state.db, org_id, scene_id, branch_id, user_id,
+                            )
+                            .await
+                            {
+                                for lock in locks {
+                                    let evt = WsEvent::NodeLockAcquired {
+                                        branch_id,
+                                        node_uuid_path: lock.node_uuid_path.clone(),
+                                        holder_user_id: lock.holder_user_id,
+                                        holder_session_id: lock.holder_session_id,
+                                        acquire_request_id: Uuid::nil(),
+                                        fencing_token: lock.fencing_token,
+                                        expires_at_epoch_ms: lock
+                                            .expires_at
+                                            .timestamp_millis()
+                                            .max(0)
+                                            as u64,
+                                    };
+                                    match build_direct_event_wire(
+                                        WsMessageType::NodeLockAcquired,
+                                        lock.fencing_token,
+                                        highest_seq,
+                                        &evt,
+                                    ) {
+                                        Ok(wire) => {
+                                            if send_direct_bytes(&direct_tx, wire).is_err() {
+                                                break 'conn;
+                                            }
+                                        }
+                                        Err(error) => {
+                                            tracing::warn!(
+                                                %branch_id,
+                                                node = %lock.node_uuid_path,
+                                                error = %error,
+                                                "failed to encode active lock replay frame"
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            if send_ack(
+                                &direct_tx,
+                                &FrameAck {
+                                    acked_message_id: msg_id,
+                                    client_op_id: None,
+                                    branch_sequence: highest_seq,
+                                    accepted: true,
+                                    error_code: None,
+                                    fencing_token: None,
+                                },
+                                frame.header.correlation_id,
+                            )
+                            .is_err()
+                            {
+                                break 'conn;
                             }
                         }
                     }
@@ -2947,16 +3503,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn remote_crdt_update_frame_is_applied_to_branch_room_doc() {
-        let room = BranchRoom::new();
-        let branch_id = Uuid::new_v4();
-
+    fn crdt_update_frame(
+        branch_id: Uuid,
+        sequence: u64,
+        text: &str,
+    ) -> WsFrame {
         let doc = Doc::new();
         {
             let txt = doc.get_or_insert_text("scene_log");
             let mut txn = doc.transact_mut();
-            txt.insert(&mut txn, 0, "from-peer");
+            txt.insert(&mut txn, 0, text);
         }
         let update_bytes = doc
             .transact()
@@ -2969,21 +3525,62 @@ mod tests {
             update_bytes,
             lock_proofs: vec![],
         };
-        let payload = serde_json::to_vec(&event).unwrap();
-        let frame =
-            WsFrame::new_reliable(WsMessageType::CrdtUpdate, 7, 0, 4, payload, false).unwrap();
+        WsFrame::new_reliable(
+            WsMessageType::CrdtUpdate,
+            7,
+            0,
+            sequence,
+            serde_json::to_vec(&event).unwrap(),
+            false,
+        )
+        .unwrap()
+    }
 
-        handle_remote_pubsub_frame(&room, branch_id, &frame).unwrap();
-        assert_eq!(room.applied_sequence(), 4);
+    #[test]
+    fn remote_crdt_update_frame_is_applied_contiguously_and_ignores_duplicates() {
+        let room = BranchRoom::new();
+        let branch_id = Uuid::new_v4();
+
+        let frame = crdt_update_frame(branch_id, 1, "from-peer");
+        assert_eq!(
+            handle_remote_pubsub_frame(&room, branch_id, &frame).unwrap(),
+            RemoteFrameOutcome::Forward
+        );
+        assert_eq!(room.applied_sequence(), 1);
         {
             let state = room.doc.read().unwrap();
             let txt = state.doc.get_or_insert_text("scene_log");
             assert_eq!(txt.get_string(&state.doc.transact()), "from-peer");
         }
+
+        // Replayed/duplicate sequence is ignored and never regresses state.
+        assert_eq!(
+            handle_remote_pubsub_frame(&room, branch_id, &frame).unwrap(),
+            RemoteFrameOutcome::Ignored
+        );
+        assert_eq!(room.applied_sequence(), 1);
     }
 
     #[test]
-    fn remote_pubsub_route_rejects_undecodable_payloads() {
+    fn remote_crdt_update_gap_is_detected_without_advancing_sequence() {
+        let room = BranchRoom::new();
+        let branch_id = Uuid::new_v4();
+        let room = Arc::new(room);
+
+        let frame = crdt_update_frame(branch_id, 4, "gap-peer");
+        assert_eq!(
+            handle_remote_pubsub_frame(&room, branch_id, &frame).unwrap(),
+            RemoteFrameOutcome::GapDetected {
+                expected: 1,
+                received: 4,
+            }
+        );
+        assert_eq!(room.applied_sequence(), 0);
+        assert!(!room.is_rehydrated());
+    }
+
+    #[test]
+    fn remote_pubsub_route_rejects_undecodable_payloads_and_enforces_contiguous_sequence() {
         let room = BranchRoom::new();
         let branch_id = Uuid::new_v4();
         let self_id = Uuid::new_v4();
@@ -2994,43 +3591,41 @@ mod tests {
 
         // Self-originated envelope is dropped silently.
         let raw = wrap_pubsub_envelope(self_id, b"anything");
-        assert!(route_pubsub_payload(&room, branch_id, self_id, &raw)
-            .unwrap()
-            .is_none());
+        assert!(matches!(
+            route_pubsub_payload(&room, branch_id, self_id, &raw).unwrap(),
+            PubSubRoute::Ignored
+        ));
 
-        // A valid frame wrapped by another instance is decoded and returned for forwarding.
-        let doc = Doc::new();
-        {
-            let txt = doc.get_or_insert_text("scene_log");
-            let mut txn = doc.transact_mut();
-            txt.insert(&mut txn, 0, "peer-2");
-        }
-        let update_bytes = doc
-            .transact()
-            .encode_state_as_update_v1(&StateVector::default());
-        let event = WsEvent::CrdtUpdate {
-            branch_id,
-            client_op_id: Uuid::new_v4(),
-            payload_hash: hex::encode(Sha256::digest(&update_bytes)),
-            update_bytes,
-            lock_proofs: vec![],
-        };
-        let frame = WsFrame::new_reliable(
-            WsMessageType::CrdtUpdate,
-            1,
-            0,
-            2,
-            serde_json::to_vec(&event).unwrap(),
-            false,
-        )
-        .unwrap();
+        // A contiguous frame wrapped by another instance is forwarded.
+        let frame = crdt_update_frame(branch_id, 1, "peer-1");
         let wire = encode_frame(&frame).unwrap();
         let raw = wrap_pubsub_envelope(other_id, &wire);
-        let forwarded = route_pubsub_payload(&room, branch_id, self_id, &raw)
-            .unwrap()
-            .expect("valid remote frame must be forwarded");
-        assert_eq!(forwarded, wire);
-        assert_eq!(room.applied_sequence(), 2);
+        match route_pubsub_payload(&room, branch_id, self_id, &raw).unwrap() {
+            PubSubRoute::Forward(forwarded) => assert_eq!(forwarded, wire),
+            _ => panic!("expected contiguous legal frame to be forwarded"),
+        }
+        assert_eq!(room.applied_sequence(), 1);
+
+        // Duplicate sequence is ignored.
+        let dup_raw = wrap_pubsub_envelope(other_id, &wire);
+        assert!(matches!(
+            route_pubsub_payload(&room, branch_id, self_id, &dup_raw).unwrap(),
+            PubSubRoute::Ignored
+        ));
+
+        // Non-contiguous sequence yields a gap signal and does not advance state.
+        let gap_frame = crdt_update_frame(branch_id, 3, "peer-3");
+        let gap_wire = encode_frame(&gap_frame).unwrap();
+        let gap_raw = wrap_pubsub_envelope(other_id, &gap_wire);
+        assert!(matches!(
+            route_pubsub_payload(&room, branch_id, self_id, &gap_raw).unwrap(),
+            PubSubRoute::GapDetected {
+                expected: 2,
+                received: 3,
+            }
+        ));
+        assert_eq!(room.applied_sequence(), 1);
+        assert!(!room.is_rehydrated());
     }
 
     #[test]

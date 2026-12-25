@@ -589,6 +589,7 @@ pub async fn complete_multipart_upload(
                 let _ = s3
                     .abort_multipart_upload(&s3.buckets.raw, &key, &upload_id)
                     .await;
+                let _ = s3.delete_object(&s3.buckets.raw, &key).await;
                 release_session_reservation_and_set_status(
                     pool,
                     claims.org_id,
@@ -912,19 +913,29 @@ pub async fn clean_expired_upload_sessions_once(
 
     let count = rows.len();
     for (session_id, org_id, upload_id, key) in rows {
-        if upload_id == PENDING_MULTIPART_UPLOAD_ID {
-            continue;
+        if upload_id != PENDING_MULTIPART_UPLOAD_ID {
+            if let Err(err) = s3
+                .abort_multipart_upload(&s3.buckets.raw, &key, &upload_id)
+                .await
+            {
+                tracing::warn!(
+                    org_id = %org_id,
+                    session_id = %session_id,
+                    key = %key,
+                    error = %err,
+                    "failed to abort expired multipart upload in MinIO"
+                );
+            }
         }
-        if let Err(err) = s3
-            .abort_multipart_upload(&s3.buckets.raw, &key, &upload_id)
-            .await
-        {
+        // 404-tolerant delete ensures objects finalized right before a crash
+        // are never orphaned under the raw prefix.
+        if let Err(err) = s3.delete_object(&s3.buckets.raw, &key).await {
             tracing::warn!(
                 org_id = %org_id,
                 session_id = %session_id,
                 key = %key,
                 error = %err,
-                "failed to abort expired multipart upload in MinIO"
+                "failed to delete residual object for expired upload session in MinIO"
             );
         }
     }
@@ -951,19 +962,27 @@ pub async fn clean_tenant_expired_upload_sessions_once(
 
     let count = rows.len();
     for (session_id, row_org_id, upload_id, key) in rows {
-        if upload_id == PENDING_MULTIPART_UPLOAD_ID {
-            continue;
+        if upload_id != PENDING_MULTIPART_UPLOAD_ID {
+            if let Err(err) = s3
+                .abort_multipart_upload(&s3.buckets.raw, &key, &upload_id)
+                .await
+            {
+                tracing::warn!(
+                    org_id = %row_org_id,
+                    session_id = %session_id,
+                    key = %key,
+                    error = %err,
+                    "failed to abort tenant expired multipart upload in MinIO"
+                );
+            }
         }
-        if let Err(err) = s3
-            .abort_multipart_upload(&s3.buckets.raw, &key, &upload_id)
-            .await
-        {
+        if let Err(err) = s3.delete_object(&s3.buckets.raw, &key).await {
             tracing::warn!(
                 org_id = %row_org_id,
                 session_id = %session_id,
                 key = %key,
                 error = %err,
-                "failed to abort tenant expired multipart upload in MinIO"
+                "failed to delete residual object for tenant expired upload session in MinIO"
             );
         }
     }

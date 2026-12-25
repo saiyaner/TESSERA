@@ -13,6 +13,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use redis::aio::ConnectionManager;
 use redis::AsyncCommands;
 use sha2::{Digest, Sha256};
+use shared_protocol::rest::{ArtifactType, ReviewStatus};
 use shared_protocol::ws::{encode_frame, WsEvent, WsFrame, WsMessageType};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -211,6 +212,240 @@ struct ClaimedOutboxEvent {
     payload: serde_json::Value,
 }
 
+struct BranchDurableMeta {
+    head_snapshot_id: Option<Uuid>,
+    branch_sequence: u64,
+    review_status: ReviewStatus,
+    is_release_locked: bool,
+}
+
+fn parse_review_status(raw: &str) -> ReviewStatus {
+    match raw {
+        "QA_GATE" => ReviewStatus::QaGate,
+        "CLIENT_REVIEW" => ReviewStatus::ClientReview,
+        "APPROVED" => ReviewStatus::Approved,
+        "REJECTED" => ReviewStatus::Rejected,
+        _ => ReviewStatus::Wip,
+    }
+}
+
+async fn load_branch_durable_meta(
+    pool: &PgPool,
+    org_id: Uuid,
+    branch_id: Uuid,
+) -> Result<Option<BranchDurableMeta>, WorkerError> {
+    let mut tx = begin_worker_org_tx(pool, org_id).await?;
+    let row: Option<(Option<Uuid>, i64, String, bool)> = sqlx::query_as(
+        "SELECT head_snapshot_id, last_crdt_sequence, review_status::text, is_release_locked
+         FROM scene_branches
+         WHERE org_id = $1 AND id = $2",
+    )
+    .bind(org_id)
+    .bind(branch_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(row.map(|(head, seq, review, locked)| BranchDurableMeta {
+        head_snapshot_id: head,
+        branch_sequence: seq.max(0) as u64,
+        review_status: parse_review_status(&review),
+        is_release_locked: locked,
+    }))
+}
+
+fn payload_uuid(payload: &serde_json::Value, key: &str) -> Option<Uuid> {
+    payload
+        .get(key)
+        .and_then(|value| value.as_str())
+        .and_then(|raw| Uuid::parse_str(raw).ok())
+}
+
+fn payload_u64(payload: &serde_json::Value, key: &str) -> Option<u64> {
+    payload.get(key).and_then(|value| value.as_u64())
+}
+
+fn encode_ws_event_frame(
+    message_type: WsMessageType,
+    message_id: u64,
+    branch_sequence: u64,
+    event: &WsEvent,
+) -> Result<Vec<u8>, WorkerError> {
+    let payload = serde_json::to_vec(event)
+        .map_err(|err| WorkerError::Internal(format!("serialize durable WS event: {err}")))?;
+    let frame = WsFrame::new_reliable(
+        message_type,
+        message_id,
+        0,
+        branch_sequence,
+        payload,
+        false,
+    )
+    .map_err(|err| WorkerError::Internal(format!("build durable WS frame: {err}")))?;
+    encode_frame(&frame)
+        .map_err(|err| WorkerError::Internal(format!("encode durable WS frame: {err}")))
+}
+
+async fn build_branch_updated_frame(
+    pool: &PgPool,
+    org_id: Uuid,
+    branch_id: Uuid,
+    override_sequence: Option<u64>,
+    override_head_snapshot_id: Option<Uuid>,
+) -> Result<Option<(Uuid, Vec<u8>)>, WorkerError> {
+    let Some(meta) = load_branch_durable_meta(pool, org_id, branch_id).await? else {
+        return Ok(None);
+    };
+    let branch_sequence = override_sequence.unwrap_or(meta.branch_sequence);
+    let event = WsEvent::BranchUpdated {
+        branch_id,
+        head_snapshot_id: override_head_snapshot_id.or(meta.head_snapshot_id),
+        branch_sequence,
+        requires_full_reload: true,
+        review_status: meta.review_status,
+        is_release_locked: meta.is_release_locked,
+    };
+    let wire = encode_ws_event_frame(
+        WsMessageType::BranchUpdated,
+        branch_sequence,
+        branch_sequence,
+        &event,
+    )?;
+    Ok(Some((branch_id, wire)))
+}
+
+/// Builds a branch-scoped durable binary WS frame for an outbox event so that active
+/// `ws_hub` rooms subscribed to `tessera:branch:{branch_id}:durable` receive merge,
+/// worker, lock-reaper fallback, and `CrdtUpdateCommitted` outbox events end-to-end.
+async fn build_outbox_branch_frame(
+    pool: &PgPool,
+    org_id: &Uuid,
+    aggregate_type: &str,
+    aggregate_id: &Uuid,
+    event_type: &str,
+    payload: &serde_json::Value,
+) -> Result<Option<(Uuid, Vec<u8>)>, WorkerError> {
+    let branch_from_payload = payload_uuid(payload, "branch_id");
+    let branch_from_aggregate = (aggregate_type == "scene_branch").then_some(*aggregate_id);
+
+    match event_type {
+        "CrdtUpdateCommitted" => {
+            let Some(branch_id) = branch_from_payload.or(branch_from_aggregate) else {
+                return Ok(None);
+            };
+            build_branch_updated_frame(
+                pool,
+                *org_id,
+                branch_id,
+                payload_u64(payload, "branch_sequence"),
+                None,
+            )
+            .await
+        }
+        "BranchMerged" => {
+            let branch_id = payload_uuid(payload, "target_branch_id")
+                .or(branch_from_payload)
+                .or(branch_from_aggregate);
+            let Some(branch_id) = branch_id else {
+                return Ok(None);
+            };
+            build_branch_updated_frame(
+                pool,
+                *org_id,
+                branch_id,
+                payload_u64(payload, "branch_sequence"),
+                payload_uuid(payload, "merged_snapshot_id"),
+            )
+            .await
+        }
+        "ReleaseApprovedAndLocked" => {
+            let Some(branch_id) = branch_from_payload.or(branch_from_aggregate) else {
+                return Ok(None);
+            };
+            build_branch_updated_frame(
+                pool,
+                *org_id,
+                branch_id,
+                payload_u64(payload, "branch_sequence"),
+                payload_uuid(payload, "release_snapshot_id"),
+            )
+            .await
+        }
+        "NodeLockExpired" => {
+            let Some(branch_id) = branch_from_payload.or(branch_from_aggregate) else {
+                return Ok(None);
+            };
+            let Some(node_uuid_path) = payload
+                .get("node_uuid_path")
+                .and_then(|value| value.as_str())
+            else {
+                return Ok(None);
+            };
+            let fencing_token = payload_u64(payload, "fencing_token").unwrap_or(0);
+            let event = WsEvent::NodeLockExpired {
+                branch_id,
+                node_uuid_path: node_uuid_path.to_string(),
+                fencing_token,
+            };
+            let wire = encode_ws_event_frame(
+                WsMessageType::NodeLockExpired,
+                fencing_token,
+                0,
+                &event,
+            )?;
+            Ok(Some((branch_id, wire)))
+        }
+        "ASSET_PROCESSING_COMPLETED" => {
+            let Some(branch_id) = branch_from_payload.or(branch_from_aggregate) else {
+                return Ok(None);
+            };
+            let asset_version_id = payload_uuid(payload, "asset_version_id");
+            let artifact_type = payload
+                .get("artifact_type")
+                .and_then(|value| serde_json::from_value::<ArtifactType>(value.clone()).ok());
+            let storage_key = payload
+                .get("storage_key")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+            let sha256_hash = payload
+                .get("sha256_hash")
+                .and_then(|value| value.as_str())
+                .map(str::to_string);
+
+            if let (Some(asset_version_id), Some(artifact_type), Some(storage_key), Some(sha256_hash)) =
+                (asset_version_id, artifact_type, storage_key, sha256_hash)
+            {
+                let branch_sequence = load_branch_durable_meta(pool, *org_id, branch_id)
+                    .await?
+                    .map(|meta| meta.branch_sequence)
+                    .unwrap_or(0);
+                let event = WsEvent::AssetProcessingCompleted {
+                    org_id: *org_id,
+                    branch_id,
+                    asset_version_id,
+                    artifact_type,
+                    storage_key,
+                    sha256_hash,
+                };
+                let wire = encode_ws_event_frame(
+                    WsMessageType::AssetProcessingCompleted,
+                    branch_sequence,
+                    branch_sequence,
+                    &event,
+                )?;
+                Ok(Some((branch_id, wire)))
+            } else {
+                build_branch_updated_frame(pool, *org_id, branch_id, None, None).await
+            }
+        }
+        _ => {
+            let Some(branch_id) = branch_from_payload.or(branch_from_aggregate) else {
+                return Ok(None);
+            };
+            build_branch_updated_frame(pool, *org_id, branch_id, None, None).await
+        }
+    }
+}
+
 async fn process_outbox_event(
     pool: &PgPool,
     redis: &ConnectionManager,
@@ -242,37 +477,75 @@ async fn process_outbox_event(
         }
     };
 
-    let channel = format!("tessera:org:{org_id}:outbox");
-    let mut rconn = redis.clone();
-    let pub_res: Result<i64, _> = rconn.publish(&channel, &raw).await;
-
-    match pub_res {
-        Ok(_) => {
-            let mut tx = begin_worker_org_tx(pool, org_id).await?;
-            let res = sqlx::query(
-                "UPDATE outbox_events
-                 SET status = 'PUBLISHED', published_at = NOW()
-                 WHERE org_id = $1 AND id = $2 AND status = 'PROCESSING'",
-            )
-            .bind(org_id)
-            .bind(event_id)
-            .execute(&mut *tx)
-            .await?;
-            tx.commit().await?;
-            Ok(res.rows_affected() == 1)
-        }
+    let branch_frame = match build_outbox_branch_frame(
+        pool,
+        &org_id,
+        &aggregate_type,
+        &aggregate_id,
+        &event_type,
+        &payload,
+    )
+    .await
+    {
+        Ok(frame) => frame,
         Err(err) => {
-            let msg = err.to_string();
+            let msg = format!("build branch durable outbox frame: {err}");
             tracing::error!(
                 %event_id,
                 %org_id,
                 error = %err,
-                "outbox Redis publish failed; marking FAILED with backoff"
+                "outbox branch durable frame build failed; marking FAILED with backoff"
             );
             mark_outbox_event_failed(pool, org_id, event_id, &msg).await?;
-            Ok(false)
+            return Ok(false);
+        }
+    };
+
+    let channel = format!("tessera:org:{org_id}:outbox");
+    let mut rconn = redis.clone();
+    let mut publish_error: Option<String> = match rconn
+        .publish::<_, _, i64>(&channel, &raw)
+        .await
+    {
+        Ok(_) => None,
+        Err(err) => Some(format!("org outbox Redis publish failed: {err}")),
+    };
+
+    if publish_error.is_none() {
+        if let Some((branch_id, wire)) = branch_frame {
+            let branch_channel = format!("tessera:branch:{branch_id}:durable");
+            if let Err(err) = rconn
+                .publish::<_, _, i64>(&branch_channel, wire)
+                .await
+            {
+                publish_error = Some(format!("branch durable Redis publish failed: {err}"));
+            }
         }
     }
+
+    if let Some(msg) = publish_error {
+        tracing::error!(
+            %event_id,
+            %org_id,
+            error = %msg,
+            "outbox Redis publish failed; marking FAILED with backoff"
+        );
+        mark_outbox_event_failed(pool, org_id, event_id, &msg).await?;
+        return Ok(false);
+    }
+
+    let mut tx = begin_worker_org_tx(pool, org_id).await?;
+    let res = sqlx::query(
+        "UPDATE outbox_events
+         SET status = 'PUBLISHED', published_at = NOW()
+         WHERE org_id = $1 AND id = $2 AND status = 'PROCESSING'",
+    )
+    .bind(org_id)
+    .bind(event_id)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(res.rows_affected() == 1)
 }
 
 /// Claims pending `outbox_events` ordered by `(created_at, branch_sequence)`,

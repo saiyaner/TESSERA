@@ -924,6 +924,41 @@ impl AuthService {
         Ok(())
     }
 
+    /// Revokes the caller's own session identified by its session id by
+    /// locating the refresh record in the user's session index and deleting
+    /// its entire token family. Returns `false` when no matching session
+    /// exists for `user_id` (prevents cross-user session revocation).
+    pub async fn revoke_user_session_by_id(
+        &self,
+        user_id: Uuid,
+        target_session_id: Uuid,
+    ) -> Result<bool, AppError> {
+        let user_key = format!("tessera:sessions:{user_id}");
+        let mut conn = self.redis.clone();
+        let hashes: Vec<String> = conn.smembers(&user_key).await?;
+        let mut revoked = false;
+
+        for hash in hashes {
+            let token_key = format!("tessera:refresh:{hash}");
+            let raw: Option<String> = conn.get(&token_key).await?;
+            let Some(json) = raw else {
+                let _: i64 = conn.srem(&user_key, &hash).await.unwrap_or(0);
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<RefreshSessionRecord>(&json) else {
+                continue;
+            };
+            if record.user_id == user_id && record.claims.session_id == target_session_id {
+                self.revoke_family(&mut conn, &record.family_id, user_id)
+                    .await?;
+                let _: i64 = conn.srem(&user_key, &hash).await?;
+                revoked = true;
+            }
+        }
+
+        Ok(revoked)
+    }
+
     /// Issues a single-use 30-second WebSocket upgrade ticket stored in Redis.
     pub async fn issue_ws_ticket(&self, payload: &WsTicketPayload) -> Result<String, AppError> {
         let mut raw = [0u8; 32];

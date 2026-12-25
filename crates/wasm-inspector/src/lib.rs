@@ -33,7 +33,7 @@ pub const MIPMAP_VRAM_FACTOR: f64 = 1.33;
 pub const MAX_ASSET_BYTES: usize = 65_536;
 
 /// Maximum base64 input bytes inspected for a `MAX_ASSET_BYTES` payload.
-const MAX_BASE64_INPUT_BYTES: usize = MAX_ASSET_BYTES.div_ceil(3) * 4;
+const MAX_BASE64_INPUT_BYTES: usize = MAX_ASSET_BYTES.div_ceil(3).saturating_mul(4);
 
 /// Default technical budget used when the caller does not pass scene-specific limits.
 pub const DEFAULT_BUDGET: TechnicalBudgetSpec = TechnicalBudgetSpec {
@@ -56,6 +56,9 @@ pub enum InspectorError {
 
     #[error("external URI is forbidden in TESSERA pre-flight inspection: {0}")]
     ExternalUriForbidden(String),
+
+    #[error("data URI payload {size} bytes exceeds maximum {max} bytes")]
+    DataUriTooLarge { size: usize, max: usize },
 
     #[error("glTF 2.0 JSON parse error: {0}")]
     GltfParseError(String),
@@ -155,8 +158,17 @@ fn extract_gltf_payloads(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), Inspect
                     });
                 }
                 json_chunk = Some(data);
-            } else if chunk_type == GLB_CHUNK_BIN && bin_chunk.is_none() {
+            } else if chunk_type == GLB_CHUNK_BIN {
+                if chunk_index != 1 || bin_chunk.is_some() {
+                    return Err(InspectorError::CorruptChunkBounds {
+                        detail: "duplicate or out-of-order BIN chunk".into(),
+                    });
+                }
                 bin_chunk = Some(data);
+            } else if chunk_type == GLB_CHUNK_JSON {
+                return Err(InspectorError::CorruptChunkBounds {
+                    detail: "duplicate JSON chunk".into(),
+                });
             }
 
             offset = data_end;
@@ -276,24 +288,33 @@ fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
 
 /// Decodes a base64 `data:` URI payload (at most [`MAX_ASSET_BYTES`]).
 ///
-/// The base64 slice is validated and capped BEFORE any allocation so an
-/// oversized data URI cannot force a large transient allocation.
-fn decode_data_uri_bytes(uri: &str) -> Option<Vec<u8>> {
+/// The base64 slice is length-checked BEFORE any allocation so an oversized
+/// data URI is rejected explicitly instead of being silently truncated.
+fn decode_data_uri_bytes(uri: &str) -> Result<Option<Vec<u8>>, InspectorError> {
     let uri = uri.trim();
-    let comma = uri.find(',')?;
+    let Some(comma) = uri.find(',') else {
+        return Ok(None);
+    };
     let header = &uri[..comma];
     let lower_header = header.to_ascii_lowercase();
     if !lower_header.starts_with("data:") || !lower_header.contains(";base64") {
-        return None;
+        return Ok(None);
     }
     let b64_bytes = &uri.as_bytes()[comma + 1..];
-    let capped = &b64_bytes[..b64_bytes.len().min(MAX_BASE64_INPUT_BYTES)];
-    let capacity = ((capped.len() / 4) * 3).min(MAX_ASSET_BYTES);
+    if b64_bytes.len() > MAX_BASE64_INPUT_BYTES {
+        return Err(InspectorError::DataUriTooLarge {
+            size: b64_bytes.len(),
+            max: MAX_BASE64_INPUT_BYTES,
+        });
+    }
+    let capacity = (b64_bytes.len() / 4)
+        .saturating_mul(3)
+        .min(MAX_ASSET_BYTES);
     let mut out = Vec::with_capacity(capacity);
     let mut buf: u32 = 0;
     let mut bits: u8 = 0;
 
-    for &b in capped {
+    for &b in b64_bytes {
         let val = match b {
             b'A'..=b'Z' => b - b'A',
             b'a'..=b'z' => b - b'a' + 26,
@@ -301,19 +322,22 @@ fn decode_data_uri_bytes(uri: &str) -> Option<Vec<u8>> {
             b'+' => 62,
             b'/' => 63,
             b'=' | b'\r' | b'\n' | b' ' | b'\t' => continue,
-            _ => return None,
+            _ => return Ok(None),
         };
         buf = (buf << 6) | (val as u32);
         bits += 6;
         if bits >= 8 {
             bits -= 8;
-            out.push(((buf >> bits) & 0xFF) as u8);
             if out.len() >= MAX_ASSET_BYTES {
-                break;
+                return Err(InspectorError::DataUriTooLarge {
+                    size: b64_bytes.len(),
+                    max: MAX_ASSET_BYTES,
+                });
             }
+            out.push(((buf >> bits) & 0xFF) as u8);
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 fn triangles_for_primitive(mode: Mode, element_count: u64) -> u64 {
@@ -502,7 +526,7 @@ pub fn inspect_asset(
                 // Track index buffer bytes
                 if let Some(idx_acc) = primitive.indices() {
                     if let Some(view) = idx_acc.view() {
-                        let byte_len = idx_acc.count() * idx_acc.size();
+                        let byte_len = idx_acc.count().saturating_mul(idx_acc.size());
                         let key = (view.index(), idx_acc.offset(), byte_len);
                         if seen_geo_regions.insert(key) {
                             geo_vram_bytes = geo_vram_bytes.saturating_add(byte_len as u64);
@@ -516,7 +540,7 @@ pub fn inspect_asset(
                         has_skinning = true;
                     }
                     if let Some(view) = acc.view() {
-                        let byte_len = acc.count() * acc.size();
+                        let byte_len = acc.count().saturating_mul(acc.size());
                         let key = (view.index(), acc.offset(), byte_len);
                         if seen_geo_regions.insert(key) {
                             geo_vram_bytes = geo_vram_bytes.saturating_add(byte_len as u64);
@@ -553,9 +577,10 @@ pub fn inspect_asset(
                     None
                 }
             }
-            gltf::image::Source::Uri { uri, .. } => decode_data_uri_bytes(uri)
-                .as_deref()
-                .and_then(inspect_image_header),
+            gltf::image::Source::Uri { uri, .. } => match decode_data_uri_bytes(uri)? {
+                Some(decoded) => inspect_image_header(&decoded),
+                None => None,
+            },
         };
 
         if let Some((w, h, bpp)) = dims {
@@ -629,32 +654,127 @@ pub fn inspect_glb_wasm(bytes: &[u8], budget_json: Option<String>) -> Result<JsV
 mod tests {
     use super::*;
 
+    fn pack_glb_chunks(chunks: &[(u32, Vec<u8>)], declared_total: Option<u32>) -> Vec<u8> {
+        let body_len: usize = chunks.iter().map(|(_, data)| 8 + data.len()).sum();
+        let total = 12 + body_len;
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&declared_total.unwrap_or(total as u32).to_le_bytes());
+        for (chunk_type, data) in chunks {
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&chunk_type.to_le_bytes());
+            out.extend_from_slice(data);
+        }
+        out
+    }
+
+    fn padded_json(bytes: &[u8]) -> Vec<u8> {
+        let mut out = bytes.to_vec();
+        while !out.len().is_multiple_of(4) {
+            out.push(b' ');
+        }
+        out
+    }
+
     #[test]
     fn decode_data_uri_validates_header_and_base64() {
         assert_eq!(
             decode_data_uri_bytes("data:text/plain;base64,SGVsbG8="),
-            Some(b"Hello".to_vec())
+            Ok(Some(b"Hello".to_vec()))
         );
         assert_eq!(
             decode_data_uri_bytes("  DATA:image/png;BASE64,SGVs bG8=\r\n "),
-            Some(b"Hello".to_vec())
+            Ok(Some(b"Hello".to_vec()))
         );
-        assert!(decode_data_uri_bytes("http://evil.example;base64,AAAA").is_none());
-        assert!(decode_data_uri_bytes("data:image/png,AAAA").is_none());
-        assert!(decode_data_uri_bytes("data:image/png;base64,!!!!").is_none());
-        assert!(decode_data_uri_bytes("data:image/png;base64").is_none());
+        assert_eq!(
+            decode_data_uri_bytes("http://evil.example;base64,AAAA"),
+            Ok(None)
+        );
+        assert_eq!(decode_data_uri_bytes("data:image/png,AAAA"), Ok(None));
+        assert_eq!(
+            decode_data_uri_bytes("data:image/png;base64,!!!!"),
+            Ok(None)
+        );
+        assert_eq!(decode_data_uri_bytes("data:image/png;base64"), Ok(None));
     }
 
     #[test]
-    fn decode_data_uri_caps_before_allocation() {
+    fn decode_data_uri_rejects_over_cap_before_allocation() {
         let huge = format!("data:image/png;base64,{}", "AAAA".repeat(100_000));
-        let decoded = decode_data_uri_bytes(&huge).expect("decoded");
-        assert_eq!(decoded.len(), MAX_ASSET_BYTES);
-        assert!(
-            decoded.capacity() <= MAX_ASSET_BYTES,
-            "capacity {} must be bounded by MAX_ASSET_BYTES",
-            decoded.capacity()
+        let err = decode_data_uri_bytes(&huge).unwrap_err();
+        assert!(matches!(err, InspectorError::DataUriTooLarge { .. }));
+
+        // Exactly MAX_ASSET_BYTES of decoded payload is accepted.
+        // 65_535 zero bytes -> 87_380 'A' chars, plus one zero byte -> "AA==".
+        let b64 = format!(
+            "{}AA==",
+            "A".repeat((MAX_ASSET_BYTES / 3) * 4)
         );
+        assert_eq!(b64.len(), MAX_BASE64_INPUT_BYTES);
+        let uri = format!("data:application/octet-stream;base64,{b64}");
+        let decoded = decode_data_uri_bytes(&uri)
+            .expect("at-cap data URI decodes")
+            .expect("payload present");
+        assert_eq!(decoded.len(), MAX_ASSET_BYTES);
+    }
+
+    #[test]
+    fn extract_rejects_duplicate_json_and_bin_glb_chunks() {
+        let json = padded_json(br#"{"asset":{"version":"2.0"}}"#);
+        let bin = vec![0u8; 16];
+
+        let dup_json = pack_glb_chunks(
+            &[(GLB_CHUNK_JSON, json.clone()), (GLB_CHUNK_JSON, json.clone())],
+            None,
+        );
+        assert!(matches!(
+            extract_gltf_payloads(&dup_json),
+            Err(InspectorError::CorruptChunkBounds { .. })
+        ));
+
+        let dup_bin = pack_glb_chunks(
+            &[
+                (GLB_CHUNK_JSON, json.clone()),
+                (GLB_CHUNK_BIN, bin.clone()),
+                (GLB_CHUNK_BIN, bin.clone()),
+            ],
+            None,
+        );
+        assert!(matches!(
+            extract_gltf_payloads(&dup_bin),
+            Err(InspectorError::CorruptChunkBounds { .. })
+        ));
+
+        let out_of_order_bin = pack_glb_chunks(
+            &[
+                (GLB_CHUNK_JSON, json.clone()),
+                (0x4A55_4E4B, vec![0u8; 8]),
+                (GLB_CHUNK_BIN, bin),
+            ],
+            None,
+        );
+        assert!(matches!(
+            extract_gltf_payloads(&out_of_order_bin),
+            Err(InspectorError::CorruptChunkBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn inspect_asset_rejects_oversized_data_uri_image_explicitly() {
+        let huge_uri = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(MAX_BASE64_INPUT_BYTES + 4)
+        );
+        let json = serde_json::to_vec(&serde_json::json!({
+            "asset": { "version": "2.0" },
+            "images": [{ "uri": huge_uri }],
+            "textures": [{ "source": 0 }]
+        }))
+        .unwrap();
+        let glb = pack_glb_chunks(&[(GLB_CHUNK_JSON, padded_json(&json))], None);
+        let err = inspect_asset(&glb, None).unwrap_err();
+        assert!(matches!(err, InspectorError::DataUriTooLarge { .. }));
     }
 
     #[test]

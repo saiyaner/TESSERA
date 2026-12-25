@@ -24,6 +24,11 @@ pub const MAX_DATA_URI_BASE64_BYTES: usize = 32 * 1024 * 1024;
 /// Hard ceiling on `data:` buffer URIs embedded in glTF/GLB documents (64 MiB).
 pub const MAX_DATA_BUFFER_URI_BYTES: usize = 64 * 1024 * 1024;
 
+/// Hard ceiling on the GLB JSON chunk byte length before handing it to the glTF
+/// parser (16 MiB). Prevents a huge JSON chunk from forcing excessive parser
+/// allocations/OOM inside the worker.
+pub const MAX_GLB_JSON_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+
 /// Maximum JSON container nesting accepted before handing the JSON chunk to the
 /// glTF parser (mirrors serde_json's default recursion limit and prevents
 /// adversarial deeply nested `extras` from risking stack exhaustion).
@@ -390,6 +395,56 @@ fn validate_json_chunk_prelude(json_bytes: &[u8]) -> Result<(), WorkerError> {
     Ok(())
 }
 
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|window| {
+            window
+                .iter()
+                .zip(needle)
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        })
+}
+
+/// Detects an embedded `data:` URI whose base64 payload alone exceeds the
+/// dedicated image data-URI ceiling, so oversized data URIs keep returning the
+/// specific `ERR_DATA_URI_TOO_LARGE` rejection even when they sit inside a JSON
+/// chunk larger than [`MAX_GLB_JSON_CHUNK_BYTES`].
+fn contains_oversized_data_uri(json_bytes: &[u8]) -> bool {
+    let mut search_from = 0usize;
+    while search_from < json_bytes.len() {
+        let Some(rel) = contains_ascii_case_insensitive(&json_bytes[search_from..], b"data:") else {
+            break;
+        };
+        let after_meta = search_from + rel + 5;
+        if after_meta >= json_bytes.len() {
+            break;
+        }
+        let Some(comma_rel) = json_bytes[after_meta..]
+            .iter()
+            .take(512)
+            .position(|&b| b == b',')
+        else {
+            search_from = after_meta;
+            continue;
+        };
+        let payload_start = after_meta + comma_rel + 1;
+        let payload_end = json_bytes[payload_start..]
+            .iter()
+            .position(|&b| b == b'"')
+            .map(|p| payload_start + p)
+            .unwrap_or(json_bytes.len());
+        if payload_end.saturating_sub(payload_start) > MAX_DATA_URI_BASE64_BYTES {
+            return true;
+        }
+        search_from = payload_end.max(payload_start);
+    }
+    false
+}
+
 /// Validates GLB/glTF 2.0 bytes on the server, enforcing external URI blocking,
 /// bounded base64 `data:` URI image inspection, and decompression bomb protection
 /// (`dim <= max_texture_res` and `expansion_ratio <= 50.0`).
@@ -398,6 +453,25 @@ pub fn sanitize_glb_bytes(
     max_texture_res: u32,
 ) -> Result<SanitizedAssetMetrics, WorkerError> {
     let (json_bytes, bin_chunk) = extract_glb_chunks(bytes)?;
+    if json_bytes.len() > MAX_GLB_JSON_CHUNK_BYTES {
+        if contains_oversized_data_uri(json_bytes) {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_DATA_URI_TOO_LARGE",
+                message: format!(
+                    "data: URI base64 payload exceeds {} byte limit",
+                    MAX_DATA_URI_BASE64_BYTES
+                ),
+            });
+        }
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_GLB_JSON_TOO_LARGE",
+            message: format!(
+                "GLB JSON chunk {} bytes exceeds {} byte limit",
+                json_bytes.len(),
+                MAX_GLB_JSON_CHUNK_BYTES
+            ),
+        });
+    }
     validate_json_chunk_prelude(json_bytes)?;
     let doc = gltf::Gltf::from_slice(json_bytes).map_err(|e| WorkerError::SanitizerRejected {
         code: "ERR_GLTF_JSON_INVALID",
@@ -871,6 +945,19 @@ mod tests {
                 assert_eq!(code, "ERR_GLB_MISSING_BIN_CHUNK")
             }
             other => panic!("expected ERR_GLB_MISSING_BIN_CHUNK, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_glb_json_chunk_before_gltf_parser() {
+        let oversized_json = vec![b' '; MAX_GLB_JSON_CHUNK_BYTES + 4];
+        let glb = wrap_glb(&oversized_json, None);
+        let err = sanitize_glb_bytes(&glb, 2048).unwrap_err();
+        match err {
+            WorkerError::SanitizerRejected { code, .. } => {
+                assert_eq!(code, "ERR_GLB_JSON_TOO_LARGE")
+            }
+            other => panic!("expected ERR_GLB_JSON_TOO_LARGE, got {other:?}"),
         }
     }
 

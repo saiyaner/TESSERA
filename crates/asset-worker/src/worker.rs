@@ -3,8 +3,8 @@
 
 use crate::error::WorkerError;
 use crate::pipeline::artifacts::{
-    build_geometry_compressed_artifact, build_ktx2_pack_artifact, build_lod_manifests,
-    build_thumbnail_artifact, GeneratedArtifact,
+    build_geometry_compressed_artifact_for_attempt, build_ktx2_pack_artifact_for_attempt,
+    build_lod_manifests_for_attempt, build_thumbnail_artifact_for_attempt, GeneratedArtifact,
 };
 use crate::pipeline::sanitizer::sanitize_glb_bytes;
 use crate::s3::WorkerS3Client;
@@ -430,8 +430,53 @@ async fn ensure_job_lease_active(
     Ok(())
 }
 
-async fn cleanup_orphan_artifacts(s3: &WorkerS3Client, artifacts: &[GeneratedArtifact]) {
+async fn cleanup_orphan_artifacts(
+    pool: &PgPool,
+    job: &ClaimedJob,
+    s3: &WorkerS3Client,
+    artifacts: &[GeneratedArtifact],
+) {
     for artifact in artifacts {
+        // Defense-in-depth: never delete a storage key still referenced by a committed
+        // artifact row (the valid retry may have committed with a collision-free key).
+        let reference_check: Result<Option<(Uuid,)>, WorkerError> = async {
+            let mut tx = begin_worker_org_tx(pool, job.org_id).await?;
+            let row = sqlx::query_as(
+                "SELECT id
+                 FROM asset_artifacts
+                 WHERE org_id = $1 AND storage_key = $2
+                 LIMIT 1",
+            )
+            .bind(job.org_id)
+            .bind(&artifact.storage_key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            Ok(row)
+        }
+        .await;
+
+        match reference_check {
+            Ok(Some(_)) => {
+                tracing::warn!(
+                    job_id = %job.job_id,
+                    storage_key = %artifact.storage_key,
+                    "skipping orphan cleanup: artifact key is referenced by a committed row"
+                );
+                continue;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    job_id = %job.job_id,
+                    storage_key = %artifact.storage_key,
+                    error = %err,
+                    "skipping orphan cleanup: artifact reference check failed"
+                );
+                continue;
+            }
+        }
+
         if let Err(err) = s3
             .delete_object(&s3.buckets.artifacts, &artifact.storage_key)
             .await
@@ -603,12 +648,13 @@ pub async fn execute_claimed_job(
             "SERVER_VALIDATE" => {}
             "GEOMETRY_COMPRESS" => {
                 generated.push(
-                    build_geometry_compressed_artifact(
+                    build_geometry_compressed_artifact_for_attempt(
                         s3,
                         job.org_id,
                         job.scene_id,
                         job.branch_id,
                         job.asset_version_id,
+                        job.worker_attempt_id,
                         raw_bytes,
                         &metrics,
                     )
@@ -617,12 +663,13 @@ pub async fn execute_claimed_job(
             }
             "KTX2_TRANSCODE" => {
                 generated.push(
-                    build_ktx2_pack_artifact(
+                    build_ktx2_pack_artifact_for_attempt(
                         s3,
                         job.org_id,
                         job.scene_id,
                         job.branch_id,
                         job.asset_version_id,
+                        job.worker_attempt_id,
                         &metrics,
                     )
                     .await?,
@@ -630,12 +677,13 @@ pub async fn execute_claimed_job(
             }
             "LOD_GENERATE" => {
                 generated.extend(
-                    build_lod_manifests(
+                    build_lod_manifests_for_attempt(
                         s3,
                         job.org_id,
                         job.scene_id,
                         job.branch_id,
                         job.asset_version_id,
+                        job.worker_attempt_id,
                         &metrics,
                     )
                     .await?,
@@ -643,12 +691,13 @@ pub async fn execute_claimed_job(
             }
             "THUMBNAIL_RENDER" => {
                 generated.push(
-                    build_thumbnail_artifact(
+                    build_thumbnail_artifact_for_attempt(
                         s3,
                         job.org_id,
                         job.scene_id,
                         job.branch_id,
                         job.asset_version_id,
+                        job.worker_attempt_id,
                         &metrics,
                     )
                     .await?,
@@ -690,7 +739,7 @@ pub async fn execute_claimed_job(
 
         if completed.rows_affected() == 0 {
             drop(tx);
-            cleanup_orphan_artifacts(s3, &generated).await;
+            cleanup_orphan_artifacts(pool, job, s3, &generated).await;
             return Err(WorkerError::ZombieAttemptRejected {
                 job_id: job.job_id,
                 attempt_id: job.worker_attempt_id,

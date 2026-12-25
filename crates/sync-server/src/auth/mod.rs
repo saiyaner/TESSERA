@@ -20,7 +20,7 @@ pub use service::{
     validate_password_max_length, validate_password_policy, totp_step_for_code,
 };
 pub use middleware::{
-    AuthenticatedUser, resolve_cookie_secure, cookie_secure_flag,
+    AuthenticatedUser, ClientIp, resolve_client_ip, resolve_cookie_secure, cookie_secure_flag,
     build_refresh_cookie_with_secure, build_refresh_cookie, clear_refresh_cookie,
     parse_ed25519_private_key,
 };
@@ -34,7 +34,7 @@ pub use handlers::{
     register_handler, login_handler, refresh_handler, enroll_mfa_handler, verify_mfa_handler,
     issue_ws_ticket_handler, request_password_reset_handler,
     verify_password_reset_token_handler, complete_password_reset_handler,
-    list_sessions_handler, revoke_current_session_handler,
+    list_sessions_handler, revoke_current_session_handler, revoke_session_by_id_handler,
 };
 
 #[cfg(test)]

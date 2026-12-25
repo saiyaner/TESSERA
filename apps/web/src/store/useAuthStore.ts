@@ -350,6 +350,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
     apiClient.setAccessToken(null);
     orgSwitchSequence += 1;
+    useSceneDocStore.getState().resetTenantSceneState();
     useSceneDocStore.getState().resetForLogout();
     useGovernanceStore.getState().resetForLogout();
     set({
@@ -375,8 +376,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const activeWorkspaceId =
       state.workspaces.find((w) => w.org_id === activeOrgId)?.id ?? "";
 
-    // Clear every org-scoped collection before switching so the previous tenant
-    // can never flash while the new tenant context is loading.
+    // Clear every org-scoped collection and the scene document/WS/GLB before
+    // switching so the previous tenant can never flash while the new tenant
+    // context is loading (including orgs with 0 branches or failed hydration).
+    useSceneDocStore.getState().resetTenantSceneState();
     useGovernanceStore.getState().resetForLogout();
     set({ activeOrgId, activeWorkspaceId });
 

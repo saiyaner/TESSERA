@@ -142,10 +142,14 @@ export function LandingPage() {
               ))}
               <button
                 type="button"
-                onClick={() => navigateTo("/guest-preview")}
+                onClick={() =>
+                  navigateTo(
+                    currentUser ? "/dashboard/team" : "/login?next=%2Fdashboard%2Fteam"
+                  )
+                }
                 className="rounded-[4px] px-3 py-1.5 text-label text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
               >
-                Guest Preview
+                Guest Share Links
               </button>
             </nav>
           </div>
@@ -224,11 +228,15 @@ export function LandingPage() {
                   </>
                 )}
                 <GhostButton
-                  onClick={() => navigateTo("/guest-preview")}
+                  onClick={() =>
+                    navigateTo(
+                      currentUser ? "/dashboard/team" : "/login?next=%2Fdashboard%2Fteam"
+                    )
+                  }
                   className="h-[40px] px-4 text-body"
                 >
                   <Eye className="h-3.5 w-3.5" />
-                  Lihat Guest 3D Preview
+                  Guest Preview via Share Link
                 </GhostButton>
               </div>
             </div>
@@ -529,7 +537,15 @@ export function LandingPage() {
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            <GhostButton onClick={() => navigateTo("/guest-preview")}>Guest Preview</GhostButton>
+            <GhostButton
+              onClick={() =>
+                navigateTo(
+                  currentUser ? "/dashboard/team" : "/login?next=%2Fdashboard%2Fteam"
+                )
+              }
+            >
+              Guest Share Links
+            </GhostButton>
             <GhostButton onClick={() => navigateTo("/login")}>Sign In</GhostButton>
             <PrimaryButton onClick={() => navigateTo("/register")}>Create Account</PrimaryButton>
           </div>

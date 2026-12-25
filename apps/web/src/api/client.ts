@@ -444,7 +444,7 @@ class TesseraApiClient {
 
   async approveRelease(
     branchId: string,
-    req: ApproveReleaseRequest
+    req: ApproveReleaseRequest & { expected_branch_sequence?: number }
   ): Promise<ReleaseApprovalDto> {
     return this.request<ReleaseApprovalDto>(
       `/branches/${encodeURIComponent(branchId)}/release-approvals`,
@@ -669,23 +669,37 @@ class TesseraApiClient {
 
   async redeemGuestLink(rawToken: string): Promise<GuestReviewBootstrapDto> {
     const encodedToken = encodeURIComponent(rawToken);
-    try {
-      return await this.request<GuestReviewBootstrapDto>(
-        `/guest-reviews/${encodedToken}/redeem`,
-        { method: "GET" },
-        false
-      );
-    } catch (err) {
-      // Backend route is `/guest-reviews/{token}`; fall back when `/redeem` is absent.
-      if (err instanceof ApiClientError && err.status === 404) {
-        return this.request<GuestReviewBootstrapDto>(
-          `/guest-reviews/${encodedToken}`,
-          { method: "GET" },
-          false
-        );
-      }
-      throw err;
+    return this.request<GuestReviewBootstrapDto>(
+      `/guest-reviews/${encodedToken}`,
+      { method: "GET" },
+      false
+    );
+  }
+
+  async createGuestAnnotation(
+    rawToken: string,
+    payload: {
+      body: string;
+      position?: [number, number, number];
+      anchor_node_path?: string;
+      author_label?: string;
     }
+  ): Promise<SpatialAnnotationDto> {
+    const encodedToken = encodeURIComponent(rawToken);
+    const res = await this.request<
+      SpatialAnnotationDto | { annotation?: SpatialAnnotationDto }
+    >(
+      `/guest-reviews/${encodedToken}/annotations`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      false
+    );
+    if (res && typeof res === "object" && "annotation" in res && res.annotation) {
+      return res.annotation;
+    }
+    return res as SpatialAnnotationDto;
   }
 
   // ---------------------------------------------------------------------------
