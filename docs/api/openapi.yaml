@@ -1,0 +1,3514 @@
+openapi: 3.1.0
+info:
+  title: TESSERA v3.1 Sync Server API
+  version: 3.1.0
+  description: |
+    Complete OpenAPI 3.1.0 specification for the TESSERA v3.1 modular monolith
+    `sync-server` (Axum 0.8). Every path and operation below is grounded in the
+    routes registered in `crates/sync-server/src/lib.rs` (`build_router`) and the
+    DTOs in `crates/shared-protocol/src/rest.rs` plus handler-local types.
+
+    Authentication:
+      - Most `/api/v1/*` endpoints require `Authorization: Bearer <EdDSA JWT>`.
+        Access tokens are 15-minute Ed25519 (JWS `EdDSA`) JWTs issued by
+        `/api/v1/auth/login`, `/api/v1/auth/register`, or rotated by
+        `/api/v1/auth/refresh`.
+      - Rotating refresh tokens are delivered in the `HttpOnly`, `SameSite=Strict`,
+        `Path=/api/v1/auth` cookie `tessera_refresh_token`. Initial auth, refresh,
+        logout, and password-reset completion set/clear that cookie.
+      - Guest review endpoints are anonymous and token-gated: the raw 256-bit
+        guest share token is supplied in the URL path, and the asset download
+        endpoint consumes a single-use `ticket` (120s TTL) via `?ticket=` or
+        `Authorization: Bearer <ticket>`. Legacy `?token=<raw_token>` is also
+        accepted by the asset endpoint.
+
+    Cross-cutting middleware:
+      - All responses carry OWASP security headers (`X-Frame-Options: DENY`,
+        `X-Content-Type-Options: nosniff`, `X-XSS-Protection: 0`,
+        `Referrer-Policy: no-referrer`, minimal CSP, and HSTS in production).
+      - Auth, guest-review, ticket, and guest-link responses are never cached
+        (`Cache-Control: no-store`, `Pragma: no-cache`).
+      - Requests time out after 30 seconds (`408` with `ERR_REQUEST_TIMEOUT`).
+      - Errors use `ApiErrorResponse` with a correlation id echoed in
+        `x-request-id` and an application error code (`ERR_*`).
+      - Rate limits use a Redis token bucket and return `429 ERR_RATE_LIMITED`.
+servers:
+  - url: http://localhost:8080
+    description: Local development sync-server
+tags:
+  - name: Health
+    description: Service liveness probe
+  - name: Auth
+    description: Registration, login, rotating refresh sessions, TOTP MFA, and password reset
+  - name: Sessions
+    description: Active refresh session listing and revocation
+  - name: WebSocket
+    description: One-time ticket bootstrap and collaborative branch WebSocket upgrade
+  - name: Organizations
+    description: Multi-tenant organizations
+  - name: Workspaces
+    description: Workspaces and workspace member RBAC
+  - name: Scenes
+    description: Production scenes and scene-scoped branches
+  - name: Branches
+    description: Scene branches, CRDT snapshots, and active asset selection
+  - name: Annotations
+    description: Spatial annotations on branches and assets
+  - name: Uploads
+    description: Presigned multipart S3 asset upload sessions
+  - name: Merge Requests
+    description: 3-way semantic branch merge requests
+  - name: Release Governance
+    description: Six pre-release gates, atomic release approval, bounded budget override
+  - name: Guest Reviews
+    description: Guest share links, anonymous redemption, asset download, and guest annotations
+  - name: Audit Logs
+    description: Immutable WORM audit ledger and hash-chain verification
+security:
+  - bearerAuth: []
+paths:
+  /healthz:
+    get:
+      tags: [Health]
+      operationId: healthz
+      summary: Service health probe
+      security: []
+      responses:
+        '200':
+          description: Service is alive
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      operationId: register
+      summary: Register user and provision organization, workspace, scene, and main branch
+      description: |
+        Registers a new user, provisions an isolated Organization, Default
+        Workspace, Starter Scene, and `main` Branch under FORCE RLS, and issues
+        an EdDSA JWT with a rotating HttpOnly refresh cookie
+        (`tessera_refresh_token`, `Path=/api/v1/auth`). Responses carry
+        `Cache-Control: no-store`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '200':
+          description: Registration succeeded; access token returned and refresh cookie set
+          headers:
+            Set-Cookie:
+              description: Sets HttpOnly SameSite=Strict refresh cookie `tessera_refresh_token`
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      operationId: login
+      summary: Authenticate with email, password, and optional TOTP code
+      description: |
+        Verifies Argon2id password, enforces mandatory TOTP MFA for privileged
+        roles, and issues an EdDSA JWT plus rotating HttpOnly refresh cookie.
+        Rate limited per email (capacity 10) and per IP (capacity 30).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Login succeeded; refresh cookie set
+          headers:
+            Set-Cookie:
+              description: Sets HttpOnly SameSite=Strict refresh cookie `tessera_refresh_token`
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LoginResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      operationId: refreshAccessToken
+      summary: Rotate refresh cookie and issue a fresh access token
+      description: |
+        Reads `tessera_refresh_token` from the cookie jar, atomically rotates it
+        with refresh-token reuse detection, revalidates account/membership/MFA
+        state from PostgreSQL, and sets a new refresh cookie. No request body.
+      security: []
+      responses:
+        '200':
+          description: Token rotated; new refresh cookie set
+          headers:
+            Set-Cookie:
+              description: Rotates `tessera_refresh_token` refresh cookie
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RefreshTokenResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/mfa/enroll:
+    post:
+      tags: [Auth]
+      operationId: enrollMfa
+      summary: Begin TOTP MFA enrollment
+      description: Generates and stores an encrypted TOTP secret and returns an otpauth URI. No request body.
+      responses:
+        '200':
+          description: TOTP enrollment material
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MfaEnrollResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/mfa/verify:
+    post:
+      tags: [Auth]
+      operationId: verifyMfa
+      summary: Verify TOTP code and enable MFA
+      description: Atomically verifies and consumes the TOTP time-step, then marks `totp_enabled = TRUE`.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/MfaVerifyRequest'
+      responses:
+        '200':
+          description: MFA enabled
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MfaVerifyResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/password-reset/request:
+    post:
+      tags: [Auth]
+      operationId: requestPasswordReset
+      summary: Request password reset token
+      description: Always returns success to prevent email enumeration. Rate limited per email and per IP.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordResetRequest'
+      responses:
+        '200':
+          description: Generic reset acknowledgement
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordResetResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/password-reset/verify:
+    post:
+      tags: [Auth]
+      operationId: verifyPasswordResetToken
+      summary: Validate password reset token without consuming it
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordResetVerifyRequest'
+      responses:
+        '200':
+          description: Token valid; remaining TTL returned
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordResetTokenValidatedResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/password-reset/complete:
+    post:
+      tags: [Auth]
+      operationId: completePasswordReset
+      summary: Consume reset token, set new password, and revoke all sessions
+      description: |
+        Atomically consumes the single-use reset token (`GETDEL`), updates the
+        password hash, revokes every active refresh session, and clears the
+        refresh cookie.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasswordResetCompleteRequest'
+      responses:
+        '200':
+          description: Password reset completed; refresh cookie cleared
+          headers:
+            Set-Cookie:
+              description: Clears `tessera_refresh_token` (Max-Age=0)
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PasswordResetCompleteResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/sessions:
+    get:
+      tags: [Sessions]
+      operationId: listSessions
+      summary: List active refresh sessions for the current user
+      responses:
+        '200':
+          description: Active sessions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionListResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Sessions]
+      operationId: logoutCurrentSession
+      summary: Revoke the current session (logout)
+      description: Revokes the refresh token in the cookie jar (if present) and clears the refresh cookie.
+      responses:
+        '200':
+          description: Session revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionRevokeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/auth/sessions/{session_id}:
+    delete:
+      tags: [Sessions]
+      operationId: revokeSessionById
+      summary: Revoke one of the caller's own sessions by session id
+      parameters:
+        - $ref: '#/components/parameters/SessionIdPath'
+      responses:
+        '200':
+          description: Session revoked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionRevokeResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/ws-tickets:
+    post:
+      tags: [WebSocket]
+      operationId: issueWsTicket
+      summary: Issue one-time WebSocket upgrade ticket for a branch
+      description: |
+        Mints a single-use, 30-second Redis-backed WebSocket ticket bound to the
+        caller's user/org/session and the target branch. Returns `404` if the
+        branch is not in the caller's organization. Rate limited per user.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/IssueWsTicketRequest'
+      responses:
+        '200':
+          description: One-time ticket issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssueWsTicketResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/organizations:
+    get:
+      tags: [Organizations]
+      operationId: listOrganizations
+      summary: List organizations visible in the caller's tenant context
+      responses:
+        '200':
+          description: Organizations
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/OrganizationDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Organizations]
+      operationId: createOrganization
+      summary: Create an organization (tier is server-controlled to FREE)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateOrganizationRequest'
+      responses:
+        '201':
+          description: Organization created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrganizationDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/workspaces:
+    get:
+      tags: [Workspaces]
+      operationId: listWorkspaces
+      summary: List workspaces in the caller's organization
+      responses:
+        '200':
+          description: Workspaces
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WorkspaceDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Workspaces]
+      operationId: createWorkspace
+      summary: Create a workspace (ORG_OWNER or ORG_ADMIN only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateWorkspaceRequest'
+      responses:
+        '201':
+          description: Workspace created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/workspaces/{workspace_id}/members:
+    get:
+      tags: [Workspaces]
+      operationId: listWorkspaceMembers
+      summary: List workspace members
+      description: Requires an active membership in the workspace (any workspace role).
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdPath'
+      responses:
+        '200':
+          description: Workspace members
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/WorkspaceMemberRecordDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/workspaces/{workspace_id}/members/{member_id}:
+    patch:
+      tags: [Workspaces]
+      operationId: updateWorkspaceMember
+      summary: Update workspace member role and release-approval grant
+      description: Workspace ADMIN only. Updates role and `can_approve_release`.
+      parameters:
+        - $ref: '#/components/parameters/WorkspaceIdPath'
+        - $ref: '#/components/parameters/MemberIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateWorkspaceRoleRequest'
+      responses:
+        '200':
+          description: Workspace member updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceMemberRecordDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/scenes:
+    get:
+      tags: [Scenes]
+      operationId: listScenes
+      summary: List non-archived scenes in the caller's organization
+      parameters:
+        - $ref: '#/components/parameters/SceneIdFilterQuery'
+      responses:
+        '200':
+          description: Scenes
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SceneDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Scenes]
+      operationId: createScene
+      summary: Create a scene and provision its main branch and initial snapshot
+      description: Requires workspace ADMIN or TECH_ARTIST role in the target workspace.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSceneRequest'
+      responses:
+        '201':
+          description: Scene created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/scenes/{sid}:
+    patch:
+      tags: [Scenes]
+      operationId: updateScene
+      summary: Update scene name, description, or technical budget
+      description: Requires workspace ADMIN role for the scene's workspace.
+      parameters:
+        - $ref: '#/components/parameters/SceneSidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateSceneRequest'
+      responses:
+        '200':
+          description: Scene updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    delete:
+      tags: [Scenes]
+      operationId: deleteScene
+      summary: Soft-archive a scene
+      description: Requires workspace ADMIN role. Fails with 409 if any branch in the scene is release-locked.
+      parameters:
+        - $ref: '#/components/parameters/SceneSidPath'
+      responses:
+        '204':
+          description: Scene archived
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/branches:
+    get:
+      tags: [Branches]
+      operationId: listBranches
+      summary: List branches in the caller's organization
+      parameters:
+        - $ref: '#/components/parameters/BranchSceneIdQuery'
+      responses:
+        '200':
+          description: Branches
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BranchDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Branches]
+      operationId: createBranch
+      summary: Create a branch from a parent branch
+      description: Requires workspace ADMIN or TECH_ARTIST role on the parent branch's scene.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBranchRequest'
+      responses:
+        '201':
+          description: Branch created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BranchDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/branches/{bid}/snapshot:
+    get:
+      tags: [Branches]
+      operationId: getBranchSnapshot
+      summary: Get materialized Yrs CRDT snapshot and active node locks
+      description: |
+        Returns the Base64-encoded Yrs full state update for the branch and all
+        active node locks. `branch_sequence` is capped at the JavaScript safe
+        integer boundary by the protocol serializer.
+      parameters:
+        - $ref: '#/components/parameters/BranchBidPath'
+      responses:
+        '200':
+          description: Branch snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BranchSnapshotResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/branches/{bid}/active-asset:
+    patch:
+      tags: [Branches]
+      operationId: setBranchActiveAsset
+      summary: Select the active asset version for a branch
+      description: Requires workspace ADMIN, TECH_ARTIST, or REVIEWER role. Forbidden on release-locked branches.
+      parameters:
+        - $ref: '#/components/parameters/BranchBidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SetActiveAssetVersionRequest'
+      responses:
+        '200':
+          description: Branch updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BranchDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/scenes/{sid}/branches:
+    get:
+      tags: [Branches]
+      operationId: listSceneBranches
+      summary: List branches for a specific scene
+      parameters:
+        - $ref: '#/components/parameters/SceneSidPath'
+      responses:
+        '200':
+          description: Scene branches
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/BranchDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Branches]
+      operationId: createSceneBranch
+      summary: Create a branch within a specific scene
+      parameters:
+        - $ref: '#/components/parameters/SceneSidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateBranchRequest'
+      responses:
+        '201':
+          description: Branch created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BranchDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/spatial-annotations:
+    get:
+      tags: [Annotations]
+      operationId: listAnnotations
+      summary: List spatial annotations in the caller's organization
+      parameters:
+        - $ref: '#/components/parameters/AnnotationBranchIdQuery'
+      responses:
+        '200':
+          description: Spatial annotations ordered by pin number
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SpatialAnnotationDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Annotations]
+      operationId: createAnnotation
+      summary: Create a spatial annotation (branch_id in body)
+      description: Requires workspace ADMIN, TECH_ARTIST, or REVIEWER role on the branch.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateSpatialAnnotationBody'
+      responses:
+        '201':
+          description: Annotation created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpatialAnnotationDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/annotations/{aid}:
+    patch:
+      tags: [Annotations]
+      operationId: updateAnnotation
+      summary: Update annotation title, body, severity, or workflow status
+      description: Requires workspace ADMIN or REVIEWER role. Conflicts on release-locked branches.
+      parameters:
+        - $ref: '#/components/parameters/AnnotationAidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/UpdateAnnotationRequest'
+      responses:
+        '200':
+          description: Annotation updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpatialAnnotationDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/branches/{bid}/annotations:
+    get:
+      tags: [Annotations]
+      operationId: listBranchAnnotations
+      summary: List spatial annotations for a branch
+      parameters:
+        - $ref: '#/components/parameters/BranchBidPath'
+      responses:
+        '200':
+          description: Branch annotations ordered by pin number
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SpatialAnnotationDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Annotations]
+      operationId: createBranchAnnotation
+      summary: Create a spatial annotation on a branch
+      description: Requires workspace ADMIN, TECH_ARTIST, or REVIEWER role. Returns 403 ERR_BRANCH_RELEASE_LOCKED on locked branches.
+      parameters:
+        - $ref: '#/components/parameters/BranchBidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateAnnotationRequest'
+      responses:
+        '201':
+          description: Annotation created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpatialAnnotationDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/branches/{bid}/uploads/initiate:
+    post:
+      tags: [Uploads]
+      operationId: initiateUpload
+      summary: Initiate a presigned multipart S3 upload session
+      description: |
+        Validates filename/SHA-256/part bounds, enforces workspace ADMIN or
+        TECH_ARTIST role, atomically reserves organization storage quota,
+        creates an S3 multipart upload, and returns presigned PUT URLs for every
+        part. Session TTL is 1 hour; minimum part size is 5 MiB; max 10,000 parts.
+      parameters:
+        - $ref: '#/components/parameters/BranchBidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/InitiateUploadRequest'
+      responses:
+        '200':
+          description: Multipart upload session initiated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/InitiateUploadResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/uploads/{sid}/complete:
+    post:
+      tags: [Uploads]
+      operationId: completeUpload
+      summary: Complete multipart upload, verify SHA-256, and create asset version
+      description: |
+        Atomically claims the session, completes the S3 multipart upload, verifies
+        Content-Length and streaming full-object SHA-256, commits reserved quota,
+        inserts `asset_versions`, enqueues 5 processing jobs, and writes audit/outbox
+        records. Errors after the claim trigger idempotent cleanup (status FAILED).
+      parameters:
+        - $ref: '#/components/parameters/UploadSidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CompleteUploadRequest'
+      responses:
+        '200':
+          description: Upload verified and asset version created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AssetVersionDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /ws/v1/branches/{branch_id}:
+    get:
+      tags: [WebSocket]
+      operationId: wsBranch
+      summary: Upgrade to real-time collaborative branch WebSocket
+      description: |
+        Upgrades to a binary WebSocket for a branch after consuming a one-time
+        ticket (30s TTL, bound to the user, session, and branch) issued by
+        `POST /api/v1/ws-tickets`. Missing/mismatched tickets fail before upgrade;
+        the branch role is re-checked under FORCE RLS and the authoritative Yrs
+        document is rehydrated first.
+
+        Binary wire protocol (`shared_protocol::ws`): 34-byte Big-Endian fixed
+        header (magic `0x5453`, protocol_version `1`, flags
+        `RELIABLE=1<<0|EPHEMERAL=1<<1|ACK=1<<2`, u16 message_type, u32
+        payload_len, u64 message_id, u64 correlation_id, u64 branch_sequence)
+        followed by the payload. Hard frame cap is 256 KiB. Message types:
+        1 UserJoined, 2 UserLeft, 3 CursorMovement (ephemeral), 4 CrdtUpdate,
+        5 NodeLockAcquired, 6 NodeLockRenewed, 7 NodeLockReleased,
+        8 NodeLockExpired, 9 AssetProcessingCompleted, 10 BranchUpdated,
+        11 MergeStatusChanged, 12 ReviewNotification, 100 ReplayFromSequence,
+        101 AcquireNodeLock, 102 RenewNodeLock, 103 ReleaseNodeLock,
+        104 FrameAck, 105 ProtocolErrorNotice.
+      parameters:
+        - $ref: '#/components/parameters/WsBranchIdPath'
+        - $ref: '#/components/parameters/WsTicketQuery'
+      security: []
+      responses:
+        '101':
+          description: Switching Protocols — binary WebSocket upgraded using the consumed one-time ticket
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/merge-requests:
+    get:
+      tags: [Merge Requests]
+      operationId: listMergeRequests
+      summary: List merge requests in the caller's organization
+      parameters:
+        - $ref: '#/components/parameters/MergeSceneIdQuery'
+      responses:
+        '200':
+          description: Merge requests
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/MergeRequestDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Merge Requests]
+      operationId: createMergeRequest
+      summary: Open a merge request and compute the 3-way semantic diff
+      description: Requires workspace ADMIN or TECH_ARTIST role on the target branch.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateMergeRequest'
+      responses:
+        '201':
+          description: Merge request created with initial conflict report
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MergeRequestDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/merge-requests/{id}/merge:
+    post:
+      tags: [Merge Requests]
+      operationId: mergeBranch
+      summary: Apply conflict resolutions and commit the branch merge
+      description: |
+        Requires workspace ADMIN or TECH_ARTIST role on the target branch.
+        Enforces optimistic head-snapshot drift detection and rejects unresolved
+        conflicts or already-finalized requests.
+      parameters:
+        - $ref: '#/components/parameters/MergeRequestIdPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ResolveMergeRequest'
+      responses:
+        '200':
+          description: Merge committed (or conflict details returned)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MergeRequestDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/branches/{bid}/release-gate:
+    get:
+      tags: [Release Governance]
+      operationId: getReleaseGate
+      summary: Evaluate the six pre-release gates for a branch
+      description: |
+        Returns all six gate checks (`ASSET_VALIDATED`,
+        `DERIVED_ARTIFACTS_COMPLETED`,
+        `TECHNICAL_BUDGET_PASSED_OR_BOUNDED_OVERRIDE`, `ZERO_OPEN_BLOCKERS`,
+        `APPROVER_RBAC_AND_TOTP_MFA`, `ZERO_OPEN_MERGE_REQUESTS`) plus the
+        branch's current CRDT sequence.
+      parameters:
+        - $ref: '#/components/parameters/BranchBidPath'
+      responses:
+        '200':
+          description: Release gate evaluation
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReleaseGateResponseDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/branches/{bid}/release-approvals:
+    post:
+      tags: [Release Governance]
+      operationId: approveRelease
+      summary: Atomically approve and release-lock a branch
+      description: |
+        Runs the 10-step atomic release finalization: row-locks the branch,
+        guards head-snapshot drift (and optional `expected_branch_sequence`),
+        live-verifies and consumes TOTP MFA, re-evaluates all 6 gates, writes a
+        `RELEASE_LOCK` snapshot, inserts `release_approvals`, flips
+        `review_status=APPROVED` and `is_release_locked=TRUE`, and appends audit
+        and outbox records. Only `decision=APPROVED` is supported. Rate limited
+        per user (capacity 5).
+      parameters:
+        - $ref: '#/components/parameters/BranchBidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApproveReleaseRequest'
+      responses:
+        '200':
+          description: Release approved and branch locked
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ReleaseApprovalDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/asset-versions/{vid}/budget-override:
+    post:
+      tags: [Release Governance]
+      operationId: applyBudgetOverride
+      summary: Grant a bounded budget override (max +25%)
+      description: |
+        Workspace ADMIN only. Requires `0 < override_pct <= 25` and a justification
+        of at least 20 trimmed Unicode characters; asset metrics must still fit
+        within the bounded ceiling. Forbidden on release-locked branches.
+      parameters:
+        - $ref: '#/components/parameters/AssetVersionVidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/BoundedBudgetOverrideRequest'
+      responses:
+        '200':
+          description: Budget override applied
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BudgetOverrideResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/UnprocessableEntity'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/branches/{bid}/guest-links:
+    get:
+      tags: [Guest Reviews]
+      operationId: listGuestLinks
+      summary: List guest share link metadata for a branch
+      description: Requires any workspace role on the branch. Never returns raw tokens or token hashes.
+      parameters:
+        - $ref: '#/components/parameters/BranchBidPath'
+      responses:
+        '200':
+          description: Guest share link metadata
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/GuestShareLinkListItemDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+    post:
+      tags: [Guest Reviews]
+      operationId: createGuestLink
+      summary: Create a guest share link (raw 256-bit token returned once)
+      description: |
+        Workspace ADMIN only. `max_views` must be 1..=10000 and `ttl_hours`
+        must be 1..=8760. Only the SHA-256 hash is stored at rest.
+      parameters:
+        - $ref: '#/components/parameters/BranchBidPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateGuestShareLinkRequest'
+      responses:
+        '200':
+          description: Guest share link created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreatedGuestShareLinkResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/guest-links/{lid}:
+    delete:
+      tags: [Guest Reviews]
+      operationId: revokeGuestLink
+      summary: Revoke an active guest share link
+      description: Workspace ADMIN only. Writes a `GUEST_SHARE_LINK_REVOKED` audit entry.
+      parameters:
+        - $ref: '#/components/parameters/GuestLinkLidPath'
+      responses:
+        '204':
+          description: Guest share link revoked
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/guest-reviews/branches/{bid}/asset:
+    get:
+      tags: [Guest Reviews]
+      operationId: guestBranchAsset
+      summary: Download active branch asset using a single-use guest ticket
+      description: |
+        Anonymous, rate-limited (per IP and token/ticket) asset streaming endpoint.
+        Consumes `ticket` atomically from Redis (`GETDEL`); the ticket may be
+        supplied as `?ticket=...` or `Authorization: Bearer <ticket>`. Legacy
+        `?token=<raw_share_token>` is also accepted and atomically redeems one
+        view. Streams a derived artifact when available, otherwise the raw
+        uploaded GLB, capped at 128 MiB, with `Content-Type: model/gltf-binary`,
+        `Cache-Control: no-store`, and `Referrer-Policy: no-referrer`. Returns
+        `410 Gone` when the ticket/link is missing, expired, revoked, already
+        consumed, mismatched to the branch, exhausted, or the branch has no
+        active asset.
+      parameters:
+        - $ref: '#/components/parameters/GuestAssetBidPath'
+        - $ref: '#/components/parameters/GuestAssetTicketQuery'
+        - $ref: '#/components/parameters/GuestAssetLegacyTokenQuery'
+      security:
+        - guestToken: []
+      responses:
+        '200':
+          description: Binary GLB asset stream
+          content:
+            model/gltf-binary:
+              schema:
+                type: string
+                format: binary
+        '410':
+          $ref: '#/components/responses/Gone'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/guest-reviews/{token}:
+    get:
+      tags: [Guest Reviews]
+      operationId: redeemGuestLink
+      summary: Redeem a guest share link and mint a single-use asset ticket
+      description: |
+        Anonymous. Atomically increments `view_count` (enforcing `max_views`,
+        expiry, and revocation), returns review bootstrap metadata, and mints a
+        120-second single-use Redis asset ticket embedded in
+        `asset_download_url` (never the raw share token). Returns `410 Gone`
+        (`ERR_GUEST_LINK_INVALID_OR_EXHAUSTED`) when invalid, revoked, expired,
+        or exhausted. Rate limited per token hash and per IP.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/GuestReviewTokenPath'
+      responses:
+        '200':
+          description: Guest review bootstrap payload
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GuestReviewBootstrapDto'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/guest-reviews/{token}/annotations:
+    post:
+      tags: [Guest Reviews]
+      operationId: createGuestAnnotation
+      summary: Create a guest annotation using a share token
+      description: |
+        Anonymous token-gated annotation creation. Validates the link without
+        consuming a view. Returns `410 Gone` for invalid/revoked/expired/exhausted
+        links, `403 ERR_GUEST_COMMENTING_DISABLED` when commenting is disabled,
+        `409 ERR_BRANCH_RELEASE_LOCKED` on release-locked branches, and `400
+        ERR_INVALID_ANNOTATION` for validation failures. Title max 200 chars,
+        body max 4000 chars, display name max 120 chars. Rate limited per token
+        hash and per IP.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/GuestReviewTokenPath'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateGuestAnnotationRequest'
+      responses:
+        '201':
+          description: Guest annotation created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SpatialAnnotationDto'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          $ref: '#/components/responses/Gone'
+        '429':
+          $ref: '#/components/responses/TooManyRequests'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/audit-logs:
+    get:
+      tags: [Audit Logs]
+      operationId: listAuditLogs
+      summary: List immutable audit log entries for the caller's organization
+      description: Returns up to 500 entries ordered by `chain_sequence ASC`.
+      responses:
+        '200':
+          description: Audit log entries
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AuditLogDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/audit-logs/verify:
+    get:
+      tags: [Audit Logs]
+      operationId: verifyAuditChain
+      summary: Verify the organization's WORM audit hash chain and Merkle checkpoints
+      responses:
+        '200':
+          description: Audit chain verification summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditChainVerificationDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+  /api/v1/orgs/{org_id}/audit-logs/verify:
+    post:
+      tags: [Audit Logs]
+      operationId: verifyOrgAuditChain
+      summary: Verify audit chain for an explicit organization id
+      description: Requires the path `org_id` to equal the authenticated JWT tenant (`403 ERR_TENANT_MISMATCH`).
+      parameters:
+        - $ref: '#/components/parameters/OrgIdPath'
+      responses:
+        '200':
+          description: Audit chain verification summary
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuditChainVerificationDto'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT (EdDSA / Ed25519)
+      description: |
+        EdDSA (Ed25519) access JWT issued by `/api/v1/auth/login`,
+        `/api/v1/auth/register`, or `/api/v1/auth/refresh`. 15-minute TTL
+        (`expires_in_seconds: 900`). Supplied as `Authorization: Bearer <jwt>`.
+    guestToken:
+      type: apiKey
+      in: query
+      name: ticket
+      description: |
+        Single-use 120-second guest asset download ticket returned inside
+        `asset_download_url` by `GET /api/v1/guest-reviews/{token}`. Accepted as
+        `?ticket=<ticket>` or `Authorization: Bearer <ticket>`; legacy
+        `?token=<raw_share_token>` is also accepted and consumes one view.
+  parameters:
+    SessionIdPath:
+      name: session_id
+      in: path
+      required: true
+      description: Refresh session identifier
+      schema:
+        type: string
+        format: uuid
+    WorkspaceIdPath:
+      name: workspace_id
+      in: path
+      required: true
+      description: Workspace identifier
+      schema:
+        type: string
+        format: uuid
+    MemberIdPath:
+      name: member_id
+      in: path
+      required: true
+      description: Workspace member row identifier
+      schema:
+        type: string
+        format: uuid
+    SceneIdFilterQuery:
+      name: workspace_id
+      in: query
+      required: false
+      description: Optional workspace filter for scenes
+      schema:
+        type: string
+        format: uuid
+    SceneSidPath:
+      name: sid
+      in: path
+      required: true
+      description: Scene identifier
+      schema:
+        type: string
+        format: uuid
+    BranchSceneIdQuery:
+      name: scene_id
+      in: query
+      required: false
+      description: Optional scene filter for branches
+      schema:
+        type: string
+        format: uuid
+    BranchBidPath:
+      name: bid
+      in: path
+      required: true
+      description: Branch identifier
+      schema:
+        type: string
+        format: uuid
+    AnnotationBranchIdQuery:
+      name: branch_id
+      in: query
+      required: false
+      description: Optional branch filter for spatial annotations
+      schema:
+        type: string
+        format: uuid
+    AnnotationAidPath:
+      name: aid
+      in: path
+      required: true
+      description: Spatial annotation identifier
+      schema:
+        type: string
+        format: uuid
+    UploadSidPath:
+      name: sid
+      in: path
+      required: true
+      description: Upload session identifier
+      schema:
+        type: string
+        format: uuid
+    WsBranchIdPath:
+      name: branch_id
+      in: path
+      required: true
+      description: Branch identifier to collaborate on
+      schema:
+        type: string
+        format: uuid
+    WsTicketQuery:
+      name: ticket
+      in: query
+      required: true
+      description: One-time WebSocket ticket issued by POST /api/v1/ws-tickets (30s TTL)
+      schema:
+        type: string
+    MergeSceneIdQuery:
+      name: scene_id
+      in: query
+      required: false
+      description: Optional scene filter for merge requests
+      schema:
+        type: string
+        format: uuid
+    MergeRequestIdPath:
+      name: id
+      in: path
+      required: true
+      description: Merge request identifier
+      schema:
+        type: string
+        format: uuid
+    AssetVersionVidPath:
+      name: vid
+      in: path
+      required: true
+      description: Asset version identifier
+      schema:
+        type: string
+        format: uuid
+    GuestLinkLidPath:
+      name: lid
+      in: path
+      required: true
+      description: Guest share link identifier
+      schema:
+        type: string
+        format: uuid
+    GuestAssetBidPath:
+      name: bid
+      in: path
+      required: true
+      description: Branch identifier bound to the guest share link
+      schema:
+        type: string
+        format: uuid
+    GuestAssetTicketQuery:
+      name: ticket
+      in: query
+      required: false
+      description: Single-use guest asset ticket (alternative to Authorization Bearer ticket)
+      schema:
+        type: string
+    GuestAssetLegacyTokenQuery:
+      name: token
+      in: query
+      required: false
+      description: Legacy raw guest share token (atomically redeems one view)
+      schema:
+        type: string
+    GuestReviewTokenPath:
+      name: token
+      in: path
+      required: true
+      description: Raw 256-bit hex guest share token
+      schema:
+        type: string
+        maxLength: 256
+    OrgIdPath:
+      name: org_id
+      in: path
+      required: true
+      description: Organization identifier (must match the JWT tenant)
+      schema:
+        type: string
+        format: uuid
+  responses:
+    BadRequest:
+      description: Bad request or validation failure (`ERR_*` code)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    Unauthorized:
+      description: Missing, invalid, expired, or revoked authentication (`ERR_UNAUTHORIZED`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    Forbidden:
+      description: Insufficient role/MFA/permission, guest commenting disabled, tenant mismatch, or release lock
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    NotFound:
+      description: Resource not found in the caller's tenant (`ERR_NOT_FOUND`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    Conflict:
+      description: State conflict such as release lock, head drift, duplicate resource, or non-open upload session
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    Gone:
+      description: Guest link/ticket expired, revoked, exhausted, consumed, or upload session expired (`ERR_GUEST_LINK_INVALID_OR_EXHAUSTED`, `ERR_UPLOAD_SESSION_EXPIRED`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    PayloadTooLarge:
+      description: Storage quota exceeded or uploaded object size exceeds expected size (`ERR_STORAGE_QUOTA_EXCEEDED`, `ERR_UPLOAD_SIZE_EXCEEDED`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    UnprocessableEntity:
+      description: Semantic validation failure such as failed release gates, checksum mismatch, or exceeded bounded override
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    TooManyRequests:
+      description: Rate limit exceeded (`ERR_RATE_LIMITED`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    RequestTimeout:
+      description: Request timed out after 30 seconds (`ERR_REQUEST_TIMEOUT`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+    InternalServerError:
+      description: Internal server error (`ERR_INTERNAL`, `ERR_DATABASE`, `ERR_REDIS`)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ApiErrorResponse'
+  schemas:
+    # -------------------------------------------------------------------------
+    # Shared Primitives & Envelopes
+    # -------------------------------------------------------------------------
+    Vec3:
+      type: object
+      additionalProperties: false
+      required: [x, y, z]
+      properties:
+        x:
+          type: number
+        y:
+          type: number
+        z:
+          type: number
+    ApiErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [code, message, request_id]
+      properties:
+        code:
+          type: string
+          description: Application error code (e.g. ERR_UNAUTHORIZED, ERR_BRANCH_RELEASE_LOCKED)
+        message:
+          type: string
+        request_id:
+          type: [string, 'null']
+          format: uuid
+    TechnicalBudgetSpec:
+      type: object
+      additionalProperties: false
+      required: [max_poly_budget, max_vram_mb, max_draw_calls, max_texture_res]
+      properties:
+        max_poly_budget:
+          type: integer
+          format: uint32
+          minimum: 1
+        max_vram_mb:
+          type: integer
+          format: uint32
+          minimum: 1
+        max_draw_calls:
+          type: integer
+          format: uint32
+          minimum: 1
+        max_texture_res:
+          type: integer
+          format: uint32
+          minimum: 1
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [service, status, protocol_version]
+      properties:
+        service:
+          type: string
+          const: tessera-sync-server
+        status:
+          type: string
+          const: ok
+        protocol_version:
+          type: integer
+          minimum: 1
+
+    # -------------------------------------------------------------------------
+    # Domain 1: Auth, MFA, Password Reset & WebSocket Tickets
+    # -------------------------------------------------------------------------
+    UserStatus:
+      type: string
+      enum: [ACTIVE, SUSPENDED, DEACTIVATED]
+    UserProfileDto:
+      type: object
+      additionalProperties: false
+      required: [id, email, display_name, totp_enabled, status, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        display_name:
+          type: string
+        totp_enabled:
+          type: boolean
+        status:
+          $ref: '#/components/schemas/UserStatus'
+        created_at:
+          type: string
+          format: date-time
+    RegisterRequest:
+      type: object
+      additionalProperties: false
+      required: [display_name, email, password, org_name, enable_mfa]
+      properties:
+        display_name:
+          type: string
+          minLength: 2
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+        org_name:
+          type: string
+          minLength: 2
+        enable_mfa:
+          type: boolean
+    LoginRequest:
+      type: object
+      additionalProperties: false
+      required: [email, password]
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          format: password
+        totp_code:
+          type: [string, 'null']
+    IssueWsTicketRequest:
+      type: object
+      additionalProperties: false
+      required: [branch_id]
+      properties:
+        branch_id:
+          type: string
+          format: uuid
+    IssueWsTicketResponse:
+      type: object
+      additionalProperties: false
+      required: [ticket, expires_in_seconds]
+      properties:
+        ticket:
+          type: string
+        expires_in_seconds:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+    LoginResponse:
+      type: object
+      additionalProperties: false
+      required: [access_token, expires_in_seconds, mfa_required, mfa_verified, user]
+      properties:
+        access_token:
+          type: string
+        expires_in_seconds:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        mfa_required:
+          type: boolean
+        mfa_verified:
+          type: boolean
+        user:
+          $ref: '#/components/schemas/UserProfileDto'
+    MfaEnrollResponse:
+      type: object
+      additionalProperties: false
+      required: [otpauth_uri, recovery_codes]
+      properties:
+        otpauth_uri:
+          type: string
+        recovery_codes:
+          type: array
+          items:
+            type: string
+    MfaVerifyRequest:
+      type: object
+      additionalProperties: false
+      required: [totp_code]
+      properties:
+        totp_code:
+          type: string
+    MfaVerifyResponse:
+      type: object
+      additionalProperties: false
+      required: [mfa_enabled]
+      properties:
+        mfa_enabled:
+          type: boolean
+          const: true
+    RefreshTokenResponse:
+      type: object
+      additionalProperties: false
+      required: [access_token, expires_in_seconds]
+      properties:
+        access_token:
+          type: string
+        expires_in_seconds:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+    PasswordResetRequest:
+      type: object
+      additionalProperties: false
+      required: [email]
+      properties:
+        email:
+          type: string
+          format: email
+    PasswordResetResponse:
+      type: object
+      additionalProperties: false
+      required: [message]
+      properties:
+        message:
+          type: string
+    PasswordResetVerifyRequest:
+      type: object
+      additionalProperties: false
+      required: [token]
+      properties:
+        token:
+          type: string
+          minLength: 8
+          maxLength: 256
+    PasswordResetTokenValidatedResponse:
+      type: object
+      additionalProperties: false
+      required: [valid_for_seconds]
+      properties:
+        valid_for_seconds:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+    PasswordResetCompleteRequest:
+      type: object
+      additionalProperties: false
+      required: [token, new_password]
+      properties:
+        token:
+          type: string
+          minLength: 8
+          maxLength: 256
+        new_password:
+          type: string
+          format: password
+    PasswordResetCompleteResponse:
+      type: object
+      additionalProperties: false
+      required: [success]
+      properties:
+        success:
+          type: boolean
+
+    # -------------------------------------------------------------------------
+    # Sessions
+    # -------------------------------------------------------------------------
+    SessionDto:
+      type: object
+      additionalProperties: false
+      required: [session_id, user_id, org_id, org_role, issued_at, expires_at, mfa_verified]
+      properties:
+        session_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        org_role:
+          $ref: '#/components/schemas/OrgRole'
+        issued_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+        mfa_verified:
+          type: boolean
+    SessionListResponse:
+      type: object
+      additionalProperties: false
+      required: [sessions, count]
+      properties:
+        sessions:
+          type: array
+          items:
+            $ref: '#/components/schemas/SessionDto'
+        count:
+          type: integer
+          minimum: 0
+    SessionRevokeRequest:
+      type: object
+      additionalProperties: false
+      required: [token_hash]
+      properties:
+        token_hash:
+          type: string
+          description: SHA-256 hex hash of the refresh token to revoke (or "all" to revoke all)
+    SessionRevokeResponse:
+      type: object
+      additionalProperties: false
+      required: [revoked, message]
+      properties:
+        revoked:
+          type: boolean
+        message:
+          type: string
+
+    # -------------------------------------------------------------------------
+    # Domain 2: Organizations
+    # -------------------------------------------------------------------------
+    OrgTier:
+      type: string
+      enum: [FREE, PRO, ENTERPRISE]
+    OrgStatus:
+      type: string
+      enum: [ACTIVE, SUSPENDED, ARCHIVED]
+    OrganizationDto:
+      type: object
+      additionalProperties: false
+      required: [id, name, slug, tier, status, storage_quota_bytes, storage_used_bytes, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        tier:
+          $ref: '#/components/schemas/OrgTier'
+        status:
+          $ref: '#/components/schemas/OrgStatus'
+        storage_quota_bytes:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        storage_used_bytes:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        created_at:
+          type: string
+          format: date-time
+    CreateOrganizationRequest:
+      type: object
+      additionalProperties: false
+      required: [name, slug, tier]
+      properties:
+        name:
+          type: string
+          minLength: 2
+        slug:
+          type: string
+          minLength: 1
+          maxLength: 64
+          pattern: '^[a-z0-9-]+$'
+        tier:
+          $ref: '#/components/schemas/OrgTier'
+          description: Accepted for contract compatibility; server forces newly self-created organizations to FREE
+
+    # -------------------------------------------------------------------------
+    # Domain 3 & 4: Workspaces & Members / RBAC
+    # -------------------------------------------------------------------------
+    WorkspaceDto:
+      type: object
+      additionalProperties: false
+      required: [id, org_id, name, slug, default_budget, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        default_budget:
+          $ref: '#/components/schemas/TechnicalBudgetSpec'
+        created_at:
+          type: string
+          format: date-time
+    CreateWorkspaceRequest:
+      type: object
+      additionalProperties: false
+      required: [name, slug, default_budget]
+      properties:
+        name:
+          type: string
+          minLength: 2
+        slug:
+          type: string
+          minLength: 2
+        default_budget:
+          $ref: '#/components/schemas/TechnicalBudgetSpec'
+    OrgRole:
+      type: string
+      enum: [ORG_OWNER, ORG_ADMIN, MEMBER]
+    MemberStatus:
+      type: string
+      enum: [INVITED, ACTIVE, SUSPENDED, REMOVED]
+    WorkspaceRole:
+      type: string
+      enum: [ADMIN, TECH_ARTIST, REVIEWER, VIEWER]
+    OrgMemberDto:
+      type: object
+      additionalProperties: false
+      required: [id, org_id, user_id, email, display_name, role, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        display_name:
+          type: string
+        role:
+          $ref: '#/components/schemas/OrgRole'
+        status:
+          $ref: '#/components/schemas/MemberStatus'
+    WorkspaceMemberDto:
+      type: object
+      additionalProperties: false
+      required: [id, org_id, workspace_id, user_id, role, can_approve_release, status]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        workspace_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        role:
+          $ref: '#/components/schemas/WorkspaceRole'
+        can_approve_release:
+          type: boolean
+        status:
+          $ref: '#/components/schemas/MemberStatus'
+    WorkspaceMemberRecordDto:
+      type: object
+      additionalProperties: false
+      required: [id, org_id, workspace_id, user_id, role, can_approve_release, status, email, display_name, org_role]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        workspace_id:
+          type: string
+          format: uuid
+        user_id:
+          type: string
+          format: uuid
+        role:
+          $ref: '#/components/schemas/WorkspaceRole'
+        can_approve_release:
+          type: boolean
+        status:
+          $ref: '#/components/schemas/MemberStatus'
+        email:
+          type: string
+          format: email
+        display_name:
+          type: string
+        org_role:
+          $ref: '#/components/schemas/OrgRole'
+    InviteMemberRequest:
+      type: object
+      additionalProperties: false
+      required: [email, org_role, can_approve_release]
+      properties:
+        email:
+          type: string
+          format: email
+        org_role:
+          $ref: '#/components/schemas/OrgRole'
+        workspace_role:
+          oneOf:
+            - $ref: '#/components/schemas/WorkspaceRole'
+            - type: 'null'
+        can_approve_release:
+          type: boolean
+    UpdateWorkspaceRoleRequest:
+      type: object
+      additionalProperties: false
+      required: [role, can_approve_release]
+      properties:
+        role:
+          $ref: '#/components/schemas/WorkspaceRole'
+        can_approve_release:
+          type: boolean
+
+    # -------------------------------------------------------------------------
+    # Domain 5: Scenes
+    # -------------------------------------------------------------------------
+    SceneDto:
+      type: object
+      additionalProperties: false
+      required: [id, org_id, workspace_id, name, slug, description, budget, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        workspace_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        slug:
+          type: string
+        description:
+          type: [string, 'null']
+        budget:
+          $ref: '#/components/schemas/TechnicalBudgetSpec'
+        created_at:
+          type: string
+          format: date-time
+    CreateSceneRequest:
+      type: object
+      additionalProperties: false
+      required: [workspace_id, name, slug, budget]
+      properties:
+        workspace_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+          minLength: 2
+        slug:
+          type: string
+          minLength: 2
+        description:
+          type: [string, 'null']
+        budget:
+          $ref: '#/components/schemas/TechnicalBudgetSpec'
+    UpdateSceneRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        name:
+          type: [string, 'null']
+          minLength: 2
+        description:
+          type: [string, 'null']
+        budget:
+          oneOf:
+            - $ref: '#/components/schemas/TechnicalBudgetSpec'
+            - type: 'null'
+
+    # -------------------------------------------------------------------------
+    # Domain 6: Branches & Snapshots
+    # -------------------------------------------------------------------------
+    BranchStatus:
+      type: string
+      enum: [OPEN, MERGED, ARCHIVED]
+    ReviewStatus:
+      type: string
+      enum: [WIP, QA_GATE, CLIENT_REVIEW, APPROVED, REJECTED]
+    BranchDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - scene_id
+        - name
+        - is_main
+        - parent_branch_id
+        - base_snapshot_id
+        - head_snapshot_id
+        - active_asset_version_id
+        - status
+        - review_status
+        - is_release_locked
+        - release_locked_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        scene_id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        is_main:
+          type: boolean
+        parent_branch_id:
+          type: [string, 'null']
+          format: uuid
+        base_snapshot_id:
+          type: [string, 'null']
+          format: uuid
+        head_snapshot_id:
+          type: [string, 'null']
+          format: uuid
+        active_asset_version_id:
+          type: [string, 'null']
+          format: uuid
+        status:
+          $ref: '#/components/schemas/BranchStatus'
+        review_status:
+          $ref: '#/components/schemas/ReviewStatus'
+        is_release_locked:
+          type: boolean
+        release_locked_at:
+          type: [string, 'null']
+          format: date-time
+    CreateBranchRequest:
+      type: object
+      additionalProperties: false
+      required: [name, parent_branch_id]
+      properties:
+        name:
+          type: string
+          minLength: 1
+        parent_branch_id:
+          type: string
+          format: uuid
+    SetActiveAssetVersionRequest:
+      type: object
+      additionalProperties: false
+      required: [asset_version_id]
+      properties:
+        asset_version_id:
+          type: string
+          format: uuid
+    ActiveNodeLockDto:
+      type: object
+      additionalProperties: false
+      required: [node_uuid_path, holder_user_id, holder_session_id, fencing_token, expires_at]
+      properties:
+        node_uuid_path:
+          type: string
+        holder_user_id:
+          type: string
+          format: uuid
+        holder_session_id:
+          type: string
+          format: uuid
+        fencing_token:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        expires_at:
+          type: string
+          format: date-time
+    BranchSnapshotResponse:
+      type: object
+      additionalProperties: false
+      required: [branch_id, head_snapshot_id, branch_sequence, state_update_b64, active_locks]
+      properties:
+        branch_id:
+          type: string
+          format: uuid
+        head_snapshot_id:
+          type: [string, 'null']
+          format: uuid
+        branch_sequence:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        state_update_b64:
+          type: string
+          contentEncoding: base64
+        active_locks:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActiveNodeLockDto'
+
+    # -------------------------------------------------------------------------
+    # Domain 7: Uploads & Asset Versions
+    # -------------------------------------------------------------------------
+    UploadStatus:
+      type: string
+      enum: [INITIATED, UPLOADING, COMPLETING, COMPLETED, EXPIRED, ABORTED, FAILED]
+    InitiateUploadRequest:
+      type: object
+      additionalProperties: false
+      required: [original_filename, expected_size_bytes, expected_sha256, part_size_bytes]
+      properties:
+        original_filename:
+          type: string
+          maxLength: 128
+        expected_size_bytes:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+        expected_sha256:
+          type: string
+          pattern: '^[0-9a-fA-F]{64}$'
+        part_size_bytes:
+          type: integer
+          minimum: 1
+          maximum: 2147483647
+    PresignedPartUrl:
+      type: object
+      additionalProperties: false
+      required: [part_number, put_url]
+      properties:
+        part_number:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        put_url:
+          type: string
+          format: uri
+    InitiateUploadResponse:
+      type: object
+      additionalProperties: false
+      required: [session_id, s3_multipart_upload_id, raw_storage_key, part_size_bytes, parts, expires_at]
+      properties:
+        session_id:
+          type: string
+          format: uuid
+        s3_multipart_upload_id:
+          type: string
+        raw_storage_key:
+          type: string
+        part_size_bytes:
+          type: integer
+          minimum: 1
+        parts:
+          type: array
+          items:
+            $ref: '#/components/schemas/PresignedPartUrl'
+        expires_at:
+          type: string
+          format: date-time
+    CompletedPartEtag:
+      type: object
+      additionalProperties: false
+      required: [part_number, etag]
+      properties:
+        part_number:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        etag:
+          type: string
+          pattern: '^"?[0-9a-fA-F]{32}"?$'
+    CompleteUploadRequest:
+      type: object
+      additionalProperties: false
+      required: [parts]
+      properties:
+        parts:
+          type: array
+          minItems: 1
+          maxItems: 10000
+          items:
+            $ref: '#/components/schemas/CompletedPartEtag'
+    ArtifactType:
+      type: string
+      enum: [MESHOPT_GLB, DRACO_GLB, KTX2_TEXTURES, LOD0, LOD1, LOD2, THUMBNAIL]
+    ValidationStatus:
+      type: string
+      enum: [PENDING, VALIDATED, FAILED]
+    BudgetStatus:
+      type: string
+      enum: [PENDING, PASSED, WARNING, EXCEEDED, OVERRIDDEN]
+    ProcessingStatus:
+      type: string
+      enum: [PENDING, PROCESSING, COMPLETED, FAILED]
+    CompressionRecommendation:
+      type: string
+      enum: [NONE, MESHOPT_GLB, DRACO_GLB]
+    PreFlightAuditReport:
+      type: object
+      additionalProperties: false
+      required:
+        - byte_length
+        - triangle_count
+        - vertex_count
+        - draw_calls
+        - material_count
+        - texture_count
+        - max_texture_dimension
+        - has_skinning
+        - has_morph_targets
+        - estimated_vram_bytes
+        - estimated_vram_mb
+        - sha256_hash
+        - recommended_compression
+        - budget_status
+        - warnings
+      properties:
+        byte_length:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        triangle_count:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        vertex_count:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        draw_calls:
+          type: integer
+          minimum: 0
+        material_count:
+          type: integer
+          minimum: 0
+        texture_count:
+          type: integer
+          minimum: 0
+        max_texture_dimension:
+          type: integer
+          minimum: 0
+        has_skinning:
+          type: boolean
+        has_morph_targets:
+          type: boolean
+        estimated_vram_bytes:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        estimated_vram_mb:
+          type: number
+        sha256_hash:
+          type: string
+        recommended_compression:
+          $ref: '#/components/schemas/CompressionRecommendation'
+        budget_status:
+          $ref: '#/components/schemas/BudgetStatus'
+        warnings:
+          type: array
+          items:
+            type: string
+    AssetVersionDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - scene_id
+        - branch_id
+        - version_number
+        - raw_storage_key
+        - actual_size_bytes
+        - sha256_hash
+        - triangle_count
+        - vertex_count
+        - draw_calls
+        - max_texture_dimension
+        - estimated_vram_mb
+        - has_skinning
+        - has_morph_targets
+        - validation_status
+        - budget_status
+        - processing_status
+        - budget_override_pct
+        - budget_override_reason
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        scene_id:
+          type: string
+          format: uuid
+        branch_id:
+          type: string
+          format: uuid
+        version_number:
+          type: integer
+          minimum: 1
+        raw_storage_key:
+          type: string
+        actual_size_bytes:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        sha256_hash:
+          type: string
+        triangle_count:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        vertex_count:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        draw_calls:
+          type: integer
+          minimum: 0
+        max_texture_dimension:
+          type: integer
+          minimum: 0
+        estimated_vram_mb:
+          type: number
+        has_skinning:
+          type: boolean
+        has_morph_targets:
+          type: boolean
+        validation_status:
+          $ref: '#/components/schemas/ValidationStatus'
+        budget_status:
+          $ref: '#/components/schemas/BudgetStatus'
+        processing_status:
+          $ref: '#/components/schemas/ProcessingStatus'
+        budget_override_pct:
+          type: [number, 'null']
+        budget_override_reason:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+    AssetArtifactDto:
+      type: object
+      additionalProperties: false
+      required: [id, asset_version_id, artifact_type, storage_key, size_bytes, sha256_hash, compression_codec, lod_level, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        asset_version_id:
+          type: string
+          format: uuid
+        artifact_type:
+          $ref: '#/components/schemas/ArtifactType'
+        storage_key:
+          type: string
+        size_bytes:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        sha256_hash:
+          type: string
+        compression_codec:
+          type: [string, 'null']
+        lod_level:
+          type: [integer, 'null']
+          minimum: 0
+          maximum: 255
+        created_at:
+          type: string
+          format: date-time
+    BoundedBudgetOverrideRequest:
+      type: object
+      additionalProperties: false
+      required: [override_pct, reason]
+      properties:
+        override_pct:
+          type: number
+          exclusiveMinimum: 0
+          maximum: 25
+        reason:
+          type: string
+          minLength: 20
+          description: Trimmed justification must be at least 20 Unicode characters
+    BudgetOverrideResponse:
+      type: object
+      additionalProperties: false
+      required: [asset_version_id, budget_status, override_pct]
+      properties:
+        asset_version_id:
+          type: string
+          format: uuid
+        budget_status:
+          type: string
+          const: OVERRIDDEN
+        override_pct:
+          type: number
+
+    # -------------------------------------------------------------------------
+    # Domain 9: Processing Jobs (protocol DTOs)
+    # -------------------------------------------------------------------------
+    JobType:
+      type: string
+      enum: [SERVER_VALIDATE, GEOMETRY_COMPRESS, KTX2_TRANSCODE, LOD_GENERATE, THUMBNAIL_RENDER]
+    JobStatus:
+      type: string
+      enum: [QUEUED, RUNNING, COMPLETED, FAILED, DEAD_LETTER]
+    ProcessingJobDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - asset_version_id
+        - job_type
+        - status
+        - attempt_count
+        - max_attempts
+        - worker_id
+        - worker_attempt_id
+        - lease_expires_at
+        - error_message
+      properties:
+        id:
+          type: string
+          format: uuid
+        asset_version_id:
+          type: string
+          format: uuid
+        job_type:
+          $ref: '#/components/schemas/JobType'
+        status:
+          $ref: '#/components/schemas/JobStatus'
+        attempt_count:
+          type: integer
+          minimum: 0
+          maximum: 65535
+        max_attempts:
+          type: integer
+          minimum: 0
+          maximum: 65535
+        worker_id:
+          type: [string, 'null']
+        worker_attempt_id:
+          type: [string, 'null']
+          format: uuid
+        lease_expires_at:
+          type: [string, 'null']
+          format: date-time
+        error_message:
+          type: [string, 'null']
+
+    # -------------------------------------------------------------------------
+    # Domain 10: Merge Requests
+    # -------------------------------------------------------------------------
+    MergeStatus:
+      type: string
+      enum: [OPEN, CONFLICT_DETECTED, READY_TO_MERGE, MERGED, CLOSED]
+    ConflictResolutionStrategy:
+      type: string
+      enum: [OURS, THEIRS, CUSTOM]
+    MergeConflictDto:
+      type: object
+      additionalProperties: false
+      required: [conflict_id, node_uuid_path, property_kind, base_value, source_value, target_value]
+      properties:
+        conflict_id:
+          type: string
+        node_uuid_path:
+          type: string
+        property_kind:
+          type: string
+          description: e.g. TRANSFORM, MATERIAL, LIGHTING, DELETE_MODIFY, ADD_ADD, HIERARCHY_PARENT, ASSET_VERSION_DRIFT, ENVIRONMENT
+        base_value: {}
+        source_value: {}
+        target_value: {}
+    MergeRequestDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - scene_id
+        - source_branch_id
+        - target_branch_id
+        - common_ancestor_snapshot_id
+        - source_snapshot_id
+        - target_snapshot_id
+        - result_snapshot_id
+        - status
+        - conflicts
+      properties:
+        id:
+          type: string
+          format: uuid
+        scene_id:
+          type: string
+          format: uuid
+        source_branch_id:
+          type: string
+          format: uuid
+        target_branch_id:
+          type: string
+          format: uuid
+        common_ancestor_snapshot_id:
+          type: string
+          format: uuid
+        source_snapshot_id:
+          type: string
+          format: uuid
+        target_snapshot_id:
+          type: string
+          format: uuid
+        result_snapshot_id:
+          type: [string, 'null']
+          format: uuid
+        status:
+          $ref: '#/components/schemas/MergeStatus'
+        conflicts:
+          type: array
+          items:
+            $ref: '#/components/schemas/MergeConflictDto'
+    CreateMergeRequest:
+      type: object
+      additionalProperties: false
+      required: [source_branch_id, target_branch_id]
+      properties:
+        source_branch_id:
+          type: string
+          format: uuid
+        target_branch_id:
+          type: string
+          format: uuid
+    ConflictResolutionEntry:
+      type: object
+      additionalProperties: false
+      required: [conflict_id, strategy]
+      properties:
+        conflict_id:
+          type: string
+        strategy:
+          $ref: '#/components/schemas/ConflictResolutionStrategy'
+        custom_value:
+          description: Required when strategy is CUSTOM; JSON value matching the conflicted property type
+    ResolveMergeRequest:
+      type: object
+      additionalProperties: false
+      required: [resolutions]
+      properties:
+        resolutions:
+          type: array
+          items:
+            $ref: '#/components/schemas/ConflictResolutionEntry'
+
+    # -------------------------------------------------------------------------
+    # Domain 11 & 12: Spatial Annotations & Comments
+    # -------------------------------------------------------------------------
+    AnnotationSeverity:
+      type: string
+      enum: [INFO, MINOR, BLOCKER]
+    AnnotationStatus:
+      type: string
+      enum: [OPEN, IN_PROGRESS, RESOLVED, WONT_FIX]
+    SpatialAnnotationDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - branch_id
+        - asset_version_id
+        - pin_number
+        - position
+        - normal
+        - camera_position
+        - camera_target
+        - title
+        - body
+        - severity
+        - status
+        - author_user_id
+        - author_guest_link_id
+        - guest_display_name
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        branch_id:
+          type: string
+          format: uuid
+        asset_version_id:
+          type: string
+          format: uuid
+        pin_number:
+          type: integer
+          minimum: 1
+        position:
+          $ref: '#/components/schemas/Vec3'
+        normal:
+          $ref: '#/components/schemas/Vec3'
+        camera_position:
+          $ref: '#/components/schemas/Vec3'
+        camera_target:
+          $ref: '#/components/schemas/Vec3'
+        title:
+          type: string
+        body:
+          type: string
+        severity:
+          $ref: '#/components/schemas/AnnotationSeverity'
+        status:
+          $ref: '#/components/schemas/AnnotationStatus'
+        author_user_id:
+          type: [string, 'null']
+          format: uuid
+        author_guest_link_id:
+          type: [string, 'null']
+          format: uuid
+        guest_display_name:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+    CreateAnnotationRequest:
+      type: object
+      additionalProperties: false
+      required: [asset_version_id, position, normal, camera_position, camera_target, title, body, severity]
+      properties:
+        asset_version_id:
+          type: string
+          format: uuid
+        position:
+          $ref: '#/components/schemas/Vec3'
+        normal:
+          $ref: '#/components/schemas/Vec3'
+        camera_position:
+          $ref: '#/components/schemas/Vec3'
+        camera_target:
+          $ref: '#/components/schemas/Vec3'
+        title:
+          type: string
+          minLength: 1
+        body:
+          type: string
+        severity:
+          $ref: '#/components/schemas/AnnotationSeverity'
+    CreateSpatialAnnotationBody:
+      allOf:
+        - $ref: '#/components/schemas/CreateAnnotationRequest'
+        - type: object
+          required: [branch_id]
+          properties:
+            branch_id:
+              type: string
+              format: uuid
+    UpdateAnnotationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: [string, 'null']
+        body:
+          type: [string, 'null']
+        severity:
+          oneOf:
+            - $ref: '#/components/schemas/AnnotationSeverity'
+            - type: 'null'
+        status:
+          oneOf:
+            - $ref: '#/components/schemas/AnnotationStatus'
+            - type: 'null'
+    AnnotationCommentDto:
+      type: object
+      additionalProperties: false
+      required: [id, annotation_id, body, author_user_id, author_guest_link_id, guest_display_name, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        annotation_id:
+          type: string
+          format: uuid
+        body:
+          type: string
+        author_user_id:
+          type: [string, 'null']
+          format: uuid
+        author_guest_link_id:
+          type: [string, 'null']
+          format: uuid
+        guest_display_name:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+    CreateCommentRequest:
+      type: object
+      additionalProperties: false
+      required: [body]
+      properties:
+        body:
+          type: string
+
+    # -------------------------------------------------------------------------
+    # Domain 13: Guest Reviews
+    # -------------------------------------------------------------------------
+    GuestShareLinkDto:
+      type: object
+      additionalProperties: false
+      required: [id, branch_id, label, watermark_text, allow_commenting, max_views, view_count, expires_at, revoked_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        branch_id:
+          type: string
+          format: uuid
+        label:
+          type: string
+        watermark_text:
+          type: string
+        allow_commenting:
+          type: boolean
+        max_views:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        view_count:
+          type: integer
+          minimum: 0
+        expires_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: [string, 'null']
+          format: date-time
+    GuestShareLinkListItemDto:
+      type: object
+      additionalProperties: false
+      required: [id, branch_id, label, watermark_text, allow_commenting, max_views, view_count, expires_at, revoked_at, created_by, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        branch_id:
+          type: string
+          format: uuid
+        label:
+          type: string
+        watermark_text:
+          type: string
+        allow_commenting:
+          type: boolean
+        max_views:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        view_count:
+          type: integer
+          minimum: 0
+        expires_at:
+          type: string
+          format: date-time
+        revoked_at:
+          type: [string, 'null']
+          format: date-time
+        created_by:
+          type: string
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+    CreateGuestShareLinkRequest:
+      type: object
+      additionalProperties: false
+      required: [label, watermark_text, allow_commenting, max_views, ttl_hours]
+      properties:
+        label:
+          type: string
+        watermark_text:
+          type: string
+        allow_commenting:
+          type: boolean
+        max_views:
+          type: integer
+          minimum: 1
+          maximum: 10000
+        ttl_hours:
+          type: integer
+          minimum: 1
+          maximum: 8760
+    CreatedGuestShareLinkResponse:
+      type: object
+      additionalProperties: false
+      required: [raw_token, link]
+      properties:
+        raw_token:
+          type: string
+          description: Raw 256-bit hex token returned exactly once
+        link:
+          $ref: '#/components/schemas/GuestShareLinkDto'
+    GuestReviewBootstrapDto:
+      type: object
+      additionalProperties: false
+      required: [scene_name, branch_name, watermark_text, allow_commenting, asset_download_url, remaining_views]
+      properties:
+        scene_name:
+          type: string
+        branch_name:
+          type: string
+        watermark_text:
+          type: string
+        allow_commenting:
+          type: boolean
+        asset_download_url:
+          type: string
+          description: Includes single-use ?ticket= (120s TTL), never the raw share token
+        remaining_views:
+          type: integer
+          minimum: 0
+    GuestAnnotationPosition:
+      description: Position accepts an [x, y, z] tuple (web client) or a {x, y, z} object
+      oneOf:
+        - type: array
+          minItems: 3
+          maxItems: 3
+          items:
+            type: number
+        - $ref: '#/components/schemas/Vec3'
+    CreateGuestAnnotationRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        asset_version_id:
+          type: [string, 'null']
+          format: uuid
+        position:
+          oneOf:
+            - $ref: '#/components/schemas/GuestAnnotationPosition'
+            - type: 'null'
+        normal:
+          oneOf:
+            - $ref: '#/components/schemas/Vec3'
+            - type: 'null'
+        camera_position:
+          oneOf:
+            - $ref: '#/components/schemas/Vec3'
+            - type: 'null'
+        camera_target:
+          oneOf:
+            - $ref: '#/components/schemas/Vec3'
+            - type: 'null'
+        title:
+          type: string
+          maxLength: 200
+          default: ''
+        body:
+          type: string
+          maxLength: 4000
+          default: ''
+        severity:
+          oneOf:
+            - $ref: '#/components/schemas/AnnotationSeverity'
+            - type: 'null'
+        guest_display_name:
+          type: [string, 'null']
+          maxLength: 120
+          description: Also accepts aliases guest_name and display_name
+        author_label:
+          type: [string, 'null']
+          description: Fallback guest display name
+        anchor_node_path:
+          type: [string, 'null']
+
+    # -------------------------------------------------------------------------
+    # Domain 14: Release Approval & Six Pre-Release Gates
+    # -------------------------------------------------------------------------
+    ApprovalDecision:
+      type: string
+      enum: [APPROVED, REJECTED, CHANGES_REQUESTED]
+    ReleaseGateCheckDto:
+      type: object
+      additionalProperties: false
+      required: [gate_number, gate_key, passed, detail]
+      properties:
+        gate_number:
+          type: integer
+          minimum: 1
+          maximum: 6
+        gate_key:
+          type: string
+        passed:
+          type: boolean
+        detail:
+          type: string
+    ReleaseGateEvaluationDto:
+      type: object
+      additionalProperties: false
+      required: [branch_id, all_passed, passed_count, total_gates, checks]
+      properties:
+        branch_id:
+          type: string
+          format: uuid
+        all_passed:
+          type: boolean
+        passed_count:
+          type: integer
+          minimum: 0
+          maximum: 6
+        total_gates:
+          type: integer
+          minimum: 6
+          maximum: 6
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReleaseGateCheckDto'
+    ReleaseGateResponseDto:
+      type: object
+      additionalProperties: false
+      required: [branch_id, all_passed, passed_count, total_gates, checks, current_branch_sequence]
+      properties:
+        branch_id:
+          type: string
+          format: uuid
+        all_passed:
+          type: boolean
+        passed_count:
+          type: integer
+          minimum: 0
+          maximum: 6
+        total_gates:
+          type: integer
+          minimum: 6
+          maximum: 6
+        checks:
+          type: array
+          items:
+            $ref: '#/components/schemas/ReleaseGateCheckDto'
+        current_branch_sequence:
+          type: integer
+          format: int64
+          minimum: 0
+    ApproveReleaseRequest:
+      type: object
+      additionalProperties: false
+      required: [decision, totp_code, expected_head_snapshot_id]
+      properties:
+        decision:
+          $ref: '#/components/schemas/ApprovalDecision'
+          description: Only APPROVED is supported by the atomic release lock
+        totp_code:
+          type: string
+        expected_head_snapshot_id:
+          type: string
+          format: uuid
+        notes:
+          type: [string, 'null']
+        expected_branch_sequence:
+          type: [integer, 'null']
+          format: int64
+          description: Optional optimistic concurrency guard inspected by the handler before DTO deserialization
+    ReleaseApprovalDto:
+      type: object
+      additionalProperties: false
+      required: [id, branch_id, asset_version_id, release_snapshot_id, approver_user_id, decision, mfa_verified_at, gate_snapshot, notes, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        branch_id:
+          type: string
+          format: uuid
+        asset_version_id:
+          type: string
+          format: uuid
+        release_snapshot_id:
+          type: string
+          format: uuid
+        approver_user_id:
+          type: string
+          format: uuid
+        decision:
+          $ref: '#/components/schemas/ApprovalDecision'
+        mfa_verified_at:
+          type: string
+          format: date-time
+        gate_snapshot:
+          type: object
+          additionalProperties: true
+        notes:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+
+    # -------------------------------------------------------------------------
+    # Domain 15: Immutable Audit Logs & WORM Verifier
+    # -------------------------------------------------------------------------
+    AuditActorType:
+      type: string
+      enum: [USER, GUEST, WORKER, SYSTEM]
+    AuditLogDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - chain_sequence
+        - actor_type
+        - actor_user_id
+        - actor_guest_link_id
+        - action
+        - resource_type
+        - resource_id
+        - branch_id
+        - before_state
+        - after_state
+        - prev_hash
+        - event_hash
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        chain_sequence:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        actor_type:
+          $ref: '#/components/schemas/AuditActorType'
+        actor_user_id:
+          type: [string, 'null']
+          format: uuid
+        actor_guest_link_id:
+          type: [string, 'null']
+          format: uuid
+        action:
+          type: string
+        resource_type:
+          type: string
+        resource_id:
+          type: [string, 'null']
+          format: uuid
+        branch_id:
+          type: [string, 'null']
+          format: uuid
+        before_state:
+          type: [object, 'null']
+          additionalProperties: true
+        after_state:
+          type: [object, 'null']
+          additionalProperties: true
+        prev_hash:
+          type: string
+        event_hash:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    AuditHashCheckpointDto:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - org_id
+        - start_chain_sequence
+        - end_chain_sequence
+        - event_count
+        - merkle_root
+        - kms_key_id
+        - worm_bucket
+        - worm_object_key
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        org_id:
+          type: string
+          format: uuid
+        start_chain_sequence:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        end_chain_sequence:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        event_count:
+          type: integer
+          minimum: 0
+        merkle_root:
+          type: string
+        kms_key_id:
+          type: string
+        worm_bucket:
+          type: string
+        worm_object_key:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    AuditChainVerificationDto:
+      type: object
+      additionalProperties: false
+      required: [org_id, verified_events, head_chain_sequence, head_event_hash, contiguous, hash_chain_valid, worm_anchor_verified]
+      properties:
+        org_id:
+          type: string
+          format: uuid
+        verified_events:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        head_chain_sequence:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        head_event_hash:
+          type: string
+        contiguous:
+          type: boolean
+        hash_chain_valid:
+          type: boolean
+        worm_anchor_verified:
+          type: boolean
