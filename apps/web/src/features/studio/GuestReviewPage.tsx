@@ -49,6 +49,25 @@ function readGuestToken(explicitToken?: string): string | null {
   return null;
 }
 
+function readableGuestError(err: ApiClientError): string {
+  if (err.isNetworkError) {
+    return "Tidak dapat terhubung ke server review. Periksa koneksi lalu coba lagi.";
+  }
+  if (err.status === 401 || err.status === 403) {
+    return err.message || "Akses ke tautan review ini ditolak.";
+  }
+  if (err.status === 404) {
+    return err.message || "Tautan review tidak ditemukan.";
+  }
+  if (err.status === 429) {
+    return err.message || "Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.";
+  }
+  if (err.status >= 500) {
+    return err.message || "Server review sedang mengalami gangguan. Coba lagi beberapa saat lagi.";
+  }
+  return err.message || "Gagal memuat guest review.";
+}
+
 /** The backend returns `/api/v1/...` asset paths; resolve them against the configured API origin. */
 function resolveGuestAssetUrl(rawUrl: string | null | undefined): string | null {
   if (!rawUrl) return null;
@@ -250,11 +269,15 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
         if (!active) return;
         if (err instanceof ApiClientError) {
           setErrorCode(err.code);
-          setErrorMessage(err.message);
           if (err.status === 410 || err.code === "ERR_GUEST_LINK_INVALID_OR_EXHAUSTED") {
+            setErrorMessage(
+              err.message ||
+                "Tautan review ini telah dicabut oleh admin studio atau kuota max_views-nya habis."
+            );
             setStatus("gone");
             return;
           }
+          setErrorMessage(readableGuestError(err));
           setStatus("error");
           return;
         }
@@ -353,9 +376,17 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
 
   if (status === "loading") {
     return (
-      <div className="flex h-full flex-col items-center justify-center bg-[#111113] p-6 text-center">
+      <div
+        role="status"
+        aria-live="polite"
+        aria-busy="true"
+        className="flex h-full flex-col items-center justify-center bg-[#111113] p-6 text-center"
+      >
         <div className="font-telemetry text-label text-[#9898A0] uppercase">
           Verifying Guest Review Token...
+        </div>
+        <div className="mt-2 text-label text-[#9898A0]">
+          Memeriksa status tautan dan memuat scene review...
         </div>
       </div>
     );
@@ -380,6 +411,10 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
           <p className="mt-2 text-label text-[#9898A0]">
             {errorMessage ??
               "This external guest preview link has been revoked by the studio administrator or has reached its atomic max_views quota. Request a fresh 256-bit share link from your producer."}
+          </p>
+          <p className="mt-2 font-telemetry text-caption text-[#9898A0]">
+            Tautan ini tidak dapat dipulihkan dari halaman review. Minta tautan baru kepada admin
+            studio Anda.
           </p>
           <div className="mt-5 flex flex-wrap justify-center gap-2">
             <PrimaryButton onClick={() => navigateTo(backTarget)}>
@@ -450,6 +485,7 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
             <Eye className="h-3.5 w-3.5" />
             {dto.remaining_views} views remaining
           </span>
+          {!assetUrl ? <StatusDot tone="ochre" label="ASSET NOT ATTACHED" /> : null}
           <StatusDot
             tone={canComment ? "cyan" : "muted"}
             label={canComment ? "COMMENT ENABLED" : "READ-ONLY"}
@@ -524,9 +560,19 @@ export function GuestReviewPage({ token: explicitToken }: { token?: string } = {
           {commentError ? (
             <div
               role="alert"
-              className="basis-full font-telemetry text-caption text-[#F87171]"
+              className="flex basis-full flex-wrap items-center justify-between gap-2 font-telemetry text-caption text-[#F87171]"
             >
-              {commentError}
+              <span className="min-w-0 flex-1 break-words">{commentError}</span>
+              {canComment && guestNote.trim() ? (
+                <GhostButton
+                  type="button"
+                  disabled={pinPending}
+                  onClick={() => void handleAddGuestPin()}
+                  className="h-[24px] px-1.5 text-caption"
+                >
+                  Coba Lagi
+                </GhostButton>
+              ) : null}
             </div>
           ) : null}
         </div>

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
-import { Cpu, FileBox, UploadCloud } from "lucide-react";
+import { Cpu, FileBox, RefreshCw, UploadCloud } from "lucide-react";
 import { apiClient } from "../../api/client";
 import {
   GhostButton,
@@ -20,7 +20,7 @@ const MAX_LOCAL_GLB_BYTES = 256 * 1024 * 1024;
 const WASM_AUDIT_TIMEOUT_MS = 30_000;
 
 /** Builds a small valid synthetic GLB in-browser so engineers can verify the Rust WASM Web Worker & GLTFLoader live. */
-function buildSyntheticDemoGlb(): ArrayBuffer {
+function buildSyntheticProbeGlb(): ArrayBuffer {
   const verts = new Float32Array([0, 0, 0, 1.4, 0, 0, 0.7, 1.1, 0]);
   const indices = new Uint16Array([0, 1, 2, 0]);
   const binLen = verts.byteLength + indices.byteLength;
@@ -29,10 +29,10 @@ function buildSyntheticDemoGlb(): ArrayBuffer {
   bin.set(new Uint8Array(indices.buffer), verts.byteLength);
 
   const jsonObj = {
-    asset: { version: "2.0", generator: "tessera-web-demo" },
+    asset: { version: "2.0", generator: "tessera-web-preflight" },
     scene: 0,
     scenes: [{ nodes: [0] }],
-    nodes: [{ name: "demo_panel", mesh: 0 }],
+    nodes: [{ name: "preflight_panel", mesh: 0 }],
     buffers: [{ byteLength: bin.byteLength }],
     bufferViews: [
       { buffer: 0, byteOffset: 0, byteLength: verts.byteLength, target: 34962 },
@@ -84,13 +84,16 @@ export function AssetUploadPage() {
     lastAuditReport,
     setLastAuditReport,
     showToast,
+    isDemoSandbox,
   } = useStudioStore();
 
   const [fileName, setFileName] = useState<string>("No file selected");
   const [elapsedMs, setElapsedMs] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [retryAction, setRetryAction] = useState<"audit" | "upload" | null>(null);
   const [auditing, setAuditing] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadComplete, setUploadComplete] = useState(false);
   const [uploadStatusBadge, setUploadStatusBadge] = useState<string | null>(null);
   const [uploadMode, setUploadMode] = useState<"live" | "demo" | null>(null);
   const [uploadPartsProgress, setUploadPartsProgress] = useState<number[]>([]);
@@ -107,7 +110,9 @@ export function AssetUploadPage() {
   );
 
   const liveUploadAvailable =
-    connectionMode === "LIVE_BACKEND" && Boolean(apiClient.getAccessToken());
+    !isDemoSandbox &&
+    connectionMode === "LIVE_BACKEND" &&
+    Boolean(apiClient.getAccessToken());
 
   const activeScene = scenes.find((s) => s.id === activeSceneId) ?? scenes[0];
   const budget = activeScene?.budget ?? {
@@ -118,13 +123,17 @@ export function AssetUploadPage() {
   };
 
   const runWasmAudit = async (name: string, buffer: ArrayBuffer) => {
+    if (auditing || uploading) return;
     setFileName(name);
     setErrorMsg(null);
+    setRetryAction(null);
     setAuditing(true);
     setElapsedMs(null);
     setUploadPartsProgress([]);
+    setUploadComplete(false);
     setUploadStatusBadge(null);
     setUploadMode(null);
+    setLastAuditReport(null);
 
     // Keep an intact copy for S3 multipart upload & immediate GLTFLoader rendering
     const copyBytes = new Uint8Array(buffer.slice(0));
@@ -198,9 +207,11 @@ export function AssetUploadPage() {
       } else {
         setLastAuditReport(null);
         setErrorMsg(result.error ?? "WASM pre-flight audit rejected file.");
+        setRetryAction("audit");
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+      setRetryAction("audit");
     } finally {
       // Guarantee worker termination on timeout, crash, or postMessage failure.
       auditWorker?.terminate();
@@ -217,6 +228,7 @@ export function AssetUploadPage() {
     e.target.value = "";
     if (!file) return;
     if (file.size > MAX_LOCAL_GLB_BYTES) {
+      setRetryAction(null);
       setErrorMsg(
         `File "${file.name}" exceeds the ${Math.round(
           MAX_LOCAL_GLB_BYTES / (1024 * 1024)
@@ -225,6 +237,7 @@ export function AssetUploadPage() {
       return;
     }
     if (file.size === 0) {
+      setRetryAction(null);
       setErrorMsg(`File "${file.name}" is empty (0 bytes).`);
       return;
     }
@@ -233,25 +246,33 @@ export function AssetUploadPage() {
       const buf = await file.arrayBuffer();
       await runWasmAudit(file.name, buf);
     } catch (err) {
+      setRetryAction("audit");
       setErrorMsg(err instanceof Error ? err.message : "Failed to read selected file.");
     }
   };
 
+  const handleRetryAudit = () => {
+    const bytes = lastGlbBytesRef.current;
+    if (!bytes || auditing || uploading) return;
+    const copy = new Uint8Array(bytes.byteLength);
+    copy.set(bytes);
+    void runWasmAudit(fileName, copy.buffer);
+  };
+
   const startChunkedMultipartUpload = async () => {
-    if (!lastAuditReport) return;
+    if (!lastAuditReport || uploading || auditing) return;
     const rawBytes = lastGlbBytesRef.current;
     const partCount = Math.max(1, Math.ceil(lastAuditReport.byte_length / MULTIPART_CHUNK_BYTES));
     setUploading(true);
     setErrorMsg(null);
+    setRetryAction(null);
     setUploadMode(null);
+    setUploadComplete(false);
+    setUploadStatusBadge(null);
     setUploadPartsProgress(Array.from({ length: partCount }, () => 0));
 
     try {
-      if (
-        connectionMode === "LIVE_BACKEND" &&
-        apiClient.getAccessToken() &&
-        rawBytes
-      ) {
+      if (liveUploadAvailable && rawBytes) {
         setUploadMode("live");
         // Real end-to-end flow: initiate -> Presigned PUT chunks -> complete (streaming SHA-256)
         const initRes = await apiClient.initiateUpload(activeBranchId, {
@@ -283,18 +304,27 @@ export function AssetUploadPage() {
         setUploadStatusBadge(
           `LIVE S3 • STREAMING SHA-256 VERIFIED (v${assetVersion.version_number})`
         );
+        setUploadComplete(true);
         showToast(
           `Aset "${fileName}" terverifikasi streaming SHA-256 di server & antre di asset-worker.`
         );
-      } else {
-        // Explicit local/demo fallback when backend is offline — never claim S3 production status.
+      } else if (isDemoSandbox) {
+        // Explicit local preview only when UI Sandbox Mode is active — never claim S3 production status.
         setUploadMode("demo");
         setUploadPartsProgress(Array.from({ length: partCount }, () => 100));
         setUploadStatusBadge("DEMO PREVIEW ONLY • NOT UPLOADED TO S3");
+        setUploadComplete(true);
         showToast(`Aset "${fileName}" dimuat ke 3D Viewport (mode Demo/Offline, tanpa upload S3).`);
+      } else {
+        setUploadPartsProgress([]);
+        setErrorMsg(
+          "Tidak dapat mengunggah ke S3: sesi live atau koneksi sync-server tidak tersedia. Masuk kembali lalu coba lagi."
+        );
+        setRetryAction("upload");
       }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : "Multipart S3 upload failed");
+      setRetryAction("upload");
     } finally {
       setUploading(false);
     }
@@ -305,14 +335,16 @@ export function AssetUploadPage() {
       {/* Left: Dropzone & Multipart S3 Progress */}
       <div className="flex flex-col divide-y divide-[#242429] bg-[#161619] lg:col-span-6">
         <div className="p-5">
-          <div className="flex items-center justify-between font-telemetry text-label text-[#9898A0] uppercase">
+          <div className="flex flex-wrap items-center justify-between gap-2 font-telemetry text-label text-[#9898A0] uppercase">
             <span>Screen 10 &bull; Client-Side Rust WASM Pre-Flight (Web Worker)</span>
             <StatusDot
               tone={liveUploadAvailable ? "sage" : "ochre"}
               label={
                 liveUploadAvailable
                   ? "LIVE S3 PIPELINE"
-                  : "DEMO / SANDBOX — NO S3 UPLOAD"
+                  : isDemoSandbox
+                    ? "DEMO / SANDBOX — NO S3 UPLOAD"
+                    : "OFFLINE — NO S3 UPLOAD"
               }
             />
           </div>
@@ -327,13 +359,19 @@ export function AssetUploadPage() {
               role="status"
               className="mt-3 rounded-[4px] border border-[#FBBF24]/40 bg-[#111113] p-3 font-telemetry text-label text-[#FBBF24]"
             >
-              Demo/sandbox mode: the WASM pre-flight audit and 3D viewport preview run locally only — no bytes are uploaded to S3.
+              {isDemoSandbox
+                ? "Demo/sandbox mode: the WASM pre-flight audit and 3D viewport preview run locally only — no bytes are uploaded to S3."
+                : "Offline atau sesi live tidak aktif: upload S3 tidak tersedia. Audit WASM lokal tetap dapat dijalankan, tetapi file tidak akan diunggah ke server."}
             </div>
           ) : null}
         </div>
 
         <div className="p-5">
-          <label className="flex cursor-pointer flex-col items-center justify-center rounded-[4px] border border-dashed border-[#323238] bg-[#111113] px-6 py-10 text-center transition-colors hover:border-[#F2542D]">
+          <label
+            className={`flex flex-col items-center justify-center rounded-[4px] border border-dashed border-[#323238] bg-[#111113] px-6 py-10 text-center transition-colors hover:border-[#F2542D] ${
+              auditing || uploading ? "cursor-not-allowed opacity-60" : "cursor-pointer"
+            }`}
+          >
             <UploadCloud className="h-7 w-7 text-[#9898A0]" />
             <span className="mt-2 text-body font-medium text-[#EDEDEC]">
               Drop `.glb` / `.gltf` binary or click to inspect in Web Worker
@@ -341,23 +379,31 @@ export function AssetUploadPage() {
             <span className="mt-1 font-telemetry text-label text-[#9898A0]">
               Current: {fileName}
             </span>
-            <input type="file" accept=".glb,.gltf" onChange={onFileSelected} className="hidden" />
+            <input
+              type="file"
+              accept=".glb,.gltf"
+              disabled={auditing || uploading}
+              onChange={onFileSelected}
+              className="hidden"
+            />
           </label>
 
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <GhostButton
-              onClick={() => void runWasmAudit("synthetic_chassis_demo.glb", buildSyntheticDemoGlb())}
+              onClick={() => void runWasmAudit("synthetic_chassis_probe.glb", buildSyntheticProbeGlb())}
               disabled={auditing || uploading}
             >
               <Cpu className="h-3.5 w-3.5" />
               {auditing ? "Auditing in Web Worker..." : "Run Real WASM Audit on Synthetic .GLB"}
             </GhostButton>
             <PrimaryButton
-              disabled={!lastAuditReport || uploading}
+              disabled={!lastAuditReport || uploading || auditing}
               title={
                 liveUploadAvailable
                   ? "Upload 5 MiB multipart chunks to presigned S3 URLs"
-                  : "Demo/sandbox preview only — no S3 upload will occur"
+                  : isDemoSandbox
+                    ? "Demo/sandbox preview only — no S3 upload will occur"
+                    : "Offline / sesi live tidak tersedia — upload S3 tidak dapat dilakukan"
               }
               onClick={() => void startChunkedMultipartUpload()}
             >
@@ -365,16 +411,36 @@ export function AssetUploadPage() {
               {uploading
                 ? liveUploadAvailable
                   ? "Uploading Parts to S3..."
-                  : "Preparing Demo Preview..."
+                  : isDemoSandbox
+                    ? "Preparing Demo Preview..."
+                    : "Menyiapkan..."
                 : liveUploadAvailable
                   ? "Commit Presigned Multipart Upload"
-                  : "Load Demo Preview (No Upload)"}
+                  : isDemoSandbox
+                    ? "Load Demo Preview (No Upload)"
+                    : "Commit Upload (Requires Live Session)"}
             </PrimaryButton>
           </div>
 
           {errorMsg ? (
-            <div className="mt-3 rounded-[4px] border border-[#F87171]/40 bg-[#111113] p-3 font-telemetry text-label text-[#F87171]">
-              {errorMsg}
+            <div
+              role="alert"
+              className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#F87171]/40 bg-[#111113] p-3 font-telemetry text-label text-[#F87171]"
+            >
+              <span className="min-w-0 flex-1 break-words">{errorMsg}</span>
+              {retryAction ? (
+                <GhostButton
+                  type="button"
+                  disabled={auditing || uploading}
+                  onClick={() =>
+                    retryAction === "audit" ? handleRetryAudit() : void startChunkedMultipartUpload()
+                  }
+                  className="h-[28px] px-2 text-label"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Coba Lagi
+                </GhostButton>
+              ) : null}
             </div>
           ) : null}
 
@@ -384,7 +450,9 @@ export function AssetUploadPage() {
                 <span className="text-[#9898A0]">
                   {uploadMode === "live"
                     ? "MinIO Multipart Chunks (>= 5 MiB)"
-                    : "Local Demo Preview Chunks (Not Uploaded to S3)"}
+                    : uploadMode === "demo"
+                      ? "Local Demo Preview Chunks (Not Uploaded to S3)"
+                      : "Upload Progress"}
                 </span>
                 {uploadStatusBadge ? (
                   <StatusDot
@@ -398,17 +466,22 @@ export function AssetUploadPage() {
                   <div key={i} className="flex items-center gap-2 font-telemetry text-label">
                     <span className="w-16 text-[#9898A0]">Part #{i + 1}</span>
                     <div className="h-[2px] flex-1 bg-[#242429]">
-                      <div className="h-full bg-[#34D399]" style={{ width: `${pct}%` }} />
+                      <div
+                        className={`h-full ${uploadMode === "demo" ? "bg-[#FBBF24]" : "bg-[#34D399]"}`}
+                        style={{ width: `${pct}%` }}
+                      />
                     </div>
                     <span className="text-[#EDEDEC]">{pct}%</span>
                   </div>
                 ))}
               </div>
-              <div className="mt-3">
-                <GhostButton onClick={() => openSceneInStudio(activeScene?.id ?? activeSceneId)}>
-                  Inspect Uploaded Asset in 3D Studio &rarr;
-                </GhostButton>
-              </div>
+              {uploadComplete ? (
+                <div className="mt-3">
+                  <GhostButton onClick={() => openSceneInStudio(activeScene?.id ?? activeSceneId)}>
+                    Inspect Uploaded Asset in 3D Studio &rarr;
+                  </GhostButton>
+                </div>
+              ) : null}
             </div>
           ) : null}
         </div>

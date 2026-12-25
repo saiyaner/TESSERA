@@ -48,7 +48,7 @@ const WORKFLOW_STEPS = [
     summary:
       "Collaborate like Figma in 3D: live 60Hz raycast cursors, exact-match distributed node locking with fencing tokens, spatial pins, and offline IndexedDB sync.",
     metrics: ["Yrs CRDT + 34-Byte WS Binary Frames", "Exact Fencing Token Lock Guard", "Ray-Anchored Spatial Pins"],
-    ctaLabel: "Open Studio Demo",
+    ctaLabel: "Open 3D Studio",
     target: "/login",
   },
   {
@@ -185,7 +185,7 @@ export function LandingPage() {
           <div className="flex flex-col justify-between px-6 py-12 sm:px-10 lg:col-span-6 lg:py-16">
             <div>
               <div className="inline-flex items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619] px-2.5 py-1 font-telemetry text-label text-[#9898A0]">
-                <StatusDot tone="sage" />
+                <StatusDot tone="cyan" />
                 <span>ENTERPRISE 3D PRODUCTION &amp; SPATIAL GOVERNANCE</span>
               </div>
 
@@ -264,7 +264,7 @@ export function LandingPage() {
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242429] px-4 py-2.5">
               <div className="flex items-center gap-2 font-telemetry text-label text-[#9898A0]">
                 <Layers className="h-3.5 w-3.5 text-[#F2542D]" />
-                <span>LIVE INTERACTIVE VIEWPORT • EV-09 CHASSIS</span>
+                <span>INTERACTIVE 3D PREVIEW • EV-09 CHASSIS</span>
               </div>
               <div className="flex items-center gap-1">
                 {(["Lit PBR", "MatCap", "Wireframe", "Normals"] as ShadingMode[]).map((mode) => (
@@ -308,9 +308,9 @@ export function LandingPage() {
               <div className="pointer-events-none absolute right-3 bottom-3 left-3 flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#242429] bg-[#161619]/90 px-3 py-2 font-telemetry text-label backdrop-blur-sm">
                 <span className="flex items-center gap-2 text-[#9898A0]">
                   <Lock className="h-3 w-3 text-[#22D3EE]" />
-                  <span>wheel_assembly_fl locked by Raka • #42</span>
+                  <span>Interactive WebGL preview • drag to orbit</span>
                 </span>
-                <span className="text-[#34D399]">118,400 / 150,000 tris • MESHOPT/KTX2</span>
+                <span className="text-[#9898A0]">4 shading modes • non-persistent scene</span>
               </div>
             </div>
           </div>
@@ -382,7 +382,7 @@ export function LandingPage() {
               </h2>
             </div>
             <div className="flex items-center gap-2 font-telemetry text-label text-[#9898A0]">
-              <Workflow className="h-3.5 w-3.5 text-[#34D399]" />
+              <Workflow className="h-3.5 w-3.5 text-[#9898A0]" />
               <span>Klik setiap tahap untuk melihat detail alur</span>
             </div>
           </div>
@@ -418,7 +418,7 @@ export function LandingPage() {
             {/* Active Step Detail */}
             <div className="flex flex-col justify-between p-6 sm:p-8 lg:col-span-7">
               <div>
-                <div className="inline-flex items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619] px-2.5 py-1 font-telemetry text-caption text-[#34D399]">
+                <div className="inline-flex items-center gap-2 rounded-[4px] border border-[#242429] bg-[#161619] px-2.5 py-1 font-telemetry text-caption text-[#22D3EE]">
                   <Sparkles className="h-3 w-3" />
                   STAGE {activeStep.id} &bull; {activeStep.badge}
                 </div>
@@ -450,8 +450,10 @@ export function LandingPage() {
                   {currentUser ? "Buka di Dashboard" : activeStep.ctaLabel}
                   <ArrowRight className="h-3.5 w-3.5" />
                 </PrimaryButton>
-                <GhostButton onClick={() => navigateTo("/login")}>
-                  Coba dengan Akun Demo
+                <GhostButton
+                  onClick={() => navigateTo(currentUser ? "/dashboard" : "/login")}
+                >
+                  {currentUser ? "Buka Dashboard" : "Masuk ke Akun"}
                 </GhostButton>
               </div>
             </div>

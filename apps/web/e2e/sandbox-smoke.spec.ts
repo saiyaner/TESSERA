@@ -10,6 +10,17 @@ async function blockLiveApi(page: Page): Promise<void> {
   await page.route(/\/api\/v1\//, (route) => route.abort());
 }
 
+async function expectNoHorizontalOverflow(page: Page, label: string): Promise<void> {
+  const metrics = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  expect(
+    metrics.scrollWidth,
+    `${label}: horizontal overflow detected (scrollWidth=${metrics.scrollWidth}, innerWidth=${metrics.innerWidth})`
+  ).toBeLessThanOrEqual(metrics.innerWidth + 2);
+}
+
 async function enterSandboxFromLogin(page: Page): Promise<void> {
   await page.goto("/login");
   await page.getByRole("button", { name: /Enter UI Sandbox Mode/i }).click();
@@ -73,6 +84,7 @@ test.describe("Sandbox smoke — VITE_ENABLE_SANDBOX=true", () => {
     await expect(page).toHaveURL(/\/dashboard$/);
     await expect(page.getByText(/UI Sandbox Mode — Non-Production/i).first()).toBeVisible();
     await expect(page.getByText("EV-09 Carbon Monocoque Chassis")).toBeVisible();
+    await expectNoHorizontalOverflow(page, "Dashboard desktop 1440x900");
 
     const storageInSandbox = await page.evaluate(() => JSON.stringify(window.localStorage));
     expect(storageInSandbox).not.toContain("passwordHash");
@@ -111,6 +123,7 @@ test.describe("Sandbox smoke — VITE_ENABLE_SANDBOX=true", () => {
     await expect(page).toHaveURL(/\/studio\//);
     await expect(page.getByText(/Raka.*#42/)).toBeVisible({ timeout: 15_000 });
     await expect(page.getByRole("button", { name: /Export \.glb/i })).toBeVisible();
+    await expectNoHorizontalOverflow(page, "Studio desktop 1440x900");
 
     await page.getByRole("button", { name: /Quick Add/i }).click();
     await page.getByRole("button", { name: /^(Add )?Sphere$/i }).click();
@@ -286,6 +299,7 @@ test.describe("Sandbox smoke — VITE_ENABLE_SANDBOX=true", () => {
     await page.getByRole("button", { name: /mobile/i }).first().click();
     await page.setViewportSize({ width: 390, height: 844 });
     await expect(page.getByText("Screen 04 Mobile")).toBeVisible();
+    await expectNoHorizontalOverflow(page, "Studio mobile 390x844");
 
     await page.getByRole("button", { name: "Drop Spatial Pin" }).click();
     await expect(page.getByText(/Field mobile pin/i)).toBeVisible();
@@ -294,5 +308,109 @@ test.describe("Sandbox smoke — VITE_ENABLE_SANDBOX=true", () => {
     await expect(page.getByText(/\/ 150,000/)).toBeVisible();
     await page.getByRole("tab", { name: "Release", exact: true }).click();
     await expect(page.getByText(/Release Gate Readiness/i)).toBeVisible();
+  });
+
+  test("Wave 10 — responsive studio breakpoints (1440/1024/390) & keyboard focus/ARIA controls", async ({
+    page,
+  }) => {
+    test.setTimeout(75_000);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await openSandboxStudio(page);
+    await expectNoHorizontalOverflow(page, "Studio desktop 1440x900");
+
+    // Command palette: Ctrl+K opens modal, focuses search, traps Tab, Escape closes.
+    await page.keyboard.press("Control+k");
+    const palette = page.getByRole("dialog", { name: "Command Palette" });
+    await expect(palette).toBeVisible();
+    await expect(palette).toHaveAttribute("aria-modal", "true");
+    const paletteSearch = page.getByRole("combobox", { name: "Search commands" });
+    await expect(paletteSearch).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(paletteSearch).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(palette).toHaveCount(0);
+
+    // Quick Add dialog (Shift+A): focuses first action, traps Tab, restores trigger focus on Escape.
+    await page.keyboard.press("Shift+A");
+    const quickAdd = page.getByRole("dialog", { name: "Quick Add Menu" });
+    await expect(quickAdd).toBeVisible();
+    const quickAddFirst = quickAdd.getByRole("button").first();
+    await expect(quickAddFirst).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect
+      .poll(() =>
+        page.evaluate(() =>
+          Boolean(
+            document.activeElement?.closest('[role="dialog"][aria-label="Quick Add Menu"]')
+          )
+        )
+      )
+      .toBe(true);
+    await expect(quickAddFirst).not.toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(quickAdd).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Quick Add", exact: true })).toBeFocused();
+
+    // Panel hotkeys: [ toggles outliner, ] toggles inspector.
+    const outliner = page.getByRole("complementary", { name: "Scene outliner" });
+    const inspector = page.getByRole("complementary", { name: "Contextual inspector" });
+    await expect(outliner).toBeVisible();
+    await expect(inspector).toBeVisible();
+    await page.keyboard.press("[");
+    await expect(outliner).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Open outliner" })).toBeVisible();
+    await page.keyboard.press("[");
+    await expect(outliner).toBeVisible();
+    await page.keyboard.press("]");
+    await expect(inspector).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Open inspector" })).toBeVisible();
+    await page.keyboard.press("]");
+    await expect(inspector).toBeVisible();
+
+    // Outliner tree keyboard navigation + roving tabindex ARIA.
+    const tree = page.getByRole("tree", { name: "Scene hierarchy" });
+    const rows = tree.getByRole("treeitem");
+    await rows.first().focus();
+    await expect(rows.first()).toBeFocused();
+    await page.keyboard.press("ArrowDown");
+    await expect(rows.nth(1)).toBeFocused();
+    await expect(rows.first()).toHaveAttribute("tabindex", "-1");
+    await expect(rows.nth(1)).toHaveAttribute("tabindex", "0");
+
+    // Tablet 1024x768 auto-layout: toolbar + drawers reachable, zero overflow.
+    await page.setViewportSize({ width: 1024, height: 768 });
+    const tabletToolbar = page.getByRole("toolbar", { name: "Tablet review controls" });
+    await expect(tabletToolbar).toBeVisible({ timeout: 15_000 });
+    await expectNoHorizontalOverflow(page, "Studio tablet 1024x768");
+    await tabletToolbar.getByRole("button", { name: /Outliner/i }).click();
+    await expect(outliner).toBeVisible();
+    await tabletToolbar.getByRole("button", { name: /Outliner/i }).click();
+    await expect(outliner).toHaveCount(0);
+    const tabletInspector = page.getByRole("complementary", { name: "Contextual inspector" });
+    const tabletInspectorToggle = tabletToolbar.getByRole("button", { name: /Inspector/i });
+    if ((await tabletInspector.count()) === 0) {
+      await tabletInspectorToggle.click();
+    }
+    await expect(tabletInspector).toBeVisible();
+    await tabletInspectorToggle.click();
+    await expect(tabletInspector).toHaveCount(0);
+    await tabletInspectorToggle.click();
+    await expect(tabletInspector).toBeVisible();
+
+    // Mobile 390x844 auto-layout: mobile companion sheet + FAB, zero overflow.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await expect(page.getByText("Screen 04 Mobile")).toBeVisible({ timeout: 15_000 });
+    await expectNoHorizontalOverflow(page, "Studio mobile 390x844");
+    await expect(page.getByRole("tablist", { name: "Mobile review panels" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Drop Spatial Pin" })).toBeVisible();
+
+    // Back to desktop 1440x900: desktop panels restore with zero overflow.
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await expect(page.getByRole("toolbar", { name: "Studio tool dock" })).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(outliner).toBeVisible();
+    await expect(page.getByRole("complementary", { name: "Contextual inspector" })).toBeVisible();
+    await expectNoHorizontalOverflow(page, "Studio desktop 1440x900 (restored)");
   });
 });

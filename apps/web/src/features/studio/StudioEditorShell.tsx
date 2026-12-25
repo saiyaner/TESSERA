@@ -249,37 +249,41 @@ export function StudioEditorShell({
   };
 
   return (
-    <div className="flex h-full w-full flex-col overflow-hidden bg-[#111113] text-[#EDEDEC]">
+    <div className="flex h-full w-full min-w-0 flex-col overflow-hidden overflow-x-hidden bg-[#111113] text-[#EDEDEC]">
       {/* Progressive-Disclosure Single Top Command Bar */}
-      <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[#242429] bg-[#161619] px-4">
+      <header className="relative z-40 flex h-14 min-w-0 shrink-0 items-center justify-between gap-2 border-b border-[#242429] bg-[#161619] px-2 sm:gap-3 sm:px-3 lg:px-4">
         {/* Left: Back to Dashboard + Scene Breadcrumb + Branch Selector */}
-        <div className="flex min-w-0 items-center gap-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 sm:gap-2.5">
           <button
             type="button"
             onClick={() => navigateTo("/dashboard")}
-            className="inline-flex h-9 shrink-0 items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-3 text-label font-medium text-[#EDEDEC] transition-colors hover:border-[#F2542D]"
+            className="inline-flex h-9 shrink-0 items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-2 text-label font-medium text-[#EDEDEC] transition-colors hover:border-[#F2542D] sm:px-3"
             title="Return to Account Dashboard"
           >
-            <ArrowLeft className="h-4 w-4 text-[#F2542D]" />
+            <ArrowLeft className="h-4 w-4 shrink-0 text-[#F2542D]" />
             <span className="hidden sm:inline">Dashboard</span>
           </button>
 
-          <span className="hidden text-[#9898A0] sm:inline">/</span>
-          <span className="max-w-[140px] truncate text-title font-semibold text-[#EDEDEC] md:max-w-[220px]">
+          <span className="hidden shrink-0 text-[#9898A0] sm:inline">/</span>
+          <span
+            className="min-w-0 max-w-[140px] truncate text-title font-semibold text-[#EDEDEC] sm:max-w-[160px] lg:max-w-[170px] 2xl:max-w-[240px]"
+            title={activeScene?.name ?? "3D Scene"}
+          >
             {activeScene?.name ?? "3D Scene"}
           </span>
 
-          <div className="hidden items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 sm:inline-flex">
+          <div className="hidden min-w-0 max-w-[150px] items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-1 sm:inline-flex lg:max-w-[170px]">
             {activeBranch?.is_release_locked ? (
-              <Lock className="h-3.5 w-3.5 text-[#34D399]" />
+              <Lock className="h-3.5 w-3.5 shrink-0 text-[#34D399]" />
             ) : (
-              <GitBranch className="h-3.5 w-3.5 text-[#9898A0]" />
+              <GitBranch className="h-3.5 w-3.5 shrink-0 text-[#9898A0]" />
             )}
             <select
               aria-label="Active Branch"
+              title={activeBranch?.name}
               value={activeBranch?.id ?? ""}
               onChange={(e) => setActiveBranch(e.target.value)}
-              className="bg-transparent py-0.5 font-telemetry text-label text-[#EDEDEC] outline-none"
+              className="studio-select-truncate min-w-0 flex-1 bg-transparent py-0.5 font-telemetry text-label text-[#EDEDEC] outline-none"
             >
               {branches.map((b) => (
                 <option key={b.id} value={b.id} className="bg-[#161619] text-[#EDEDEC]">
@@ -290,8 +294,8 @@ export function StudioEditorShell({
           </div>
         </div>
 
-        {/* Center: Device Switcher + Sync/WS Status */}
-        <div className="hidden items-center gap-2.5 lg:flex">
+        {/* Center: Device Switcher + Sync/WS Status (>=1280px; compact bar below xl is in sub-bar) */}
+        <div className="hidden shrink-0 items-center gap-2.5 xl:flex">
           {section === "viewport" ? (
             <div className="flex items-center overflow-hidden rounded-[4px] border border-[#242429] bg-[#111113]">
               {(
@@ -308,7 +312,7 @@ export function StudioEditorShell({
                   title={label}
                   aria-label={label}
                   aria-pressed={studioViewportMode === mode}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 font-telemetry text-caption transition-colors ${
+                  className={`inline-flex items-center gap-1.5 whitespace-nowrap px-2.5 py-1.5 font-telemetry text-caption transition-colors 2xl:px-3 ${
                     studioViewportMode === mode
                       ? "bg-[#1E1E22] text-[#F2542D]"
                       : "text-[#9898A0] hover:text-[#EDEDEC]"
@@ -325,7 +329,7 @@ export function StudioEditorShell({
             type="button"
             onClick={toggleOffline}
             title="Toggle offline mode"
-            className="inline-flex items-center gap-2 rounded-[4px] px-2.5 py-1.5 text-[#9898A0] hover:bg-[#1E1E22]"
+            className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-[4px] px-2 py-1.5 text-[#9898A0] hover:bg-[#1E1E22]"
           >
             {isOffline ? (
               <>
@@ -354,20 +358,20 @@ export function StudioEditorShell({
         </div>
 
         {/* Right: Cmd+K + Presence Follow + Export .glb + Pipeline Dropdown + Share + Account */}
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
           {section === "viewport" ? (
             <button
               type="button"
               onClick={() => setCommandPaletteOpen(true)}
               title="Command Palette (Ctrl/Cmd+K)"
-              className="hidden h-9 items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 font-telemetry text-caption text-[#9898A0] hover:border-[#F2542D] hover:text-[#EDEDEC] md:inline-flex"
+              className="hidden h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 font-telemetry text-caption text-[#9898A0] hover:border-[#F2542D] hover:text-[#EDEDEC] md:inline-flex"
             >
               <Search className="h-3.5 w-3.5" />
               <span>⌘K</span>
             </button>
           ) : null}
 
-          <div className="hidden items-center -space-x-1 sm:flex">
+          <div className="hidden items-center -space-x-1 min-[1400px]:flex">
             {presenceList.slice(0, 4).map((p) => {
               const following = followUserId === p.userId;
               return (
@@ -393,15 +397,17 @@ export function StudioEditorShell({
 
           {section === "viewport" ? (
             <>
-              <GhostButton
-                onClick={handleExportGlb}
-                disabled={exporting}
-                className="hidden h-9 px-3 xl:inline-flex"
-                title="Export active 3D scene as .glb"
-              >
-                <Download className="h-4 w-4" />
-                {exporting ? "Exporting..." : "Export .glb"}
-              </GhostButton>
+              <div className="hidden shrink-0 xl:block">
+                <GhostButton
+                  onClick={handleExportGlb}
+                  disabled={exporting}
+                  className="h-9 whitespace-nowrap px-3"
+                  title="Export active 3D scene as .glb"
+                >
+                  <Download className="h-4 w-4 shrink-0" />
+                  {exporting ? "Exporting..." : "Export .glb"}
+                </GhostButton>
+              </div>
 
               <div ref={pipelineRef} className="relative">
                 <button
@@ -411,7 +417,7 @@ export function StudioEditorShell({
                   aria-haspopup="menu"
                   aria-expanded={pipelineOpen}
                   aria-controls="pipeline-governance-menu"
-                  className="inline-flex h-9 items-center gap-1.5 rounded-[4px] border border-[#242429] bg-[#111113] px-3 text-label font-medium text-[#EDEDEC] hover:border-[#F2542D]"
+                  className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 text-label font-medium text-[#EDEDEC] hover:border-[#F2542D] sm:px-3"
                 >
                   <span>Pipeline</span>
                   <ChevronDown className="h-4 w-4 text-[#9898A0]" />
@@ -425,7 +431,7 @@ export function StudioEditorShell({
                     onKeyDown={(e) =>
                       handleMenuKeyDown(e, () => setPipelineOpen(false), pipelineTriggerRef)
                     }
-                    className="absolute top-11 right-0 z-50 w-60 rounded-[6px] border border-[#323238] bg-[#161619] py-1.5 shadow-2xl"
+                    className="absolute top-11 right-0 z-50 max-h-[min(420px,70vh)] w-60 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-[6px] border border-[#323238] bg-[#161619] py-1.5 shadow-2xl"
                   >
                     <button
                       type="button"
@@ -510,17 +516,19 @@ export function StudioEditorShell({
             </>
           ) : null}
 
-          <GhostButton
-            onClick={() => navigateTo(studioPath("share"))}
-            className="hidden h-9 px-3 sm:inline-flex"
-          >
-            Share
-          </GhostButton>
+          <div className="hidden shrink-0 2xl:block">
+            <GhostButton
+              onClick={() => navigateTo(studioPath("share"))}
+              className="h-9 whitespace-nowrap px-3"
+            >
+              Share
+            </GhostButton>
+          </div>
 
           {section !== "viewport" ? (
             <PrimaryButton
               onClick={() => navigateTo(studioPath("release"))}
-              className="h-9 px-3"
+              className="h-9 shrink-0 whitespace-nowrap px-2.5 sm:px-3"
             >
               Release ({passedGates}/6)
             </PrimaryButton>
@@ -536,7 +544,7 @@ export function StudioEditorShell({
               aria-haspopup="menu"
               aria-expanded={userMenuOpen}
               aria-controls="account-menu"
-              className="flex h-9 w-9 items-center justify-center rounded-[4px] font-telemetry text-caption font-semibold text-[#111113]"
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-[4px] font-telemetry text-caption font-semibold text-[#111113]"
               style={{ backgroundColor: currentUser?.avatarColor ?? "#F2542D" }}
             >
               {currentUser?.initials ?? "TS"}
@@ -549,7 +557,7 @@ export function StudioEditorShell({
                 onKeyDown={(e) =>
                   handleMenuKeyDown(e, () => setUserMenuOpen(false), userMenuTriggerRef)
                 }
-                className="absolute top-11 right-0 z-50 w-56 rounded-[6px] border border-[#323238] bg-[#161619] py-1.5 shadow-xl"
+                className="absolute top-11 right-0 z-50 w-56 max-w-[calc(100vw-1rem)] rounded-[6px] border border-[#323238] bg-[#161619] py-1.5 shadow-xl"
               >
                 <div className="border-b border-[#242429] px-4 py-3">
                   <div className="truncate text-label font-semibold text-[#EDEDEC]">
@@ -615,13 +623,13 @@ export function StudioEditorShell({
       {section !== "viewport" ? (
         <nav
           aria-label="Studio pipeline sections"
-          className="flex h-12 shrink-0 items-center justify-between gap-3 overflow-x-auto border-b border-[#242429] bg-[#141417] px-4"
+          className="studio-scroll-x relative z-30 flex h-12 min-w-0 shrink-0 items-center justify-between gap-3 overflow-x-auto overflow-y-hidden border-b border-[#242429] bg-[#141417] px-2 sm:px-4"
         >
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1.5">
             <button
               type="button"
               onClick={() => navigateTo(studioPath("viewport"))}
-              className="mr-3 inline-flex h-9 shrink-0 items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-3 text-label text-[#EDEDEC] hover:border-[#F2542D]"
+              className="mr-2 inline-flex h-9 shrink-0 items-center gap-2 whitespace-nowrap rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 text-label text-[#EDEDEC] hover:border-[#F2542D] sm:mr-3 sm:px-3"
             >
               <ArrowLeft className="h-3.5 w-3.5 text-[#F2542D]" />
               Back to canvas
@@ -636,7 +644,7 @@ export function StudioEditorShell({
                   type="button"
                   aria-current={active ? "page" : undefined}
                   onClick={() => navigateTo(studioPath(tab.section))}
-                  className={`inline-flex h-12 shrink-0 items-center gap-2 border-b-2 px-4 text-label transition-colors ${
+                  className={`inline-flex h-12 shrink-0 items-center gap-2 whitespace-nowrap border-b-2 px-3 text-label transition-colors sm:px-4 ${
                     active
                       ? "border-b-[#F2542D] text-[#EDEDEC]"
                       : "border-b-transparent text-[#9898A0] hover:text-[#EDEDEC]"
@@ -650,11 +658,14 @@ export function StudioEditorShell({
           </div>
         </nav>
       ) : (
-        <div className="flex h-9 shrink-0 items-center justify-between border-b border-[#242429] bg-[#141417] px-4 lg:hidden">
-          <span className="font-telemetry text-caption text-[#9898A0]">
+        <div className="relative z-30 flex h-9 min-w-0 shrink-0 items-center justify-between gap-2 border-b border-[#242429] bg-[#141417] px-2 sm:px-4 xl:hidden">
+          <span
+            className="min-w-0 flex-1 truncate font-telemetry text-caption text-[#9898A0]"
+            title={activeBranch?.name ?? "main"}
+          >
             {activeBranch?.name ?? "main"}
           </span>
-          <div className="flex items-center gap-1.5">
+          <div className="flex shrink-0 items-center gap-1 sm:gap-1.5">
             {(["desktop", "tablet", "mobile"] as const).map((m) => (
               <button
                 key={m}
@@ -662,7 +673,7 @@ export function StudioEditorShell({
                 onClick={() => handleSelectViewportMode(m)}
                 aria-label={`${m} viewport layout`}
                 aria-pressed={studioViewportMode === m}
-                className={`rounded-[4px] px-2.5 py-1 font-telemetry text-caption capitalize ${
+                className={`whitespace-nowrap rounded-[4px] px-2 py-1 font-telemetry text-caption capitalize sm:px-2.5 ${
                   studioViewportMode === m ? "bg-[#F2542D] text-[#111113]" : "text-[#9898A0]"
                 }`}
               >
@@ -674,7 +685,7 @@ export function StudioEditorShell({
       )}
 
       {/* Active Studio Surface */}
-      <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
+      <div className="min-h-0 min-w-0 flex-1 overflow-hidden">{children}</div>
     </div>
   );
 }

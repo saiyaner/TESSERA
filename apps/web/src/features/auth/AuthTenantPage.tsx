@@ -14,6 +14,9 @@ export function AuthTenantPage() {
     loginAccountAsync,
     verifyMfaAsync,
     isDemoSandbox,
+    connectionMode,
+    hydrateLiveWorkspace,
+    hydrateSandboxWorkspace,
     setActiveScreen,
   } = useStudioStore();
   const [email, setEmail] = useState(currentUser?.email ?? "");
@@ -24,12 +27,35 @@ export function AuthTenantPage() {
   const [submitting, setSubmitting] = useState(false);
   const [switchingOrgId, setSwitchingOrgId] = useState<string | null>(null);
   const [orgError, setOrgError] = useState<string | null>(null);
+  const [refreshingOrgs, setRefreshingOrgs] = useState(false);
+
+  const reloadOrganizations = async (orgId?: string): Promise<string | null> => {
+    const targetOrgId = orgId ?? activeOrgId;
+    if (isDemoSandbox) {
+      hydrateSandboxWorkspace(targetOrgId);
+      return null;
+    }
+    if (connectionMode !== "LIVE_BACKEND") {
+      return "Tidak terhubung ke sync-server. Masuk kembali untuk memuat organisasi.";
+    }
+    try {
+      const ok = await hydrateLiveWorkspace(targetOrgId);
+      return ok ? null : "Gagal memuat data organisasi dari server.";
+    } catch (err) {
+      return err instanceof Error ? err.message : "Gagal memuat data organisasi.";
+    }
+  };
 
   const handleSwitchOrg = async (orgId: string) => {
     if (switchingOrgId) return;
     setOrgError(null);
     setSwitchingOrgId(orgId);
     try {
+      if (orgId === activeOrgId) {
+        const err = await reloadOrganizations(orgId);
+        if (err) setOrgError(err);
+        return;
+      }
       const err = await setActiveOrg(orgId);
       if (err) setOrgError(err);
     } finally {
@@ -37,9 +63,30 @@ export function AuthTenantPage() {
     }
   };
 
-  const handleVerify = async () => {
-    setSubmitting(true);
+  const handleRetryOrgs = async () => {
+    if (refreshingOrgs) return;
+    setOrgError(null);
+    setRefreshingOrgs(true);
     try {
+      const err = await reloadOrganizations();
+      if (err) setOrgError(err);
+    } finally {
+      setRefreshingOrgs(false);
+    }
+  };
+
+  const handleVerify = async () => {
+    if (submitting) return;
+    setSubmitting(true);
+    setStatusMsg(null);
+    try {
+      if (isDemoSandbox) {
+        setIsError(true);
+        setStatusMsg(
+          "Mode UI Sandbox tidak terhubung ke sync-server. Verifikasi MFA nyata memerlukan sesi live."
+        );
+        return;
+      }
       const err =
         password.trim().length > 0 && email.trim().length > 0
           ? await loginAccountAsync(email, password, totp)
@@ -51,7 +98,15 @@ export function AuthTenantPage() {
       }
       setIsError(false);
       setPassword("");
-      setStatusMsg("EdDSA JWT (15m) + HttpOnly refresh rotation active. TOTP MFA verified by sync-server.");
+      const liveState = useStudioStore.getState();
+      setStatusMsg(
+        liveState.mfaVerified
+          ? "Sesi live terverifikasi oleh sync-server. TOTP MFA berstatus VERIFIED."
+          : "Sesi live terverifikasi oleh sync-server, tetapi TOTP MFA belum diverifikasi."
+      );
+    } catch {
+      setIsError(true);
+      setStatusMsg("Gagal menghubungi sync-server. Periksa koneksi lalu coba lagi.");
     } finally {
       setSubmitting(false);
     }
@@ -76,12 +131,13 @@ export function AuthTenantPage() {
         <div className="my-6 border border-[#242429] bg-[#111113] p-4 font-telemetry text-label text-[#9898A0]">
           <div className="flex items-center justify-between border-b border-[#242429] pb-2">
             <span>RLS ISOLATION GUARD</span>
-            <StatusDot tone="sage" label="FORCE RLS (22 TABLES)" />
+            <StatusDot tone="cyan" label="FORCE RLS (22 TABLES)" />
           </div>
           <div className="mt-2 space-y-1">
-            <div>app.current_org_id = {activeOrgId}</div>
+            <div>app.current_org_id = {activeOrgId || "—"}</div>
             <div>pool_hook = RESET ALL</div>
             <div>mfa_session = {mfaVerified ? "VERIFIED" : "PENDING"}</div>
+            {isDemoSandbox ? <div>mode = UI Sandbox (non-persistent)</div> : null}
           </div>
         </div>
 
@@ -137,8 +193,25 @@ export function AuthTenantPage() {
               </GhostButton>
             </div>
             {statusMsg ? (
-              <div className={`font-telemetry text-label ${isError ? "text-[#F87171]" : "text-[#34D399]"}`}>
-                {statusMsg}
+              <div
+                role={isError ? "alert" : "status"}
+                className={`flex flex-wrap items-center justify-between gap-2 rounded-[4px] border px-2.5 py-2 font-telemetry text-label ${
+                  isError
+                    ? "border-[#F87171]/40 text-[#F87171]"
+                    : "border-[#34D399]/40 text-[#34D399]"
+                }`}
+              >
+                <span className="min-w-0 flex-1 break-words">{statusMsg}</span>
+                {isError ? (
+                  <GhostButton
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void handleVerify()}
+                    className="h-[26px] px-2 text-caption"
+                  >
+                    Coba Lagi
+                  </GhostButton>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -149,28 +222,56 @@ export function AuthTenantPage() {
           {orgError ? (
             <div
               role="alert"
-              className="mt-3 rounded-[4px] border border-[#F87171]/40 bg-[#111113] px-3 py-2 font-telemetry text-label text-[#F87171]"
+              className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#F87171]/40 bg-[#111113] px-3 py-2 font-telemetry text-label text-[#F87171]"
             >
-              {orgError}
+              <span className="min-w-0 flex-1 break-words">{orgError}</span>
+              <GhostButton
+                type="button"
+                disabled={refreshingOrgs || switchingOrgId !== null}
+                onClick={() => void handleRetryOrgs()}
+                className="h-[28px] px-2 text-label"
+              >
+                {refreshingOrgs ? "Memuat..." : "Coba Lagi"}
+              </GhostButton>
+            </div>
+          ) : null}
+          {refreshingOrgs ? (
+            <div role="status" className="mt-2 font-telemetry text-label text-[#FBBF24]">
+              Memuat ulang daftar organisasi dari server...
             </div>
           ) : null}
           <div className="mt-3 divide-y divide-[#242429] border border-[#242429]">
             {organizations.length === 0 ? (
-              <div className="px-3 py-3 text-label text-[#9898A0]">
-                Belum ada organisasi tenant yang termuat.
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-3 text-label text-[#9898A0]">
+                <span>
+                  {isDemoSandbox
+                    ? "Organisasi sandbox ini tidak memiliki tenant lain."
+                    : "Belum ada organisasi tenant yang termuat dari server."}
+                </span>
+                <GhostButton
+                  type="button"
+                  disabled={refreshingOrgs || switchingOrgId !== null}
+                  onClick={() => void handleRetryOrgs()}
+                  className="h-[28px] px-2 text-label"
+                >
+                  {refreshingOrgs ? "Memuat..." : "Muat Ulang"}
+                </GhostButton>
               </div>
             ) : null}
             {organizations.map((org) => {
               const usedGb = (org.storage_used_bytes / 1024 ** 3).toFixed(0);
               const quotaGb = (org.storage_quota_bytes / 1024 ** 3).toFixed(0);
-              const pct = Math.round((org.storage_used_bytes / org.storage_quota_bytes) * 100);
+              const pct =
+                org.storage_quota_bytes > 0
+                  ? Math.round((org.storage_used_bytes / org.storage_quota_bytes) * 100)
+                  : 0;
               const selected = org.id === activeOrgId;
               const switching = switchingOrgId === org.id;
               return (
                 <button
                   key={org.id}
                   type="button"
-                  disabled={switchingOrgId !== null}
+                  disabled={switchingOrgId !== null || refreshingOrgs}
                   onClick={() => void handleSwitchOrg(org.id)}
                   className={`flex w-full items-center justify-between px-3 py-3 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
                     selected ? "bg-[#1E1E22]" : "bg-[#161619] hover:bg-[#1E1E22]"

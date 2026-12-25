@@ -227,7 +227,7 @@ function NumericScrubInput({
 
   return (
     <div
-      className={`flex items-center rounded-[4px] border border-[#242429] bg-[#111113] focus-within:border-[#F2542D] ${
+      className={`flex min-w-0 items-center rounded-[4px] border border-[#242429] bg-[#111113] focus-within:border-[#F2542D] ${
         disabled ? "opacity-45" : ""
       }`}
     >
@@ -487,10 +487,10 @@ export function ContextualInspector({
   const maxDraws = activeScene?.budget.max_draw_calls ?? 120;
 
   return (
-    <div className="flex h-full flex-col bg-[#161619]">
+    <div className="flex h-full min-w-0 flex-col overflow-hidden bg-[#161619]">
       {/* Tab Bar */}
-      <div className="flex h-12 shrink-0 items-center justify-between border-b border-[#242429] px-3">
-        <div role="tablist" aria-label="Inspector sections" className="flex items-center gap-1.5">
+      <div className="flex h-12 min-w-0 shrink-0 items-center justify-between gap-2 border-b border-[#242429] px-3">
+        <div role="tablist" aria-label="Inspector sections" className="flex min-w-0 items-center gap-1 sm:gap-1.5">
           <button
             type="button"
             role="tab"
@@ -499,7 +499,7 @@ export function ContextualInspector({
             aria-controls="inspector-panel-body"
             tabIndex={tab === "design" ? 0 : -1}
             onClick={() => setTab("design")}
-            className={`rounded-[4px] px-3 py-1.5 text-label font-medium transition-colors ${
+            className={`shrink-0 whitespace-nowrap rounded-[4px] px-3 py-1.5 text-label font-medium transition-colors ${
               tab === "design"
                 ? "bg-[#1E1E22] text-[#EDEDEC]"
                 : "text-[#9898A0] hover:text-[#EDEDEC]"
@@ -515,7 +515,7 @@ export function ContextualInspector({
             aria-controls="inspector-panel-body"
             tabIndex={tab === "pins" ? 0 : -1}
             onClick={() => setTab("pins")}
-            className={`inline-flex items-center gap-2 rounded-[4px] px-3 py-1.5 text-label font-medium transition-colors ${
+            className={`inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-[4px] px-3 py-1.5 text-label font-medium transition-colors ${
               tab === "pins"
                 ? "bg-[#1E1E22] text-[#EDEDEC]"
                 : "text-[#9898A0] hover:text-[#EDEDEC]"
@@ -536,7 +536,7 @@ export function ContextualInspector({
             title="Collapse Inspector (])"
             aria-label="Collapse inspector"
             onClick={toggleRightPanel}
-            className="flex h-8 w-8 items-center justify-center rounded-[4px] text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
           >
             <PanelRightClose className="h-4 w-4" />
           </button>
@@ -548,7 +548,7 @@ export function ContextualInspector({
         id="inspector-panel-body"
         role="tabpanel"
         aria-labelledby={tab === "design" ? "inspector-tab-design" : "inspector-tab-pins"}
-        className="flex-1 overflow-y-auto"
+        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain"
       >
         {tab === "design" ? (
           <div>
@@ -558,10 +558,13 @@ export function ContextualInspector({
                 <div className="border-b border-[#242429] p-4">
                   <div className="flex items-center justify-between gap-3">
                     <div className="min-w-0">
-                      <div className="truncate font-telemetry text-title font-medium text-[#EDEDEC]">
+                      <div
+                        className="truncate font-telemetry text-title font-medium text-[#EDEDEC]"
+                        title={selectedNode.name}
+                      >
                         {selectedNode.name}
                       </div>
-                      <div className="font-telemetry text-caption uppercase text-[#9898A0]">
+                      <div className="truncate font-telemetry text-caption uppercase text-[#9898A0]">
                         {selectedNode.kind}
                       </div>
                     </div>
@@ -621,8 +624,10 @@ export function ContextualInspector({
                       className="mt-3 flex items-center gap-2 rounded-[4px] border border-[#FBBF24]/40 bg-[#111113] px-3 py-2 font-telemetry text-caption text-[#FBBF24]"
                     >
                       <Lock className="h-3 w-3 shrink-0" />
-                      Locked by {selectedNode.lockedBy?.displayName ?? "another user"} •
-                      #{selectedNode.lockedBy?.fencingToken ?? 0} — editing disabled
+                      <span className="min-w-0 break-words">
+                        Locked by {selectedNode.lockedBy?.displayName ?? "another user"} •
+                        #{selectedNode.lockedBy?.fencingToken ?? 0} — editing disabled
+                      </span>
                     </div>
                   ) : null}
 
@@ -631,12 +636,19 @@ export function ContextualInspector({
                     onClick={() => toggleNodeLock(selectedNode.id)}
                     disabled={selectedNodeLocked}
                     aria-disabled={selectedNodeLocked}
-                    className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-1.5 font-telemetry text-caption text-[#EDEDEC] transition-colors hover:border-[#F2542D] disabled:cursor-not-allowed disabled:opacity-60"
+                    title={
+                      selectedNode.lockedBy
+                        ? `Locked (${selectedNode.lockedBy.displayName} • #${selectedNode.lockedBy.fencingToken})`
+                        : "Acquire lock"
+                    }
+                    className="mt-3 inline-flex w-full min-w-0 items-center justify-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-1.5 font-telemetry text-caption text-[#EDEDEC] transition-colors hover:border-[#F2542D] disabled:cursor-not-allowed disabled:opacity-60"
                   >
-                    <Lock className="h-3 w-3 text-[#F2542D]" />
-                    {selectedNode.lockedBy
-                      ? `Locked (${selectedNode.lockedBy.displayName} • #${selectedNode.lockedBy.fencingToken})`
-                      : "Acquire lock"}
+                    <Lock className="h-3 w-3 shrink-0 text-[#F2542D]" />
+                    <span className="min-w-0 truncate">
+                      {selectedNode.lockedBy
+                        ? `Locked (${selectedNode.lockedBy.displayName} • #${selectedNode.lockedBy.fencingToken})`
+                        : "Acquire lock"}
+                    </span>
                   </button>
                 </div>
 
@@ -886,7 +898,7 @@ export function ContextualInspector({
                             type="button"
                             disabled={selectedNodeLocked}
                             onClick={() => setEditSubMode(m.id)}
-                            className={`rounded-[4px] border py-2 font-telemetry text-caption disabled:cursor-not-allowed disabled:opacity-40 ${
+                            className={`min-w-0 whitespace-nowrap rounded-[4px] border px-1 py-2 font-telemetry text-caption disabled:cursor-not-allowed disabled:opacity-40 ${
                               editSubMode === m.id
                                 ? "border-[#22D3EE] bg-[#1E1E22] text-[#22D3EE]"
                                 : "border-[#242429] bg-[#111113] text-[#9898A0]"
@@ -967,7 +979,7 @@ export function ContextualInspector({
                         </div>
                       </div>
 
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <select
                           aria-label="Subdivide Levels"
                           disabled={selectedNodeLocked}
@@ -1117,7 +1129,7 @@ export function ContextualInspector({
                                 if (blockedByLock()) return;
                                 updateNodeMaterial(selectedNode.id, preset.spec);
                               }}
-                              className={`flex flex-col items-center gap-1.5 rounded-[4px] border p-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
+                              className={`flex min-w-0 flex-col items-center gap-1.5 rounded-[4px] border p-1.5 transition-colors disabled:cursor-not-allowed disabled:opacity-40 ${
                                 active
                                   ? "border-[#F2542D] bg-[#1E1E22]"
                                   : "border-[#242429] bg-[#111113] hover:border-[#5C5C64]"
@@ -1443,22 +1455,27 @@ export function ContextualInspector({
                       active ? "bg-[#1E1E22]" : "hover:bg-[#1E1E22]"
                     }`}
                   >
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="font-telemetry text-label text-[#EDEDEC]">
+                    <div className="flex min-w-0 items-start justify-between gap-3">
+                      <span
+                        className="min-w-0 flex-1 break-words font-telemetry text-label text-[#EDEDEC]"
+                        title={`#${String(pin.pin_number).padStart(2, "0")} ${pin.title}`}
+                      >
                         #{String(pin.pin_number).padStart(2, "0")} {pin.title}
                       </span>
-                      <StatusDot
-                        tone={
-                          pin.status === "RESOLVED"
-                            ? "sage"
-                            : pin.severity === "BLOCKER"
-                              ? "crimson"
-                              : "ochre"
-                        }
-                        label={pin.status === "RESOLVED" ? "RESOLVED" : pin.severity}
-                      />
+                      <span className="shrink-0">
+                        <StatusDot
+                          tone={
+                            pin.status === "RESOLVED"
+                              ? "sage"
+                              : pin.severity === "BLOCKER"
+                                ? "crimson"
+                                : "ochre"
+                          }
+                          label={pin.status === "RESOLVED" ? "RESOLVED" : pin.severity}
+                        />
+                      </span>
                     </div>
-                    <p className="mt-2 text-label text-[#9898A0]">{pin.body}</p>
+                    <p className="mt-2 break-words text-label text-[#9898A0]">{pin.body}</p>
                     {pin.status !== "RESOLVED" ? (
                       <button
                         type="button"

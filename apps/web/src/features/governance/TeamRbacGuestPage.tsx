@@ -23,10 +23,20 @@ export function TeamRbacGuestPage() {
     createGuestLink,
     clearOneTimeGuestToken,
     revokeGuestLink,
+    isDemoSandbox,
+    connectionMode,
+    activeOrgId,
+    activeBranchId,
+    hydrateLiveWorkspace,
+    hydrateSandboxWorkspace,
   } = useStudioStore();
 
-  const [label, setLabel] = useState("External Industrial Partner");
-  const [watermark, setWatermark] = useState("CONFIDENTIAL • PARTNER REVIEW");
+  const [label, setLabel] = useState(
+    isDemoSandbox ? "External Industrial Partner" : ""
+  );
+  const [watermark, setWatermark] = useState(
+    isDemoSandbox ? "CONFIDENTIAL • PARTNER REVIEW" : ""
+  );
   const [maxViews, setMaxViews] = useState(15);
   const [ttlHours, setTtlHours] = useState(168);
   const [allowComment, setAllowComment] = useState(true);
@@ -35,8 +45,16 @@ export function TeamRbacGuestPage() {
   const [formPending, setFormPending] = useState(false);
   const [rowBusyId, setRowBusyId] = useState<string | null>(null);
   const [rowError, setRowError] = useState<string | null>(null);
+  const [rowRetry, setRowRetry] = useState<
+    | { kind: "role"; memberId: string; role: WorkspaceRole }
+    | { kind: "approve"; memberId: string }
+    | null
+  >(null);
   const [revokeBusyId, setRevokeBusyId] = useState<string | null>(null);
   const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [revokeRetryId, setRevokeRetryId] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [reloadError, setReloadError] = useState<string | null>(null);
 
   const modalHasToken = Boolean(lastOneTimeGuestToken);
   const latestGuestLinkId = guestLinks[0]?.id ?? null;
@@ -51,9 +69,20 @@ export function TeamRbacGuestPage() {
 
   const handleCopy = () => {
     if (!lastOneTimeGuestToken) return;
-    void navigator.clipboard?.writeText(lastOneTimeGuestToken);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1500);
+    const markCopied = () => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    };
+    try {
+      const result = navigator.clipboard?.writeText(lastOneTimeGuestToken);
+      if (result && typeof result.then === "function") {
+        void result.then(markCopied).catch(() => undefined);
+      } else {
+        markCopied();
+      }
+    } catch {
+      // Clipboard API may be unavailable in insecure contexts.
+    }
   };
 
   const handleOpenTokenPreview = () => {
@@ -62,32 +91,77 @@ export function TeamRbacGuestPage() {
     navigateTo(oneTimePreviewPath);
   };
 
+  const handleReload = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    setReloadError(null);
+    try {
+      if (isDemoSandbox) {
+        hydrateSandboxWorkspace(activeOrgId);
+        return;
+      }
+      if (connectionMode !== "LIVE_BACKEND") {
+        setReloadError("Tidak terhubung ke sync-server. Masuk kembali untuk memuat ulang data tim.");
+        return;
+      }
+      const ok = await hydrateLiveWorkspace(activeOrgId);
+      if (!ok) {
+        setReloadError("Gagal memuat ulang anggota & guest link dari sync-server.");
+      }
+    } catch (err) {
+      setReloadError(err instanceof Error ? err.message : "Gagal memuat ulang data tim.");
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
   const handleRoleChange = async (memberId: string, role: WorkspaceRole) => {
+    if (rowBusyId) return;
     setRowError(null);
+    setRowRetry(null);
     setRowBusyId(memberId);
     try {
       const err = await updateMemberRole(memberId, role);
-      if (err) setRowError(err);
+      if (err) {
+        setRowError(err);
+        setRowRetry({ kind: "role", memberId, role });
+      }
+    } catch (err) {
+      setRowError(err instanceof Error ? err.message : "Gagal memperbarui role anggota.");
+      setRowRetry({ kind: "role", memberId, role });
     } finally {
       setRowBusyId(null);
     }
   };
 
   const handleToggleApprove = async (memberId: string) => {
+    if (rowBusyId) return;
     setRowError(null);
+    setRowRetry(null);
     setRowBusyId(memberId);
     try {
       const err = await toggleCanApproveRelease(memberId);
-      if (err) setRowError(err);
+      if (err) {
+        setRowError(err);
+        setRowRetry({ kind: "approve", memberId });
+      }
+    } catch (err) {
+      setRowError(err instanceof Error ? err.message : "Gagal memperbarui izin rilis.");
+      setRowRetry({ kind: "approve", memberId });
     } finally {
       setRowBusyId(null);
     }
   };
 
   const handleCreateGuestLink = async () => {
+    if (formPending) return;
     setFormError(null);
     const trimmedLabel = label.trim();
     const trimmedWatermark = watermark.trim();
+    if (!activeBranchId) {
+      setFormError("Tidak ada branch aktif. Pilih scene/branch terlebih dahulu sebelum membuat guest link.");
+      return;
+    }
     if (trimmedLabel.length < 2 || trimmedLabel.length > 80) {
       setFormError("Client label wajib 2–80 karakter.");
       return;
@@ -114,17 +188,27 @@ export function TeamRbacGuestPage() {
         ttlHours
       );
       if (err) setFormError(err);
+    } catch (err) {
+      setFormError(err instanceof Error ? err.message : "Gagal membuat guest link.");
     } finally {
       setFormPending(false);
     }
   };
 
   const handleRevokeGuestLink = async (id: string) => {
+    if (revokeBusyId) return;
     setRevokeError(null);
+    setRevokeRetryId(null);
     setRevokeBusyId(id);
     try {
       const err = await revokeGuestLink(id);
-      if (err) setRevokeError(err);
+      if (err) {
+        setRevokeError(err);
+        setRevokeRetryId(id);
+      }
+    } catch (err) {
+      setRevokeError(err instanceof Error ? err.message : "Gagal mencabut guest link.");
+      setRevokeRetryId(id);
     } finally {
       setRevokeBusyId(null);
     }
@@ -132,14 +216,51 @@ export function TeamRbacGuestPage() {
 
   return (
     <div className="relative flex h-full flex-col overflow-y-auto bg-[#111113]">
-      <div className="border-b border-[#242429] bg-[#161619] px-5 py-3">
-        <div className="font-telemetry text-label text-[#9898A0] uppercase">
-          Screen 08 &bull; Access Governance
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-[#242429] bg-[#161619] px-5 py-3">
+        <div>
+          <div className="font-telemetry text-label text-[#9898A0] uppercase">
+            Screen 08 &bull; Access Governance
+          </div>
+          <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
+            Team RBAC Matrix &amp; External Guest Share Links
+          </h1>
         </div>
-        <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
-          Team RBAC Matrix &amp; External Guest Share Links
-        </h1>
+        <div className="flex items-center gap-2">
+          {isDemoSandbox ? <StatusDot tone="ochre" label="SANDBOX PREVIEW" /> : null}
+          <GhostButton
+            disabled={refreshing}
+            onClick={() => void handleReload()}
+            className="h-[28px] px-2 text-label"
+          >
+            {refreshing ? "Memuat..." : "Muat Ulang"}
+          </GhostButton>
+        </div>
       </div>
+
+      {refreshing ? (
+        <div
+          role="status"
+          className="border-b border-[#242429] bg-[#161619] px-5 py-2 font-telemetry text-label text-[#FBBF24]"
+        >
+          Memuat ulang anggota &amp; guest link dari server...
+        </div>
+      ) : null}
+      {reloadError ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F87171]/40 bg-[#161619] px-5 py-2 font-telemetry text-label text-[#F87171]"
+        >
+          <span className="min-w-0 flex-1 break-words">{reloadError}</span>
+          <GhostButton
+            type="button"
+            disabled={refreshing}
+            onClick={() => void handleReload()}
+            className="h-[28px] px-2 text-label"
+          >
+            Coba Lagi
+          </GhostButton>
+        </div>
+      ) : null}
 
       {/* Team RBAC Table */}
       <div className="border-b border-[#242429] bg-[#161619]">
@@ -150,9 +271,23 @@ export function TeamRbacGuestPage() {
         {rowError ? (
           <div
             role="alert"
-            className="border-b border-[#F87171]/40 bg-[#111113] px-4 py-2 font-telemetry text-label text-[#F87171]"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F87171]/40 bg-[#111113] px-4 py-2 font-telemetry text-label text-[#F87171]"
           >
-            {rowError}
+            <span className="min-w-0 flex-1 break-words">{rowError}</span>
+            {rowRetry ? (
+              <GhostButton
+                type="button"
+                disabled={rowBusyId !== null}
+                onClick={() =>
+                  rowRetry.kind === "role"
+                    ? void handleRoleChange(rowRetry.memberId, rowRetry.role)
+                    : void handleToggleApprove(rowRetry.memberId)
+                }
+                className="h-[26px] px-2 text-caption"
+              >
+                Coba Lagi
+              </GhostButton>
+            ) : null}
           </div>
         ) : null}
         <div className="overflow-x-auto">
@@ -170,8 +305,21 @@ export function TeamRbacGuestPage() {
               {members.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="px-4 py-4 text-label text-[#9898A0]">
-                    Belum ada anggota workspace dari server. Anggota tampil setelah login live
-                    atau saat UI Sandbox Mode aktif.
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        {isDemoSandbox
+                          ? "Tidak ada anggota workspace pada organisasi sandbox ini."
+                          : "Belum ada anggota workspace yang dimuat dari sync-server."}
+                      </span>
+                      <GhostButton
+                        type="button"
+                        disabled={refreshing}
+                        onClick={() => void handleReload()}
+                        className="h-[26px] px-2 text-caption"
+                      >
+                        {refreshing ? "Memuat..." : "Muat Ulang"}
+                      </GhostButton>
+                    </div>
                   </td>
                 </tr>
               ) : null}
@@ -218,7 +366,16 @@ export function TeamRbacGuestPage() {
                       </button>
                     </td>
                     <td className="px-4 py-2.5">
-                      <StatusDot tone="sage" label={m.status} />
+                      <StatusDot
+                        tone={
+                          m.status === "ACTIVE"
+                            ? "sage"
+                            : m.status === "INVITED"
+                              ? "ochre"
+                              : "crimson"
+                        }
+                        label={m.status}
+                      />
                     </td>
                   </tr>
                 );
@@ -283,14 +440,30 @@ export function TeamRbacGuestPage() {
               />
               allow_commenting = TRUE
             </label>
+            {!activeBranchId ? (
+              <div className="font-telemetry text-caption text-[#FBBF24]">
+                Tidak ada branch aktif — pilih scene/branch sebelum membuat guest link.
+              </div>
+            ) : null}
             {formError ? (
-              <div role="alert" className="font-telemetry text-label text-[#F87171]">
-                {formError}
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 font-telemetry text-label text-[#F87171]"
+              >
+                <span className="min-w-0 flex-1 break-words">{formError}</span>
+                <GhostButton
+                  type="button"
+                  disabled={formPending}
+                  onClick={() => void handleCreateGuestLink()}
+                  className="h-[26px] px-2 text-caption"
+                >
+                  Coba Lagi
+                </GhostButton>
               </div>
             ) : null}
             <PrimaryButton
               className="w-full"
-              disabled={formPending}
+              disabled={formPending || !activeBranchId}
               onClick={() => void handleCreateGuestLink()}
             >
               <Link2 className="h-3.5 w-3.5" />
@@ -309,19 +482,57 @@ export function TeamRbacGuestPage() {
           {revokeError ? (
             <div
               role="alert"
-              className="border-b border-[#F87171]/40 bg-[#111113] px-4 py-2 font-telemetry text-label text-[#F87171]"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F87171]/40 bg-[#111113] px-4 py-2 font-telemetry text-label text-[#F87171]"
             >
-              {revokeError}
+              <span className="min-w-0 flex-1 break-words">{revokeError}</span>
+              {revokeRetryId ? (
+                <GhostButton
+                  type="button"
+                  disabled={revokeBusyId !== null}
+                  onClick={() => void handleRevokeGuestLink(revokeRetryId)}
+                  className="h-[26px] px-2 text-caption"
+                >
+                  Coba Lagi
+                </GhostButton>
+              ) : null}
             </div>
           ) : null}
           <div className="divide-y divide-[#242429]">
             {guestLinks.length === 0 ? (
-              <div className="px-4 py-4 text-label text-[#9898A0]">
-                Belum ada guest share link untuk branch aktif.
+              <div className="flex flex-wrap items-center justify-between gap-2 px-4 py-4 text-label text-[#9898A0]">
+                <span>
+                  {activeBranchId
+                    ? "Belum ada guest share link untuk branch aktif."
+                    : "Tidak ada branch aktif untuk memuat guest share link."}
+                </span>
+                <GhostButton
+                  type="button"
+                  disabled={refreshing}
+                  onClick={() => void handleReload()}
+                  className="h-[26px] px-2 text-caption"
+                >
+                  {refreshing ? "Memuat..." : "Muat Ulang"}
+                </GhostButton>
               </div>
             ) : null}
             {guestLinks.map((g) => {
               const revoked = Boolean(g.revoked_at);
+              const expiresMs = Date.parse(g.expires_at);
+              const expired = Number.isFinite(expiresMs) && expiresMs <= Date.now();
+              const exhausted = g.view_count >= g.max_views;
+              const statusLabel = revoked
+                ? "REVOKED"
+                : expired
+                  ? "EXPIRED"
+                  : exhausted
+                    ? "EXHAUSTED"
+                    : "ACTIVE";
+              const statusTone = revoked
+                ? "crimson"
+                : expired || exhausted
+                  ? "ochre"
+                  : "sage";
+              const previewAvailable = !revoked && !expired && !exhausted;
               return (
                 <div
                   key={g.id}
@@ -331,14 +542,14 @@ export function TeamRbacGuestPage() {
                     <div className="text-body font-medium text-[#EDEDEC]">{g.label}</div>
                     <div className="font-telemetry text-label text-[#9898A0]">
                       views {g.view_count}/{g.max_views} &bull; watermark &ldquo;{g.watermark_text}&rdquo; &bull;{" "}
-                      {g.allow_commenting ? "commenting enabled" : "read-only"}
+                      {g.allow_commenting ? "commenting enabled" : "read-only"} &bull; expires {g.expires_at}
                     </div>
                   </div>
                   <div className="flex items-center gap-2">
-                    <StatusDot tone={revoked ? "crimson" : "sage"} label={revoked ? "REVOKED" : "ACTIVE"} />
+                    <StatusDot tone={statusTone} label={statusLabel} />
                     {!revoked ? (
                       <>
-                        {modalHasToken && oneTimePreviewPath && g.id === latestGuestLinkId ? (
+                        {modalHasToken && oneTimePreviewPath && g.id === latestGuestLinkId && previewAvailable ? (
                           <GhostButton
                             onClick={() => {
                               clearOneTimeGuestToken();
@@ -351,7 +562,11 @@ export function TeamRbacGuestPage() {
                         ) : (
                           <GhostButton
                             disabled
-                            title="Raw token hanya ditampilkan sekali saat link dibuat. Salin token dari modal satu kali dan buka /guest/<token> secara manual, atau mint link baru untuk membuka preview."
+                            title={
+                              !previewAvailable
+                                ? "Guest link sudah kedaluwarsa atau kuota view habis — preview akan mengembalikan HTTP 410 Gone."
+                                : "Raw token hanya ditampilkan sekali saat link dibuat. Salin token dari modal satu kali dan buka /guest/<token> secara manual, atau mint link baru untuk membuka preview."
+                            }
                           >
                             <ExternalLink className="h-3 w-3" />
                             Open Preview

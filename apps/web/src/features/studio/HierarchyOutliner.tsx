@@ -55,8 +55,10 @@ function isLockedByOther(
 
 export function HierarchyOutliner({
   onQuickAdd,
+  onCollapse,
 }: {
   onQuickAdd?: () => void;
+  onCollapse?: () => void;
 }) {
   const {
     nodes,
@@ -319,13 +321,13 @@ export function HierarchyOutliner({
   void rootNodes;
 
   return (
-    <div className="flex h-full flex-col bg-[#161619]">
+    <div className="flex h-full min-w-0 flex-col overflow-hidden bg-[#161619]">
       {/* Header */}
-      <div className="flex h-11 shrink-0 items-center justify-between border-b border-[#242429] px-4">
-        <span className="text-caption font-semibold tracking-[0.06em] text-[#9898A0] uppercase">
+      <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[#242429] px-3 sm:px-4">
+        <span className="min-w-0 truncate text-caption font-semibold tracking-[0.06em] text-[#9898A0] uppercase">
           Outliner ({nodes.length})
         </span>
-        <div className="flex items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1 sm:gap-2">
           <button
             type="button"
             title="Add Object (Shift+A)"
@@ -339,7 +341,7 @@ export function HierarchyOutliner({
             type="button"
             title="Collapse Outliner ([)"
             aria-label="Collapse outliner"
-            onClick={() => toggleLeftPanel()}
+            onClick={() => (onCollapse ? onCollapse() : toggleLeftPanel())}
             className="flex h-8 w-8 items-center justify-center rounded-[4px] text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
           >
             <PanelLeftClose className="h-4 w-4" />
@@ -348,9 +350,9 @@ export function HierarchyOutliner({
       </div>
 
       {/* Search */}
-      <div className="border-b border-[#242429] px-3 py-2.5">
-        <div className="flex items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-2">
-          <Search className="h-4 w-4 text-[#9898A0]" aria-hidden="true" />
+      <div className="shrink-0 border-b border-[#242429] px-3 py-2.5">
+        <div className="flex min-w-0 items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-2">
+          <Search className="h-4 w-4 shrink-0 text-[#9898A0]" aria-hidden="true" />
           <input
             type="text"
             aria-label="Filter hierarchy nodes"
@@ -364,7 +366,7 @@ export function HierarchyOutliner({
               }
             }}
             placeholder="Filter nodes"
-            className="w-full bg-transparent text-body text-[#EDEDEC] placeholder-[#9898A0] outline-none"
+            className="min-w-0 flex-1 bg-transparent text-body text-[#EDEDEC] placeholder-[#9898A0] outline-none"
           />
         </div>
       </div>
@@ -374,7 +376,7 @@ export function HierarchyOutliner({
         role="tree"
         aria-label="Scene hierarchy"
         aria-multiselectable="true"
-        className="flex-1 overflow-y-auto py-1.5"
+        className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain py-1.5"
       >
         {visibleFlat.map(({ node, depth, hasChildren }, index) => {
           const isSelected = selectedNodeIds.includes(node.id) || node.id === selectedNodeId;
@@ -443,8 +445,8 @@ export function HierarchyOutliner({
               }}
               onClick={(e) => selectNode(node.id, e.shiftKey)}
               onDoubleClick={() => startRename(node)}
-              style={{ paddingLeft: `${12 + depth * 16}px` }}
-              className={`group flex h-10 w-full cursor-pointer items-center justify-between gap-2 pr-3 text-left text-label transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#22D3EE] ${
+              style={{ paddingLeft: `${12 + Math.min(depth, 7) * 12}px` }}
+              className={`group flex h-10 w-full min-w-0 cursor-pointer items-center justify-between gap-1.5 pr-2 text-left text-label transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-[#22D3EE] sm:gap-2 sm:pr-3 ${
                 isDropTarget
                   ? "border border-dashed border-[#22D3EE] bg-[#1E1E22]"
                   : isSelected
@@ -454,7 +456,7 @@ export function HierarchyOutliner({
                 lockedByOther ? "cursor-not-allowed" : ""
               }`}
             >
-              <div className="flex min-w-0 items-center gap-2">
+              <div className="flex min-w-0 flex-1 items-center gap-2">
                 {hasChildren && !search ? (
                   <button
                     type="button"
@@ -513,84 +515,75 @@ export function HierarchyOutliner({
                     className="w-full rounded-[3px] border border-[#F2542D] bg-[#111113] px-1.5 py-0.5 font-telemetry text-label text-[#EDEDEC] outline-none"
                   />
                 ) : (
-                  <span className="truncate font-telemetry text-label">{node.name}</span>
+                  <span className="min-w-0 truncate font-telemetry text-label" title={node.name}>
+                    {node.name}
+                  </span>
                 )}
               </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-0.5 sm:gap-1 2xl:gap-1.5">
                 {node.lockedBy ? (
                   <span
-                    className="inline-flex items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-0.5 font-telemetry text-caption"
+                    className="inline-flex min-w-0 max-w-[116px] items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-1.5 py-0.5 font-telemetry text-caption"
                     style={{ color: node.lockedBy.color }}
+                    title={`${node.lockedBy.displayName} • #${node.lockedBy.fencingToken}`}
                   >
-                    <Lock className="h-3 w-3" />
-                    {node.lockedBy.displayName} &bull; #{node.lockedBy.fencingToken}
+                    <Lock className="h-3 w-3 shrink-0" />
+                    <span className="min-w-0 truncate">{node.lockedBy.displayName}</span>
+                    <span className="shrink-0">#{node.lockedBy.fencingToken}</span>
                   </span>
                 ) : null}
 
-                <button
-                  type="button"
-                  title={
-                    lockedByOther
-                      ? "Locked by another user"
-                      : `Duplicate ${node.name} (Shift+D)`
-                  }
-                  aria-label={`Duplicate ${node.name}`}
-                  disabled={lockedByOther}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleDuplicateRow(node);
-                  }}
-                  className="flex h-7 w-7 items-center justify-center rounded-[4px] text-[#9898A0] hover:text-[#EDEDEC] disabled:cursor-not-allowed disabled:opacity-30"
-                >
-                  <Copy className="h-3.5 w-3.5" />
-                </button>
+                {!lockedByOther ? (
+                  <>
+                    <button
+                      type="button"
+                      title={`Duplicate ${node.name} (Shift+D)`}
+                      aria-label={`Duplicate ${node.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDuplicateRow(node);
+                      }}
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] hover:text-[#EDEDEC]"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
 
-                <button
-                  type="button"
-                  title={lockedByOther ? "Locked by another user" : `Delete ${node.name} (Del)`}
-                  aria-label={`Delete ${node.name}`}
-                  disabled={lockedByOther}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    handleDeleteRow(node);
-                  }}
-                  className="flex h-7 w-7 items-center justify-center rounded-[4px] text-[#9898A0] hover:text-[#F87171] disabled:cursor-not-allowed disabled:opacity-30"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
+                    <button
+                      type="button"
+                      title={`Delete ${node.name} (Del)`}
+                      aria-label={`Delete ${node.name}`}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleDeleteRow(node);
+                      }}
+                      className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] hover:text-[#F87171]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
 
-                <button
-                  type="button"
-                  title={
-                    lockedByOther
-                      ? "Locked by another user"
-                      : node.visible
-                        ? "Hide node (H)"
-                        : "Show node (H)"
-                  }
-                  aria-label={node.visible ? "Hide node" : "Show node"}
-                  disabled={lockedByOther}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (isLockedByOther(node.lockedBy, currentUser)) {
-                      showToast(
-                        `Node "${node.name}" terkunci oleh pengguna lain — visibilitas dinonaktifkan.`
-                      );
-                      return;
-                    }
-                    toggleNodeVisibility(node.id);
-                  }}
-                  className={`flex h-7 w-7 items-center justify-center rounded-[4px] text-[#9898A0] hover:text-[#EDEDEC] disabled:cursor-not-allowed disabled:opacity-30 ${
-                    !node.visible ? "opacity-100" : "opacity-0 group-hover:opacity-100 group-focus-within:opacity-100"
-                  }`}
-                >
-                  {node.visible ? (
-                    <Eye className="h-3.5 w-3.5" />
-                  ) : (
-                    <EyeOff className="h-3.5 w-3.5" />
-                  )}
-                </button>
+                    <button
+                      type="button"
+                      title={node.visible ? "Hide node (H)" : "Show node (H)"}
+                      aria-label={node.visible ? "Hide node" : "Show node"}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleNodeVisibility(node.id);
+                      }}
+                      className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] hover:text-[#EDEDEC] ${
+                        !node.visible
+                          ? "opacity-100"
+                          : "opacity-60 group-hover:opacity-100 group-focus-within:opacity-100"
+                      }`}
+                    >
+                      {node.visible ? (
+                        <Eye className="h-3.5 w-3.5" />
+                      ) : (
+                        <EyeOff className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </>
+                ) : null}
               </div>
             </div>
           );
@@ -643,7 +636,7 @@ export function HierarchyOutliner({
 
       {/* Live collaborator cursors (click to follow camera) */}
       {remoteCursors.length > 0 ? (
-        <div className="border-t border-[#242429] p-3">
+        <div className="max-h-40 shrink-0 overflow-y-auto border-t border-[#242429] p-3">
           <div className="mb-2 font-telemetry text-caption tracking-[0.04em] text-[#9898A0] uppercase">
             Collaborators
           </div>
@@ -656,15 +649,15 @@ export function HierarchyOutliner({
                   type="button"
                   aria-pressed={following}
                   onClick={() => setFollowUserId(following ? null : c.userId)}
-                  className={`flex w-full items-center justify-between rounded-[4px] px-2 py-1.5 text-left transition-colors ${
+                  className={`flex w-full min-w-0 items-center justify-between gap-2 rounded-[4px] px-2 py-1.5 text-left transition-colors ${
                     following ? "bg-[#1E1E22] ring-1 ring-[#F2542D]" : "hover:bg-[#1E1E22]"
                   }`}
                 >
-                  <span style={{ color: c.color }}>
+                  <span className="min-w-0 truncate" style={{ color: c.color }} title={c.displayName}>
                     {c.displayName}
                     {following ? " • Following" : ""}
                   </span>
-                  <span className="text-[#9898A0]">
+                  <span className="shrink-0 whitespace-nowrap text-[#9898A0]">
                     [{c.position.map((v) => v.toFixed(1)).join(", ")}]
                   </span>
                 </button>

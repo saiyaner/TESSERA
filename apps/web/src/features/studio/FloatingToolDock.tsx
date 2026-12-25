@@ -283,13 +283,13 @@ export function FloatingToolDock({
   };
 
   return (
-    <div className="pointer-events-none absolute bottom-4 left-1/2 z-20 flex w-full max-w-[calc(100%-24px)] -translate-x-1/2 flex-col items-center gap-2">
+    <div className="pointer-events-none absolute bottom-3 left-1/2 z-20 flex w-full min-w-0 max-w-[calc(100%-1rem)] -translate-x-1/2 flex-col items-center gap-2 sm:bottom-4 sm:max-w-[calc(100%-24px)]">
       {/* Quick Add Popover (Shift+A) */}
       {quickAddOpen ? (
         <div
           ref={quickAddDialogRef}
           id="quick-add-menu"
-          className="pointer-events-auto w-[360px] rounded-[8px] border border-[#323238] bg-[#161619]/96 p-3.5 shadow-2xl backdrop-blur-md"
+          className="pointer-events-auto max-h-[min(420px,calc(100dvh-9rem))] w-[min(360px,calc(100vw-1.5rem))] overflow-y-auto rounded-[8px] border border-[#323238] bg-[#161619]/96 p-3 shadow-2xl backdrop-blur-md sm:p-3.5"
           role="dialog"
           aria-label="Quick Add Menu"
           onKeyDown={handleQuickAddKeyDown}
@@ -310,9 +310,9 @@ export function FloatingToolDock({
                   addPrimitive(type);
                   onQuickAddOpenChange(false);
                 }}
-                className="flex flex-col items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] py-2.5 text-label text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC]"
+                className="flex min-w-0 flex-col items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-1 py-2.5 text-label text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC]"
               >
-                <Icon className="h-4 w-4 text-[#EDEDEC]" />
+                <Icon className="h-4 w-4 shrink-0 text-[#EDEDEC]" />
                 {label}
               </button>
             ))}
@@ -325,9 +325,9 @@ export function FloatingToolDock({
                 groupSelection();
                 onQuickAddOpenChange(false);
               }}
-              className="flex flex-col items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] py-2.5 text-label text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC] disabled:cursor-not-allowed disabled:opacity-40"
+              className="flex min-w-0 flex-col items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-1 py-2.5 text-label text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC] disabled:cursor-not-allowed disabled:opacity-40"
             >
-              <FolderPlus className="h-4 w-4 text-[#22D3EE]" />
+              <FolderPlus className="h-4 w-4 shrink-0 text-[#22D3EE]" />
               Group
             </button>
           </div>
@@ -345,9 +345,9 @@ export function FloatingToolDock({
                   addLight(type);
                   onQuickAddOpenChange(false);
                 }}
-                className="inline-flex items-center justify-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 text-label text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC]"
+                className="inline-flex min-w-0 items-center justify-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 py-2 text-label text-[#9898A0] transition-colors hover:border-[#F2542D] hover:text-[#EDEDEC]"
               >
-                <Sun className="h-4 w-4 text-[#FBBF24]" />
+                <Sun className="h-4 w-4 shrink-0 text-[#FBBF24]" />
                 {label}
               </button>
             ))}
@@ -360,7 +360,7 @@ export function FloatingToolDock({
         <div
           ref={csgMenuRef}
           id="csg-boolean-menu"
-          className="pointer-events-auto flex items-center gap-1 rounded-[6px] border border-[#323238] bg-[#161619]/96 p-1.5 shadow-xl backdrop-blur-md"
+          className="pointer-events-auto flex max-w-full flex-wrap items-center justify-center gap-1 rounded-[6px] border border-[#323238] bg-[#161619]/96 p-1.5 shadow-xl backdrop-blur-md"
           role="menu"
           aria-label="Boolean CSG Operations"
           onKeyDown={handleCsgMenuKeyDown}
@@ -391,7 +391,7 @@ export function FloatingToolDock({
         aria-label="Studio tool dock"
         aria-orientation="horizontal"
         onKeyDown={handleToolbarKeyDown}
-        className="pointer-events-auto flex h-14 max-w-full items-center gap-1 overflow-x-auto rounded-[10px] border border-[#323238] bg-[#161619]/92 px-2.5 shadow-xl backdrop-blur-md"
+        className="pointer-events-auto flex max-h-[40vh] max-w-full flex-wrap items-center justify-center gap-1 overflow-y-auto rounded-[10px] border border-[#323238] bg-[#161619]/92 px-2 py-1.5 shadow-xl backdrop-blur-md"
       >
         {/* Object / Edit Mode Toggle */}
         <button
@@ -400,17 +400,17 @@ export function FloatingToolDock({
           aria-label="Toggle Edit Mode"
           aria-pressed={editorMode === "edit"}
           onClick={onToggleEditMode}
-          className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border px-3 font-telemetry text-label transition-colors ${
+          className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border px-2 font-telemetry text-label transition-colors 2xl:px-3 ${
             editorMode === "edit"
               ? "border-[#F2542D] bg-[#F2542D] font-semibold text-[#111113]"
               : "border-[#242429] bg-[#111113] text-[#EDEDEC] hover:border-[#F2542D]"
           }`}
         >
           <Hexagon className="h-4 w-4" />
-          <span>{editorMode === "edit" ? "Edit" : "Object"}</span>
+          <span className="hidden 2xl:inline">{editorMode === "edit" ? "Edit" : "Object"}</span>
         </button>
 
-        <span className="mx-1 h-6 w-[1px] shrink-0 bg-[#242429]" />
+        <span className="mx-0.5 hidden h-6 w-[1px] shrink-0 bg-[#242429] sm:block" />
 
         {editorMode === "edit" ? (
           <>
@@ -427,7 +427,7 @@ export function FloatingToolDock({
                 title={sub.title}
                 aria-pressed={editSubMode === sub.id}
                 onClick={() => setEditSubMode(sub.id)}
-                className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-3 font-telemetry text-label transition-colors ${
+                className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-2 font-telemetry text-label transition-colors 2xl:px-3 ${
                   editSubMode === sub.id
                     ? "bg-[#1E1E22] text-[#22D3EE] ring-1 ring-[#22D3EE]/60"
                     : "text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
@@ -438,13 +438,13 @@ export function FloatingToolDock({
               </button>
             ))}
 
-            <span className="mx-1 h-6 w-[1px] shrink-0 bg-[#242429]" />
+            <span className="mx-0.5 hidden h-6 w-[1px] shrink-0 bg-[#242429] sm:block" />
 
             <button
               type="button"
               title="Extrude Selected Faces (E)"
               onClick={onQuickExtrude}
-              className="inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-3 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D]"
+              className="inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D] 2xl:px-3"
             >
               Extrude
             </button>
@@ -452,7 +452,7 @@ export function FloatingToolDock({
               type="button"
               title="Inset Selected Faces (I)"
               onClick={onQuickInset}
-              className="inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-3 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D]"
+              className="inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D] 2xl:px-3"
             >
               Inset
             </button>
@@ -460,7 +460,7 @@ export function FloatingToolDock({
               type="button"
               title="Bevel Selected Edges (Ctrl/Cmd+B)"
               onClick={onQuickBevel}
-              className="inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-3 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D]"
+              className="inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D] 2xl:px-3"
             >
               Bevel
             </button>
@@ -468,7 +468,7 @@ export function FloatingToolDock({
               type="button"
               title="Catmull-Clark Subdivide"
               onClick={onSubdivide}
-              className="inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-3 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D]"
+              className="inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-label text-[#EDEDEC] hover:border-[#F2542D] 2xl:px-3"
             >
               <Grid2X2 className="h-4 w-4 text-[#22D3EE]" />
               Subdiv
@@ -514,7 +514,7 @@ export function FloatingToolDock({
                   e.currentTarget.blur();
                 }
               }}
-              className="h-10 w-16 shrink-0 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-label text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+              className="h-10 w-14 shrink-0 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-label text-[#EDEDEC] outline-none focus:border-[#F2542D] 2xl:w-16"
             />
           </>
         ) : (
@@ -529,7 +529,7 @@ export function FloatingToolDock({
                   aria-label={`${label} (${hotkey})`}
                   aria-pressed={active}
                   onClick={() => setActiveTool(tool)}
-                  className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-3 text-label transition-colors ${
+                  className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-2 text-label transition-colors 2xl:px-3 ${
                     active
                       ? "bg-[#F2542D] font-medium text-[#111113]"
                       : "text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
@@ -541,7 +541,7 @@ export function FloatingToolDock({
               );
             })}
 
-            <span className="mx-1 h-6 w-[1px] shrink-0 bg-[#242429]" />
+            <span className="mx-0.5 hidden h-6 w-[1px] shrink-0 bg-[#242429] sm:block" />
 
             <button
               ref={quickAddTriggerRef}
@@ -555,14 +555,14 @@ export function FloatingToolDock({
                 setCsgMenuOpen(false);
                 onQuickAddOpenChange(!quickAddOpen);
               }}
-              className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border px-3 text-label transition-colors ${
+              className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] border px-2 text-label transition-colors 2xl:px-3 ${
                 quickAddOpen
                   ? "border-[#F2542D] bg-[#1E1E22] text-[#EDEDEC]"
                   : "border-[#242429] bg-[#111113] text-[#EDEDEC] hover:border-[#F2542D]"
               }`}
             >
               <Plus className="h-4 w-4 text-[#F2542D]" />
-              <span className="hidden sm:inline">Add</span>
+              <span className="hidden 2xl:inline">Add</span>
             </button>
 
             <button
@@ -577,17 +577,17 @@ export function FloatingToolDock({
                 onQuickAddOpenChange(false);
                 setCsgMenuOpen((v) => !v);
               }}
-              className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-3 text-label transition-colors ${
+              className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-2 text-label transition-colors 2xl:px-3 ${
                 csgMenuOpen
                   ? "bg-[#1E1E22] text-[#22D3EE]"
                   : "text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
               }`}
             >
               <Combine className="h-4 w-4" />
-              <span className="hidden xl:inline">CSG</span>
+              <span className="hidden 2xl:inline">CSG</span>
             </button>
 
-            <span className="mx-1 h-6 w-[1px] shrink-0 bg-[#242429]" />
+            <span className="mx-0.5 hidden h-6 w-[1px] shrink-0 bg-[#242429] sm:block" />
 
             <button
               type="button"
@@ -595,7 +595,7 @@ export function FloatingToolDock({
               aria-label="Toggle Grid and Angle Snap"
               aria-pressed={snapEnabled}
               onClick={() => setSnapEnabled(!snapEnabled)}
-              className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-3 font-telemetry text-label transition-colors ${
+              className={`inline-flex h-10 shrink-0 items-center gap-1 rounded-[4px] px-2 font-telemetry text-label transition-colors 2xl:px-3 ${
                 snapEnabled
                   ? "bg-[#1E1E22] text-[#34D399]"
                   : "text-[#9898A0] hover:bg-[#1E1E22] hover:text-[#EDEDEC]"
@@ -611,14 +611,14 @@ export function FloatingToolDock({
               aria-label={`Transform space: ${transformSpace}. Toggle world or local`}
               aria-pressed={transformSpace === "local"}
               onClick={() => setTransformSpace(transformSpace === "world" ? "local" : "world")}
-              className="inline-flex h-10 shrink-0 items-center rounded-[4px] border border-[#242429] bg-[#111113] px-3 font-telemetry text-label uppercase text-[#9898A0] hover:text-[#EDEDEC]"
+              className="inline-flex h-10 shrink-0 items-center rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-label uppercase text-[#9898A0] hover:text-[#EDEDEC] 2xl:px-3"
             >
               {transformSpace === "world" ? "WLD" : "LCL"}
             </button>
           </>
         )}
 
-        <span className="mx-1 h-6 w-[1px] shrink-0 bg-[#242429]" />
+        <span className="mx-0.5 hidden h-6 w-[1px] shrink-0 bg-[#242429] sm:block" />
 
         {/* Undo / Redo */}
         <button
@@ -627,7 +627,7 @@ export function FloatingToolDock({
           aria-label="Undo"
           disabled={!canUndo}
           onClick={undo}
-          className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC] disabled:opacity-30"
+          className="inline-flex h-10 w-9 shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC] disabled:opacity-30 2xl:w-10"
         >
           <Undo2 className="h-4 w-4" />
         </button>
@@ -637,19 +637,19 @@ export function FloatingToolDock({
           aria-label="Redo"
           disabled={!canRedo}
           onClick={redo}
-          className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC] disabled:opacity-30"
+          className="inline-flex h-10 w-9 shrink-0 items-center justify-center rounded-[4px] text-[#9898A0] transition-colors hover:bg-[#1E1E22] hover:text-[#EDEDEC] disabled:opacity-30 2xl:w-10"
         >
           <Redo2 className="h-4 w-4" />
         </button>
 
-        <span className="mx-1 h-6 w-[1px] shrink-0 bg-[#242429]" />
+        <span className="mx-0.5 hidden h-6 w-[1px] shrink-0 bg-[#242429] sm:block" />
 
         {/* Shading Mode Selector */}
         <select
           aria-label="Shading Mode"
           value={shadingMode}
           onChange={(e) => setShadingMode(e.target.value as ShadingMode)}
-          className="h-10 shrink-0 rounded-[4px] border border-[#242429] bg-[#111113] px-3 font-telemetry text-label text-[#EDEDEC] outline-none"
+          className="h-10 shrink-0 rounded-[4px] border border-[#242429] bg-[#111113] px-2 font-telemetry text-label text-[#EDEDEC] outline-none 2xl:px-3"
         >
           {SHADING_MODES.map((sm) => (
             <option key={sm} value={sm} className="bg-[#161619] text-[#EDEDEC]">
@@ -658,11 +658,16 @@ export function FloatingToolDock({
           ))}
         </select>
 
-        <span className="mx-1 h-6 w-[1px] shrink-0 bg-[#242429]" />
+        <span className="mx-0.5 hidden h-6 w-[1px] shrink-0 bg-[#242429] sm:block" />
 
-        <PrimaryButton onClick={onDropPin} className="h-10 shrink-0 px-3">
+        <PrimaryButton
+          onClick={onDropPin}
+          aria-label="Drop Pin"
+          title="Drop Pin"
+          className="h-10 shrink-0 px-2 2xl:px-3"
+        >
           <MapPin className="h-4 w-4" />
-          Drop Pin
+          <span className="hidden 2xl:inline">Drop Pin</span>
         </PrimaryButton>
       </div>
     </div>

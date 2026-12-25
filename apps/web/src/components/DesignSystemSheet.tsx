@@ -35,6 +35,7 @@ export function DesignSystemSheet() {
               <div key={s.token} className="flex items-center justify-between px-3 py-2.5">
                 <div className="flex items-center gap-2.5">
                   <span
+                    aria-hidden="true"
                     className="h-5 w-5 rounded-[4px] border border-[#323238]"
                     style={{ backgroundColor: s.hex }}
                   />

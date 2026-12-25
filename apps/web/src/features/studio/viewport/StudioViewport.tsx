@@ -805,7 +805,7 @@ function SceneInner({
       {/* Blender-Eevee-style post: SSAO grounding, gentle bloom on emissive/specular highlights, cinematic vignette.
           Kept mounted across shading changes to avoid FBO/EffectComposer reallocation churn; disabled in
           Wireframe/Normals modes where AO would be misleading. */}
-      <EffectComposer multisampling={4} enabled={postEffectsEnabled}>
+      <EffectComposer enableNormalPass multisampling={4} enabled={postEffectsEnabled}>
         <SSAO
           samples={24}
           radius={0.18}

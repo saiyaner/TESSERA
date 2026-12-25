@@ -432,7 +432,7 @@ export function CommandPalette({
   return (
     <div
       role="presentation"
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/60 pt-[12vh] backdrop-blur-[2px]"
+      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/60 px-3 pt-[12vh] pb-6 backdrop-blur-[2px] sm:px-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) setCommandPaletteOpen(false);
       }}
@@ -449,10 +449,10 @@ export function CommandPalette({
             inputRef.current?.focus();
           }
         }}
-        className="w-full max-w-[600px] overflow-hidden rounded-[8px] border border-[#323238] bg-[#161619] shadow-2xl"
+        className="w-full min-w-0 max-w-[600px] overflow-hidden rounded-[8px] border border-[#323238] bg-[#161619] shadow-2xl"
       >
-        <div className="flex items-center gap-3 border-b border-[#242429] px-4 py-3">
-          <Search className="h-4 w-4 text-[#9898A0]" aria-hidden="true" />
+        <div className="flex min-w-0 items-center gap-2 border-b border-[#242429] px-3 py-3 sm:gap-3 sm:px-4">
+          <Search className="h-4 w-4 shrink-0 text-[#9898A0]" aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
@@ -503,9 +503,9 @@ export function CommandPalette({
               }
             }}
             placeholder="Search actions and settings"
-            className="w-full bg-transparent text-body text-[#EDEDEC] placeholder-[#9898A0] outline-none"
+            className="min-w-0 flex-1 bg-transparent text-body text-[#EDEDEC] placeholder-[#9898A0] outline-none"
           />
-          <kbd className="rounded-[3px] border border-[#242429] bg-[#111113] px-2 py-0.5 font-telemetry text-caption text-[#9898A0]">
+          <kbd className="shrink-0 rounded-[3px] border border-[#242429] bg-[#111113] px-2 py-0.5 font-telemetry text-caption text-[#9898A0]">
             ESC
           </kbd>
         </div>
@@ -514,10 +514,10 @@ export function CommandPalette({
           id="command-palette-listbox"
           role="listbox"
           aria-label="Commands"
-          className="max-h-[440px] overflow-y-auto py-2"
+          className="max-h-[min(440px,calc(100dvh-12rem))] overflow-y-auto overflow-x-hidden overscroll-contain py-2"
         >
           {filtered.length === 0 ? (
-            <div role="status" className="px-4 py-8 text-center text-label text-[#9898A0]">
+            <div role="status" className="break-words px-4 py-8 text-center text-label text-[#9898A0]">
               Tidak ada aksi yang cocok dengan &ldquo;{query}&rdquo;.
             </div>
           ) : (
@@ -535,23 +535,25 @@ export function CommandPalette({
                   tabIndex={-1}
                   onMouseEnter={() => setActiveIndex(idx)}
                   onClick={() => runItem(item)}
-                  className={`flex w-full items-center justify-between px-4 py-3 text-left text-label transition-colors ${
+                  className={`flex w-full min-w-0 items-center justify-between gap-2 px-3 py-3 text-left text-label transition-colors sm:px-4 ${
                     selected ? "bg-[#1E1E22] text-[#EDEDEC]" : "text-[#9898A0]"
                   } ${item.disabled ? "cursor-not-allowed opacity-40" : ""}`}
                 >
-                  <span className="flex items-center gap-3">
+                  <span className="flex min-w-0 flex-1 items-center gap-2 sm:gap-3">
                     <Icon
-                      className={`h-4 w-4 ${
+                      className={`h-4 w-4 shrink-0 ${
                         selected ? "text-[#F2542D]" : "text-[#9898A0]"
                       }`}
                     />
-                    <span className="font-telemetry text-caption uppercase text-[#9898A0]">
+                    <span className="shrink-0 font-telemetry text-caption uppercase text-[#9898A0]">
                       {item.group}
                     </span>
-                    <span className="text-[#EDEDEC]">{item.label}</span>
+                    <span className="min-w-0 truncate text-[#EDEDEC]" title={item.label}>
+                      {item.label}
+                    </span>
                   </span>
                   {item.hint ? (
-                    <kbd className="rounded-[3px] border border-[#242429] bg-[#111113] px-2 py-0.5 font-telemetry text-caption text-[#9898A0]">
+                    <kbd className="ml-2 shrink-0 rounded-[3px] border border-[#242429] bg-[#111113] px-2 py-0.5 font-telemetry text-caption text-[#9898A0]">
                       {item.hint}
                     </kbd>
                   ) : null}

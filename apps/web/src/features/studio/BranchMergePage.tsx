@@ -1,5 +1,5 @@
-import { useMemo } from "react";
-import { GitMerge } from "lucide-react";
+import { useMemo, useState } from "react";
+import { GitMerge, RefreshCw } from "lucide-react";
 import { GhostButton, PrimaryButton, SectionHeader, StatusDot } from "../../components/ui";
 import { useStudioStore, type SceneGraphNode } from "../../store/useStudioStore";
 import type { PrimitiveType, Transform9 } from "../../sync/yjsSceneBinding";
@@ -151,8 +151,18 @@ export function BranchMergePage() {
     commitSemanticMerge,
     mergeRequests,
     activeMergeRequestId,
+    activeSceneId,
     branches,
+    isDemoSandbox,
+    connectionMode,
+    activeOrgId,
+    hydrateLiveWorkspace,
+    hydrateSandboxWorkspace,
   } = useStudioStore();
+  const [committing, setCommitting] = useState(false);
+  const [mergeError, setMergeError] = useState<string | null>(null);
+  const [refreshing, setRefreshing] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   const activeMergeRequest =
     mergeRequests.find((mr) => mr.id === activeMergeRequestId) ?? null;
@@ -174,43 +184,204 @@ export function BranchMergePage() {
   );
 
   const resolvedCount = mergeConflicts.filter((c) => Boolean(mergeResolutions[c.conflict_id])).length;
+  const mergeContextAvailable = isDemoSandbox || Boolean(activeMergeRequest);
+  const targetLocked = Boolean(targetBranch?.is_release_locked);
+  const canCommit =
+    mergeContextAvailable &&
+    mergeStatus === "READY_TO_MERGE" &&
+    !targetLocked &&
+    !committing &&
+    branches.length > 0;
+  const statusTone = !mergeContextAvailable
+    ? "muted"
+    : mergeStatus === "MERGED"
+      ? "sage"
+      : mergeStatus === "READY_TO_MERGE"
+        ? "cyan"
+        : "ochre";
+  const statusLabel = !mergeContextAvailable
+    ? "NO_MERGE_REQUEST"
+    : `${mergeStatus} (${resolvedCount}/${mergeConflicts.length})`;
+
+  const handleReload = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    setLoadError(null);
+    try {
+      if (isDemoSandbox) {
+        hydrateSandboxWorkspace(activeOrgId);
+        return;
+      }
+      if (connectionMode !== "LIVE_BACKEND") {
+        setLoadError("Tidak terhubung ke sync-server. Masuk kembali untuk memuat merge request.");
+        return;
+      }
+      const ok = await hydrateLiveWorkspace(activeOrgId);
+      if (!ok) {
+        setLoadError("Gagal memuat ulang branch & merge request dari sync-server.");
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Gagal memuat ulang merge request.");
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  const handleCommit = async () => {
+    if (committing) return;
+    setMergeError(null);
+    setCommitting(true);
+    try {
+      const err = await commitSemanticMerge();
+      if (err) setMergeError(err);
+    } catch (err) {
+      setMergeError(err instanceof Error ? err.message : "Gagal men-commit merge di server.");
+    } finally {
+      setCommitting(false);
+    }
+  };
+
+  const header = (
+    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242429] bg-[#161619] px-5 py-3">
+      <div>
+        <div className="font-telemetry text-label text-[#9898A0] uppercase">
+          Screen 05 &bull; Off-Transaction 3-Way Semantic Diff + `ERR_MERGE_HEAD_DRIFT` Guard
+        </div>
+        <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
+          Merge `{sourceBranch?.name ?? "source"}` &rarr; `{targetBranch?.name ?? "target"}`
+        </h1>
+      </div>
+      <div className="flex flex-wrap items-center gap-2">
+        {isDemoSandbox ? <StatusDot tone="ochre" label="SANDBOX PREVIEW" /> : null}
+        <StatusDot tone={statusTone} label={statusLabel} />
+        {targetLocked ? <StatusDot tone="ochre" label="TARGET LOCKED" /> : null}
+        {!mergeContextAvailable ? (
+          <GhostButton
+            disabled={refreshing}
+            onClick={() => void handleReload()}
+            className="h-[30px] px-2.5 text-label"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            {refreshing ? "Memuat..." : "Muat Ulang"}
+          </GhostButton>
+        ) : null}
+        <PrimaryButton disabled={!canCommit} onClick={() => void handleCommit()}>
+          <GitMerge className="h-3.5 w-3.5" />
+          {committing
+            ? "Committing Merge..."
+            : mergeStatus === "MERGED"
+              ? "Merged Atomically"
+              : "Commit Optimistic Merge"}
+        </PrimaryButton>
+        {mergeStatus === "MERGED" && mergeContextAvailable ? (
+          <GhostButton onClick={() => useStudioStore.getState().setActiveScreen("13_release_signoff")}>
+            Proceed to 6-Gate Release &rarr;
+          </GhostButton>
+        ) : null}
+      </div>
+    </div>
+  );
+
+  if (!mergeContextAvailable || branches.length === 0) {
+    return (
+      <div className="flex h-full flex-col overflow-hidden bg-[#111113]">
+        {header}
+        {refreshing ? (
+          <div role="status" className="border-b border-[#242429] bg-[#161619] px-5 py-2 font-telemetry text-label text-[#FBBF24]">
+            Memuat ulang branch &amp; merge request dari server...
+          </div>
+        ) : null}
+        {loadError ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F87171]/40 bg-[#161619] px-5 py-2 font-telemetry text-label text-[#F87171]"
+          >
+            <span className="min-w-0 flex-1 break-words">{loadError}</span>
+            <GhostButton
+              type="button"
+              disabled={refreshing}
+              onClick={() => void handleReload()}
+              className="h-[28px] px-2 text-label"
+            >
+              Coba Lagi
+            </GhostButton>
+          </div>
+        ) : null}
+        <div className="flex flex-1 flex-col items-center justify-center px-6 py-16 text-center">
+          <GitMerge className="h-8 w-8 text-[#9898A0]" />
+          <div className="mt-3 text-[14px] font-medium text-[#EDEDEC]">
+            {branches.length === 0
+              ? "Belum ada branch aktif untuk di-merge"
+              : "Belum ada Merge Request aktif"}
+          </div>
+          <p className="mt-1 max-w-md text-label text-[#9898A0]">
+            {branches.length === 0
+              ? "Buat scene/branch terlebih dahulu atau muat ulang workspace dari sync-server."
+              : "Branch belum memiliki Merge Request aktif di sync-server. Buat Merge Request dari branch lineage, lalu muat ulang halaman ini."}
+          </p>
+          <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+            <GhostButton disabled={refreshing} onClick={() => void handleReload()}>
+              <RefreshCw className="h-3.5 w-3.5" />
+              {refreshing ? "Memuat..." : "Muat Ulang Workspace"}
+            </GhostButton>
+            {activeSceneId ? (
+              <GhostButton
+                onClick={() => useStudioStore.getState().openSceneInStudio(activeSceneId, "branches")}
+              >
+                Buka Branch Lineage
+              </GhostButton>
+            ) : null}
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="flex h-full flex-col overflow-hidden bg-[#111113]">
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#242429] bg-[#161619] px-5 py-3">
-        <div>
-          <div className="font-telemetry text-label text-[#9898A0] uppercase">
-            Screen 05 &bull; Off-Transaction 3-Way Semantic Diff + `ERR_MERGE_HEAD_DRIFT` Guard
-          </div>
-          <h1 className="text-[18px] font-semibold tracking-[-0.02em] text-[#EDEDEC]">
-            Merge `{sourceBranch?.name ?? "source"}` &rarr; `{targetBranch?.name ?? "target"}`
-          </h1>
+      {header}
+      {refreshing ? (
+        <div role="status" className="border-b border-[#242429] bg-[#161619] px-5 py-2 font-telemetry text-label text-[#FBBF24]">
+          Memuat ulang branch &amp; merge request dari server...
         </div>
-        <div className="flex items-center gap-3">
-          <StatusDot
-            tone={
-              mergeStatus === "MERGED"
-                ? "sage"
-                : mergeStatus === "READY_TO_MERGE"
-                  ? "cyan"
-                  : "ochre"
-            }
-            label={`${mergeStatus} (${resolvedCount}/${mergeConflicts.length})`}
-          />
-          <PrimaryButton
-            disabled={mergeStatus !== "READY_TO_MERGE"}
-            onClick={commitSemanticMerge}
+      ) : null}
+      {loadError ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F87171]/40 bg-[#161619] px-5 py-2 font-telemetry text-label text-[#F87171]"
+        >
+          <span className="min-w-0 flex-1 break-words">{loadError}</span>
+          <GhostButton
+            type="button"
+            disabled={refreshing}
+            onClick={() => void handleReload()}
+            className="h-[28px] px-2 text-label"
           >
-            <GitMerge className="h-3.5 w-3.5" />
-            {mergeStatus === "MERGED" ? "Merged Atomically" : "Commit Optimistic Merge"}
-          </PrimaryButton>
-          {mergeStatus === "MERGED" ? (
-            <GhostButton onClick={() => useStudioStore.getState().setActiveScreen("13_release_signoff")}>
-              Proceed to 6-Gate Release &rarr;
-            </GhostButton>
-          ) : null}
+            Coba Lagi
+          </GhostButton>
         </div>
-      </div>
+      ) : null}
+      {mergeError ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F87171]/40 bg-[#161619] px-5 py-2 font-telemetry text-label text-[#F87171]"
+        >
+          <span className="min-w-0 flex-1 break-words">{mergeError}</span>
+          <GhostButton
+            type="button"
+            disabled={committing || !canCommit}
+            onClick={() => void handleCommit()}
+            className="h-[28px] px-2 text-label"
+          >
+            Coba Lagi
+          </GhostButton>
+        </div>
+      ) : null}
+      {targetLocked ? (
+        <div className="border-b border-[#FBBF24]/40 bg-[#161619] px-5 py-2 font-telemetry text-label text-[#FBBF24]">
+          Branch tujuan sudah release-locked — merge tidak dapat di-commit ke target ini.
+        </div>
+      ) : null}
 
       {/* Split 3D Viewport Comparison (OURS target vs THEIRS source, resolved from distinct snapshots/conflicts) */}
       <div className="grid h-[44%] min-h-[220px] grid-cols-1 divide-y divide-[#242429] border-b border-[#242429] md:grid-cols-2 md:divide-x md:divide-y-0">
@@ -245,6 +416,13 @@ export function BranchMergePage() {
       {/* Per-Property Conflict Resolution Table (`OURS` / `THEIRS` / `CUSTOM`) */}
       <div className="min-h-0 flex-1 overflow-y-auto bg-[#161619]">
         <SectionHeader title="Semantic Property Conflicts (Transform, Material, Lighting, Delete-Modify, DAG Cycle, Asset Drift)" />
+        {mergeConflicts.length === 0 ? (
+          <div className="px-4 py-6 text-label text-[#9898A0]">
+            {mergeStatus === "MERGED"
+              ? "Merge sudah di-commit. Tidak ada konflik properti tersisa untuk diselesaikan."
+              : "Tidak ada konflik properti pada Merge Request ini — siap untuk di-commit."}
+          </div>
+        ) : null}
         <div className="divide-y divide-[#242429]">
           {mergeConflicts.map((c) => {
             const chosen = mergeResolutions[c.conflict_id];
@@ -277,6 +455,7 @@ export function BranchMergePage() {
                       key={strat}
                       active={chosen === strat}
                       aria-pressed={chosen === strat}
+                      disabled={mergeStatus === "MERGED" || committing || targetLocked}
                       onClick={() => setMergeResolution(c.conflict_id, strat)}
                     >
                       {strat}

@@ -11,24 +11,29 @@ function validatePassword(password: string): string | null {
 }
 
 /** Password reset completion screen (`/reset-password/:token`, `AUDIT-P2-24`). */
+type ResetTokenState = "checking" | "valid" | "invalid" | "network_error";
+
 export function ResetPasswordPage({ token: routeToken }: { token: string }) {
   const token = (routeToken || getQueryParam("token") || "").trim();
-  const [tokenState, setTokenState] = useState<"checking" | "valid" | "invalid">(
+  const [tokenState, setTokenState] = useState<ResetTokenState>(
     token ? "checking" : "invalid"
   );
   const [tokenMsg, setTokenMsg] = useState<string | null>(
     token ? null : "Token reset password tidak ditemukan pada tautan."
   );
+  const [verifyNonce, setVerifyNonce] = useState(0);
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [errorRetryable, setErrorRetryable] = useState(false);
   const [success, setSuccess] = useState(false);
 
   useEffect(() => {
     if (!token) return;
     let cancelled = false;
     setTokenState("checking");
+    setTokenMsg(null);
     void apiClient
       .verifyPasswordReset(token)
       .then((res) => {
@@ -38,23 +43,29 @@ export function ResetPasswordPage({ token: routeToken }: { token: string }) {
       })
       .catch((err) => {
         if (cancelled) return;
+        if (err instanceof ApiClientError && err.isNetworkError) {
+          setTokenState("network_error");
+          setTokenMsg(
+            "sync-server tidak terjangkau untuk memverifikasi token. Periksa koneksi lalu coba lagi."
+          );
+          return;
+        }
         setTokenState("invalid");
         setTokenMsg(
-          err instanceof ApiClientError && err.isNetworkError
-            ? "sync-server tidak terjangkau untuk memverifikasi token."
-            : err instanceof Error
-              ? err.message
-              : "Token reset password tidak valid atau kedaluwarsa."
+          err instanceof Error
+            ? err.message
+            : "Token reset password tidak valid atau kedaluwarsa."
         );
       });
     return () => {
       cancelled = true;
     };
-  }, [token]);
+  }, [token, verifyNonce]);
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const submitNewPassword = async () => {
+    if (submitting) return;
     setErrorMsg(null);
+    setErrorRetryable(false);
     if (!token) {
       setErrorMsg("Token reset password tidak ditemukan.");
       return;
@@ -75,6 +86,7 @@ export function ResetPasswordPage({ token: routeToken }: { token: string }) {
       setPassword("");
       setConfirmPassword("");
     } catch (err) {
+      setErrorRetryable(true);
       setErrorMsg(
         err instanceof ApiClientError && err.isNetworkError
           ? "sync-server tidak terjangkau. Coba lagi saat koneksi aktif."
@@ -85,6 +97,11 @@ export function ResetPasswordPage({ token: routeToken }: { token: string }) {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submitNewPassword();
   };
 
   return (
@@ -118,13 +135,21 @@ export function ResetPasswordPage({ token: routeToken }: { token: string }) {
             </h1>
             <div className="mt-2">
               <StatusDot
-                tone={tokenState === "valid" ? "sage" : tokenState === "checking" ? "ochre" : "crimson"}
+                tone={
+                  tokenState === "valid"
+                    ? "sage"
+                    : tokenState === "checking" || tokenState === "network_error"
+                      ? "ochre"
+                      : "crimson"
+                }
                 label={
                   tokenState === "valid"
                     ? "TOKEN VALID"
                     : tokenState === "checking"
                       ? "MEMVERIFIKASI TOKEN..."
-                      : "TOKEN INVALID"
+                      : tokenState === "network_error"
+                        ? "SERVER TIDAK TERJANGKAU"
+                        : "TOKEN INVALID"
                 }
               />
             </div>
@@ -136,7 +161,9 @@ export function ResetPasswordPage({ token: routeToken }: { token: string }) {
               className={`rounded-[4px] border px-3 py-2 font-telemetry text-label ${
                 tokenState === "invalid"
                   ? "border-[#F87171]/40 text-[#F87171]"
-                  : "border-[#242429] text-[#9898A0]"
+                  : tokenState === "network_error"
+                    ? "border-[#FBBF24]/40 text-[#FBBF24]"
+                    : "border-[#242429] text-[#9898A0]"
               }`}
             >
               {tokenMsg}
@@ -161,23 +188,44 @@ export function ResetPasswordPage({ token: routeToken }: { token: string }) {
               </PrimaryButton>
             </div>
           ) : (
-            <form onSubmit={handleSubmit} className="space-y-4" noValidate>
+            <form onSubmit={handleSubmit} aria-busy={submitting} className="space-y-4" noValidate>
               {errorMsg ? (
                 <div
                   role="alert"
-                  className="rounded-[4px] border border-[#F87171]/40 bg-[#111113] px-3 py-2 font-telemetry text-label text-[#F87171]"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#F87171]/40 bg-[#111113] px-3 py-2 font-telemetry text-label text-[#F87171]"
                 >
-                  {errorMsg}
+                  <span className="min-w-0 flex-1 break-words">{errorMsg}</span>
+                  {errorRetryable ? (
+                    <GhostButton
+                      type="button"
+                      disabled={submitting}
+                      onClick={() => void submitNewPassword()}
+                      className="h-[28px] px-2 text-label"
+                    >
+                      Coba Lagi
+                    </GhostButton>
+                  ) : null}
                 </div>
               ) : null}
-              {tokenState === "invalid" ? (
-                <GhostButton
-                  type="button"
-                  className="h-[38px] w-full justify-center"
-                  onClick={() => navigateTo("/forgot-password")}
-                >
-                  Minta Tautan Reset Baru
-                </GhostButton>
+              {tokenState === "invalid" || tokenState === "network_error" ? (
+                <>
+                  {tokenState === "network_error" ? (
+                    <GhostButton
+                      type="button"
+                      className="h-[38px] w-full justify-center"
+                      onClick={() => setVerifyNonce((n) => n + 1)}
+                    >
+                      Coba Verifikasi Token Lagi
+                    </GhostButton>
+                  ) : null}
+                  <GhostButton
+                    type="button"
+                    className="h-[38px] w-full justify-center"
+                    onClick={() => navigateTo("/forgot-password")}
+                  >
+                    Minta Tautan Reset Baru
+                  </GhostButton>
+                </>
               ) : (
                 <>
                   <label className="grid gap-1 text-label text-[#9898A0]">
@@ -186,8 +234,9 @@ export function ResetPasswordPage({ token: routeToken }: { token: string }) {
                       type="password"
                       autoComplete="new-password"
                       value={password}
+                      disabled={tokenState === "checking"}
                       onChange={(e) => setPassword(e.target.value)}
-                      className="h-[38px] rounded-[4px] border border-[#242429] bg-[#111113] px-3 text-body text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+                      className="h-[38px] rounded-[4px] border border-[#242429] bg-[#111113] px-3 text-body text-[#EDEDEC] outline-none focus:border-[#F2542D] disabled:cursor-not-allowed disabled:opacity-50"
                     />
                   </label>
                   <label className="grid gap-1 text-label text-[#9898A0]">
@@ -196,8 +245,9 @@ export function ResetPasswordPage({ token: routeToken }: { token: string }) {
                       type="password"
                       autoComplete="new-password"
                       value={confirmPassword}
+                      disabled={tokenState === "checking"}
                       onChange={(e) => setConfirmPassword(e.target.value)}
-                      className="h-[38px] rounded-[4px] border border-[#242429] bg-[#111113] px-3 text-body text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+                      className="h-[38px] rounded-[4px] border border-[#242429] bg-[#111113] px-3 text-body text-[#EDEDEC] outline-none focus:border-[#F2542D] disabled:cursor-not-allowed disabled:opacity-50"
                     />
                   </label>
                   <PrimaryButton
@@ -206,7 +256,11 @@ export function ResetPasswordPage({ token: routeToken }: { token: string }) {
                     className="h-[40px] w-full text-body"
                   >
                     <ShieldCheck className="h-4 w-4" />
-                    {submitting ? "Menyimpan Password..." : "Simpan Password Baru"}
+                    {tokenState === "checking"
+                      ? "Memverifikasi Token..."
+                      : submitting
+                        ? "Menyimpan Password..."
+                        : "Simpan Password Baru"}
                   </PrimaryButton>
                 </>
               )}
