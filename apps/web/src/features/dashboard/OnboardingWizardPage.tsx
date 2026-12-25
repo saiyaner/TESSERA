@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Check, Sliders } from "lucide-react";
-import { GhostButton, PrimaryButton, SectionHeader } from "../../components/ui";
+import { GhostButton, NumericInput, PrimaryButton, SectionHeader } from "../../components/ui";
 import { createBudgetSpecFromForm, useStudioStore } from "../../store/useStudioStore";
 
 /** Screen 09 — 2-Step Organization Onboarding & New Scene Technical Budget Gate Wizard. */
@@ -169,37 +169,37 @@ export function OnboardingWizardPage() {
             <div className="grid grid-cols-1 gap-4 p-5 sm:grid-cols-2">
               <label className="grid gap-1 text-label text-[#9898A0]">
                 max_poly_budget (triangles)
-                <input
-                  type="number"
+                <NumericInput
+                  ariaLabel="max_poly_budget (triangles)"
                   min={1}
                   max={100000000}
                   step={1}
-                  value={Number.isFinite(maxPoly) ? maxPoly : ""}
-                  onChange={(e) => setMaxPoly(Number(e.target.value))}
+                  value={maxPoly}
+                  onValueChange={setMaxPoly}
                   className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-body text-[#EDEDEC]"
                 />
               </label>
               <label className="grid gap-1 text-label text-[#9898A0]">
                 max_vram_mb (MB)
-                <input
-                  type="number"
+                <NumericInput
+                  ariaLabel="max_vram_mb (MB)"
                   min={1}
                   max={1024}
                   step={1}
-                  value={Number.isFinite(maxVram) ? maxVram : ""}
-                  onChange={(e) => setMaxVram(Number(e.target.value))}
+                  value={maxVram}
+                  onValueChange={setMaxVram}
                   className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-body text-[#EDEDEC]"
                 />
               </label>
               <label className="grid gap-1 text-label text-[#9898A0]">
                 max_draw_calls
-                <input
-                  type="number"
+                <NumericInput
+                  ariaLabel="max_draw_calls"
                   min={1}
                   max={100000}
                   step={1}
-                  value={Number.isFinite(maxDraws) ? maxDraws : ""}
-                  onChange={(e) => setMaxDraws(Number(e.target.value))}
+                  value={maxDraws}
+                  onValueChange={setMaxDraws}
                   className="rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-2 font-telemetry text-body text-[#EDEDEC]"
                 />
               </label>

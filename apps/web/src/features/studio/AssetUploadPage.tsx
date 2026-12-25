@@ -1,4 +1,4 @@
-import { useRef, useState, type ChangeEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { Cpu, FileBox, UploadCloud } from "lucide-react";
 import { apiClient } from "../../api/client";
 import {
@@ -95,6 +95,16 @@ export function AssetUploadPage() {
   const [uploadMode, setUploadMode] = useState<"live" | "demo" | null>(null);
   const [uploadPartsProgress, setUploadPartsProgress] = useState<number[]>([]);
   const lastGlbBytesRef = useRef<Uint8Array | null>(null);
+  const activeWorkerRef = useRef<Worker | null>(null);
+
+  // Terminate any in-flight audit worker if the page unmounts.
+  useEffect(
+    () => () => {
+      activeWorkerRef.current?.terminate();
+      activeWorkerRef.current = null;
+    },
+    []
+  );
 
   const liveUploadAvailable =
     connectionMode === "LIVE_BACKEND" && Boolean(apiClient.getAccessToken());
@@ -120,44 +130,61 @@ export function AssetUploadPage() {
     const copyBytes = new Uint8Array(buffer.slice(0));
     lastGlbBytesRef.current = copyBytes;
 
+    let auditWorker: Worker | null = null;
     try {
+      // Never allow two concurrent audit workers; terminate a stale worker first.
+      activeWorkerRef.current?.terminate();
       const worker = new Worker(new URL("../../sync/wasmAuditWorker.ts", import.meta.url), {
         type: "module",
       });
+      auditWorker = worker;
+      activeWorkerRef.current = worker;
 
       const result = await new Promise<WasmAuditWorkerResponse>((resolve, reject) => {
-        const timeoutId = window.setTimeout(() => {
-          worker.terminate();
-          reject(new Error("WASM pre-flight audit timed out after 30s."));
-        }, WASM_AUDIT_TIMEOUT_MS);
-        const finish = (fn: () => void) => {
-          window.clearTimeout(timeoutId);
-          fn();
+        let settled = false;
+        let timeoutId: number | undefined;
+
+        const cleanup = () => {
+          if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+          worker.onmessage = null;
+          worker.onerror = null;
+          worker.onmessageerror = null;
         };
+        const fail = (message: string) => {
+          if (settled) return;
+          settled = true;
+          cleanup();
+          worker.terminate();
+          reject(new Error(message));
+        };
+
+        timeoutId = window.setTimeout(
+          () => fail(`WASM pre-flight audit timed out after ${WASM_AUDIT_TIMEOUT_MS / 1000}s.`),
+          WASM_AUDIT_TIMEOUT_MS
+        );
         worker.onmessage = (ev: MessageEvent<WasmAuditWorkerResponse>) => {
-          finish(() => {
-            resolve(ev.data);
-            worker.terminate();
-          });
+          if (settled) return;
+          settled = true;
+          cleanup();
+          worker.terminate();
+          resolve(ev.data);
         };
         worker.onerror = (ev) => {
-          finish(() => {
-            reject(new Error(ev.message || "WASM Web Worker failed"));
-            worker.terminate();
-          });
+          fail(ev.message || "WASM Web Worker crashed unexpectedly.");
         };
         worker.onmessageerror = () => {
-          finish(() => {
-            reject(new Error("WASM Web Worker message could not be deserialized."));
-            worker.terminate();
-          });
+          fail("WASM Web Worker message could not be deserialized.");
         };
-        const req: WasmAuditWorkerRequest = {
-          id: crypto.randomUUID(),
-          buffer,
-          budget,
-        };
-        worker.postMessage(req, [buffer]);
+        try {
+          const req: WasmAuditWorkerRequest = {
+            id: crypto.randomUUID(),
+            buffer,
+            budget,
+          };
+          worker.postMessage(req, [buffer]);
+        } catch (err) {
+          fail(err instanceof Error ? err.message : "Failed to start WASM Web Worker.");
+        }
       });
 
       setElapsedMs(result.elapsedMs);
@@ -175,20 +202,34 @@ export function AssetUploadPage() {
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
+      // Guarantee worker termination on timeout, crash, or postMessage failure.
+      auditWorker?.terminate();
+      if (auditWorker && activeWorkerRef.current === auditWorker) {
+        activeWorkerRef.current = null;
+      }
       setAuditing(false);
     }
   };
 
   const onFileSelected = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    // Reset the picker so selecting the same file again still fires onChange.
+    e.target.value = "";
     if (!file) return;
     if (file.size > MAX_LOCAL_GLB_BYTES) {
       setErrorMsg(
-        `File "${file.name}" exceeds the 256 MiB local pre-flight limit (${file.size.toLocaleString()} bytes).`
+        `File "${file.name}" exceeds the ${Math.round(
+          MAX_LOCAL_GLB_BYTES / (1024 * 1024)
+        )} MiB local pre-flight limit (${file.size.toLocaleString()} bytes).`
       );
       return;
     }
+    if (file.size === 0) {
+      setErrorMsg(`File "${file.name}" is empty (0 bytes).`);
+      return;
+    }
     try {
+      // Size cap is enforced above BEFORE reading the file into browser RAM.
       const buf = await file.arrayBuffer();
       await runWasmAudit(file.name, buf);
     } catch (err) {

@@ -27,7 +27,11 @@ function clonePreviewNodes(nodes: SceneGraphNode[]): SceneGraphNode[] {
     material: node.material ? { ...node.material } : null,
     lighting: node.lighting ? { ...node.lighting } : null,
     primitive: node.primitive
-      ? { ...node.primitive, params: { ...node.primitive.params } }
+      ? {
+          ...node.primitive,
+          type: SUPPORTED_PRIMITIVES.has(node.primitive.type) ? node.primitive.type : "box",
+          params: { ...node.primitive.params },
+        }
       : null,
     csg: node.csg ? { ...node.csg, childOrder: [...node.csg.childOrder] } : null,
     meshOps: node.meshOps ? node.meshOps.map((op) => ({ ...op })) : null,

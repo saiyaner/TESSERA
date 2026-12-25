@@ -9,8 +9,7 @@ import type {
   SessionDto,
   WorkspaceDto,
 } from "../types/protocol";
-import { useGovernanceStore } from "./useGovernanceStore";
-import { useSceneDocStore } from "./useSceneDocStore";
+import { getGovernanceBridge, getSceneBridge } from "./storeBridge";
 
 // Purge any legacy client-side auth storage entries if present from earlier builds.
 try {
@@ -194,7 +193,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         mfaEnrollUri: null,
         toastMessage: `Terhubung ke sync-server sebagai ${res.user.display_name}.`,
       });
-      await useGovernanceStore.getState().hydrateLiveWorkspace(identity.orgId);
+      await getGovernanceBridge().hydrateLiveWorkspace(identity.orgId);
       return null;
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -242,7 +241,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         mfaEnrollUri: null,
         toastMessage: `Workspace "${input.orgName.trim()}" berhasil dibuat di PostgreSQL!`,
       });
-      await useGovernanceStore.getState().hydrateLiveWorkspace(identity.orgId);
+      await getGovernanceBridge().hydrateLiveWorkspace(identity.orgId);
       return null;
     } catch (err) {
       if (err instanceof ApiClientError) {
@@ -264,7 +263,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       get().showToast("Fixture UI Sandbox Mode gagal dimuat.");
       return;
     }
-    useSceneDocStore.getState().disconnectLiveBranchWs();
+    getSceneBridge().disconnectLiveBranchWs();
     apiClient.setAccessToken(null);
     set({
       connectionMode: "DEMO_OFFLINE",
@@ -280,15 +279,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       mfaEnrollUri: null,
       toastMessage: "UI Sandbox Mode — Non-Production aktif (simulasi lokal tanpa autentikasi nyata).",
     });
-    useSceneDocStore.getState().hydrateSandboxScene();
-    useGovernanceStore.getState().hydrateSandboxWorkspace(fixtures.SANDBOX_ORG_ID);
+    getSceneBridge().hydrateSandboxScene();
+    getGovernanceBridge().hydrateSandboxWorkspace(fixtures.SANDBOX_ORG_ID);
   },
 
   exitDemoSandbox: () => {
     orgSwitchSequence += 1;
-    useSceneDocStore.getState().disconnectLiveBranchWs();
-    useSceneDocStore.getState().resetForLogout();
-    useGovernanceStore.getState().resetForLogout();
+    getSceneBridge().disconnectLiveBranchWs();
+    getSceneBridge().resetForLogout();
+    getGovernanceBridge().resetForLogout();
     apiClient.setAccessToken(null);
     set({
       connectionMode: "DEMO_OFFLINE",
@@ -350,9 +349,9 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     }
     apiClient.setAccessToken(null);
     orgSwitchSequence += 1;
-    useSceneDocStore.getState().resetTenantSceneState();
-    useSceneDocStore.getState().resetForLogout();
-    useGovernanceStore.getState().resetForLogout();
+    getSceneBridge().resetTenantSceneState();
+    getSceneBridge().resetForLogout();
+    getGovernanceBridge().resetForLogout();
     set({
       isDemoSandbox: false,
       connectionMode: "DEMO_OFFLINE",
@@ -379,8 +378,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     // Clear every org-scoped collection and the scene document/WS/GLB before
     // switching so the previous tenant can never flash while the new tenant
     // context is loading (including orgs with 0 branches or failed hydration).
-    useSceneDocStore.getState().resetTenantSceneState();
-    useGovernanceStore.getState().resetForLogout();
+    getSceneBridge().resetTenantSceneState();
+    getGovernanceBridge().resetForLogout();
     set({ activeOrgId, activeWorkspaceId });
 
     if (state.isDemoSandbox) {
@@ -399,13 +398,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       const sandboxWorkspaceId =
         fixtures.SANDBOX_WORKSPACES.find((w) => w.org_id === activeOrgId)?.id ?? "";
       set({ activeWorkspaceId: sandboxWorkspaceId });
-      useGovernanceStore.getState().hydrateSandboxWorkspace(activeOrgId);
+      getGovernanceBridge().hydrateSandboxWorkspace(activeOrgId);
       return null;
     }
 
     if (state.connectionMode === "LIVE_BACKEND" && apiClient.getAccessToken()) {
       try {
-        const ok = await useGovernanceStore.getState().hydrateLiveWorkspace(activeOrgId);
+        const ok = await getGovernanceBridge().hydrateLiveWorkspace(activeOrgId);
         if (sequence !== orgSwitchSequence) return null;
         if (!ok) return "Gagal memuat data organisasi dari server.";
         return null;
@@ -500,8 +499,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 apiClient.setOnAuthLost(() => {
   const state = useAuthStore.getState();
   if (state.connectionMode !== "LIVE_BACKEND" && !state.currentUser) return;
-  useSceneDocStore.getState().resetForLogout();
-  useGovernanceStore.getState().resetForLogout();
+  getSceneBridge().resetForLogout();
+  getGovernanceBridge().resetForLogout();
   orgSwitchSequence += 1;
   useAuthStore.setState({
     connectionMode: "DEMO_OFFLINE",

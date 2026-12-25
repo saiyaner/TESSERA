@@ -281,6 +281,14 @@ fn encode_ws_event_frame(
         false,
     )
     .map_err(|err| WorkerError::Internal(format!("build durable WS frame: {err}")))?;
+    frame
+        .header
+        .validate_js_safe_u64_fields()
+        .map_err(|err| {
+            WorkerError::Internal(format!(
+                "durable WS frame u64 field exceeds JS safe integer boundary: {err}"
+            ))
+        })?;
     encode_frame(&frame)
         .map_err(|err| WorkerError::Internal(format!("encode durable WS frame: {err}")))
 }
@@ -955,6 +963,8 @@ mod tests {
             sign_worm_checkpoint(&signing_key, org_b, 1, 10, &root);
         let (payload_start_2, sig_start_2) =
             sign_worm_checkpoint(&signing_key, org_a, 2, 10, &root);
+        let (payload_end_20, sig_end_20) =
+            sign_worm_checkpoint(&signing_key, org_a, 1, 20, &root);
         let (payload_again, sig_again) =
             sign_worm_checkpoint(&signing_key, org_a, 1, 10, &root);
 
@@ -964,8 +974,10 @@ mod tests {
         );
         assert_ne!(payload_a, payload_org_b);
         assert_ne!(payload_org_b, payload_start_2);
+        assert_ne!(payload_start_2, payload_end_20);
         assert_ne!(sig_a, sig_org_b);
         assert_ne!(sig_a, sig_start_2);
+        assert_ne!(sig_a, sig_end_20);
         assert_eq!(payload_a, payload_again);
         assert_eq!(sig_a, sig_again);
 

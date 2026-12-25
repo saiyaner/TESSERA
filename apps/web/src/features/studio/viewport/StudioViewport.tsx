@@ -3,6 +3,7 @@ import {
   Component,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ErrorInfo,
@@ -88,6 +89,9 @@ export interface StudioViewportProps {
 }
 
 export const STUDIO_VIEWPORT_DPR: [number, number] = [1, 2];
+
+/** Minimum interval between live scene-graph stat scans during interaction (`SA8-17`). */
+export const VIEWPORT_STATS_THROTTLE_MS = 250;
 
 export const STUDIO_VIEWPORT_GL_OPTIONS = {
   antialias: true,
@@ -587,6 +591,9 @@ function SceneInner({
   const firstFrameRef = useRef(false);
   const onFirstFrameRef = useRef(onFirstFrame);
   onFirstFrameRef.current = onFirstFrame;
+  const statsLastRunRef = useRef(Number.NEGATIVE_INFINITY);
+  const statsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const statsRafRef = useRef<number | null>(null);
 
   const handleOrbitStart = useCallback(() => setIsOrbiting(true), []);
   const handleOrbitEnd = useCallback(() => setIsOrbiting(false), []);
@@ -618,14 +625,47 @@ function SceneInner({
   useEffect(() => {
     invalidate();
     if (!onStatsChange) return;
-    const raf = window.requestAnimationFrame(() => {
+    const run = () => {
+      statsRafRef.current = null;
+      statsLastRunRef.current = performance.now();
       const stats = registry.computeLiveSceneStats(
         exportRootRef.current,
         gl.info.render.calls
       );
       onStatsChange(stats);
-    });
-    return () => window.cancelAnimationFrame(raf);
+    };
+    const scheduleRun = () => {
+      if (statsRafRef.current !== null) {
+        window.cancelAnimationFrame(statsRafRef.current);
+        statsRafRef.current = null;
+      }
+      statsRafRef.current = window.requestAnimationFrame(run);
+    };
+    // Throttle whole-graph stat scans to at most once per 250ms and coalesce
+    // bursty drag updates into a single trailing recalculation (`SA8-17`).
+    const elapsed = performance.now() - statsLastRunRef.current;
+    if (elapsed >= VIEWPORT_STATS_THROTTLE_MS) {
+      scheduleRun();
+    } else {
+      if (statsTimerRef.current !== null) clearTimeout(statsTimerRef.current);
+      statsTimerRef.current = setTimeout(
+        () => {
+          statsTimerRef.current = null;
+          scheduleRun();
+        },
+        Math.max(1, VIEWPORT_STATS_THROTTLE_MS - elapsed)
+      );
+    }
+    return () => {
+      if (statsTimerRef.current !== null) {
+        clearTimeout(statsTimerRef.current);
+        statsTimerRef.current = null;
+      }
+      if (statsRafRef.current !== null) {
+        window.cancelAnimationFrame(statsRafRef.current);
+        statsRafRef.current = null;
+      }
+    };
   }, [nodes, glbUrl, shadingMode, glbLoadSeq, meshEvalSeq, gl, invalidate, onStatsChange, registry]);
 
   const postEffectsEnabled = shadingMode !== "Wireframe" && shadingMode !== "Normals";
@@ -875,7 +915,10 @@ function StudioViewportShell({
     setContextEpoch((epoch) => epoch + 1);
   }, []);
 
-  const effectiveSelectedIds = selectedNodeIds ?? (selectedNodeId ? [selectedNodeId] : []);
+  const effectiveSelectedIds = useMemo(
+    () => selectedNodeIds ?? (selectedNodeId ? [selectedNodeId] : []),
+    [selectedNodeIds, selectedNodeId]
+  );
 
   const handleSelectNode = useCallback(
     (id: string, additive?: boolean) => {

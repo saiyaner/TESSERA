@@ -9,7 +9,13 @@
  */
 
 export const TESSERA_IDB_NAME = "tessera_offline_v2";
-export const TESSERA_IDB_VERSION = 2;
+/** Schema v3: ensures compound/multiEntry query indexes exist on pre-index v2 databases. */
+export const TESSERA_IDB_VERSION = 3;
+
+/** Age after which stale offline snapshots/vectors/drafts/terminal tombstones are pruned. */
+export const DEFAULT_RECORD_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+/** Hard per-branch cap for offline draft annotations so the store grows boundedly. */
+export const MAX_RETAINED_DRAFTS_PER_BRANCH = 50;
 
 export const STORE_LOCAL_SNAPSHOTS = "local_snapshots";
 export const STORE_STATE_VECTORS = "state_vectors";
@@ -126,37 +132,78 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
 
 function openTesseraDb(dbName = TESSERA_IDB_NAME): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
-    const req = indexedDB.open(dbName, TESSERA_IDB_VERSION);
+    let settled = false;
+    const rejectOnce = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      reject(
+        err instanceof Error ? err : new Error(`Failed to open IndexedDB "${dbName}"`)
+      );
+    };
+
+    let req: IDBOpenDBRequest;
+    try {
+      req = indexedDB.open(dbName, TESSERA_IDB_VERSION);
+    } catch (err) {
+      rejectOnce(err);
+      return;
+    }
+
     req.onupgradeneeded = () => {
       const db = req.result;
+      const tx = req.transaction;
+      if (!tx) return;
       if (!db.objectStoreNames.contains(STORE_LOCAL_SNAPSHOTS)) {
         db.createObjectStore(STORE_LOCAL_SNAPSHOTS, { keyPath: "branch_id" });
       }
       if (!db.objectStoreNames.contains(STORE_STATE_VECTORS)) {
         db.createObjectStore(STORE_STATE_VECTORS, { keyPath: "branch_id" });
       }
-      if (!db.objectStoreNames.contains(STORE_PENDING_OPS)) {
-        const store = db.createObjectStore(STORE_PENDING_OPS, { keyPath: "client_op_id" });
-        store.createIndex("by_branch_created", ["branch_id", "created_at_ms"], {
+      const pendingStore = db.objectStoreNames.contains(STORE_PENDING_OPS)
+        ? tx.objectStore(STORE_PENDING_OPS)
+        : db.createObjectStore(STORE_PENDING_OPS, { keyPath: "client_op_id" });
+      if (!pendingStore.indexNames.contains("by_branch_created")) {
+        pendingStore.createIndex("by_branch_created", ["branch_id", "created_at_ms"], {
           unique: false,
         });
       }
-      if (!db.objectStoreNames.contains(STORE_DRAFT_ANNOTATIONS)) {
-        const store = db.createObjectStore(STORE_DRAFT_ANNOTATIONS, { keyPath: "draft_id" });
-        store.createIndex("by_branch", "branch_id", { unique: false });
+      const draftStore = db.objectStoreNames.contains(STORE_DRAFT_ANNOTATIONS)
+        ? tx.objectStore(STORE_DRAFT_ANNOTATIONS)
+        : db.createObjectStore(STORE_DRAFT_ANNOTATIONS, { keyPath: "draft_id" });
+      if (!draftStore.indexNames.contains("by_branch")) {
+        draftStore.createIndex("by_branch", "branch_id", { unique: false });
       }
     };
-    req.onblocked = () =>
-      reject(new Error(`Opening IndexedDB "${dbName}" is blocked by another connection`));
+    req.onblocked = () => {
+      rejectOnce(
+        new Error(`Opening IndexedDB "${dbName}" is blocked by another connection`)
+      );
+    };
     req.onsuccess = () => {
       const db = req.result;
+      if (settled) {
+        // A blocked request may still complete after we rejected; release the
+        // late connection so it never leaks or blocks another tab's upgrade.
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors on an abandoned handle.
+        }
+        return;
+      }
+      settled = true;
       // Release the connection automatically if another tab requests an upgrade/delete.
       db.onversionchange = () => {
-        db.close();
+        try {
+          db.close();
+        } catch {
+          // Ignore close errors during versionchange.
+        }
       };
       resolve(db);
     };
-    req.onerror = () => reject(req.error);
+    req.onerror = () =>
+      rejectOnce(req.error ?? new Error(`Failed to open IndexedDB "${dbName}"`));
   });
 }
 
@@ -409,8 +456,144 @@ export class OfflineSyncDb {
     const db = await openTesseraDb(this.dbName);
     try {
       const tx = db.transaction(STORE_DRAFT_ANNOTATIONS, "readwrite");
-      tx.objectStore(STORE_DRAFT_ANNOTATIONS).put(draft);
+      const store = tx.objectStore(STORE_DRAFT_ANNOTATIONS);
+      store.put(draft);
+      const existing: OfflineDraftAnnotationRecord[] = await idbReq(
+        store.index("by_branch").getAll(draft.branch_id)
+      );
+      if (existing.length > MAX_RETAINED_DRAFTS_PER_BRANCH) {
+        existing.sort(
+          (a, b) =>
+            a.created_at_ms - b.created_at_ms || a.draft_id.localeCompare(b.draft_id)
+        );
+        const excess = existing.length - MAX_RETAINED_DRAFTS_PER_BRANCH;
+        for (const stale of existing.slice(0, excess)) {
+          if (stale.draft_id !== draft.draft_id) {
+            store.delete(stale.draft_id);
+          }
+        }
+      }
       await idbTxDone(tx);
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * Caps offline draft annotations per branch, deleting the oldest rows beyond
+   * `maxRetained` (`SA7-24`).
+   */
+  async pruneDraftAnnotations(
+    branchId: string,
+    maxRetained = MAX_RETAINED_DRAFTS_PER_BRANCH
+  ): Promise<number> {
+    const db = await openTesseraDb(this.dbName);
+    try {
+      const tx = db.transaction(STORE_DRAFT_ANNOTATIONS, "readwrite");
+      const store = tx.objectStore(STORE_DRAFT_ANNOTATIONS);
+      const rows: OfflineDraftAnnotationRecord[] = await idbReq(
+        store.index("by_branch").getAll(branchId)
+      );
+      const sorted = rows
+        .filter((draft) => draft.branch_id === branchId)
+        .sort(
+          (a, b) =>
+            a.created_at_ms - b.created_at_ms || a.draft_id.localeCompare(b.draft_id)
+        );
+      const retained = Math.max(0, Math.floor(maxRetained));
+      const excess = sorted.length - retained;
+      if (excess > 0) {
+        for (const draft of sorted.slice(0, excess)) {
+          store.delete(draft.draft_id);
+        }
+      }
+      await idbTxDone(tx);
+      return Math.max(0, excess);
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * Age-bounded pruning across all stores (`SA7-24`): deletes snapshots, state
+   * vectors, draft annotations, and terminal operation tombstones older than
+   * `maxAgeMs`. PENDING operations are never deleted because they represent
+   * unsent user edits.
+   */
+  async pruneStaleRecords(
+    maxAgeMs = DEFAULT_RECORD_MAX_AGE_MS,
+    nowMs = Date.now()
+  ): Promise<{
+    snapshots: number;
+    stateVectors: number;
+    drafts: number;
+    terminalOps: number;
+  }> {
+    const ageLimit =
+      Number.isFinite(maxAgeMs) && maxAgeMs > 0 ? maxAgeMs : DEFAULT_RECORD_MAX_AGE_MS;
+    const cutoff = nowMs - ageLimit;
+    const db = await openTesseraDb(this.dbName);
+    try {
+      const tx = db.transaction(
+        [
+          STORE_LOCAL_SNAPSHOTS,
+          STORE_STATE_VECTORS,
+          STORE_DRAFT_ANNOTATIONS,
+          STORE_PENDING_OPS,
+        ],
+        "readwrite"
+      );
+      const snapshotStore = tx.objectStore(STORE_LOCAL_SNAPSHOTS);
+      const vectorStore = tx.objectStore(STORE_STATE_VECTORS);
+      const draftStore = tx.objectStore(STORE_DRAFT_ANNOTATIONS);
+      const pendingStore = tx.objectStore(STORE_PENDING_OPS);
+
+      const snapsReq = snapshotStore.getAll();
+      const vectorsReq = vectorStore.getAll();
+      const draftsReq = draftStore.getAll();
+      const pendingReq = pendingStore.getAll();
+
+      const snapshots: LocalSnapshotRecord[] = await idbReq(snapsReq);
+      const vectors: StateVectorRecord[] = await idbReq(vectorsReq);
+      const drafts: OfflineDraftAnnotationRecord[] = await idbReq(draftsReq);
+      const pending: PendingOperationRecord[] = await idbReq(pendingReq);
+
+      let snapshotsPruned = 0;
+      for (const snap of snapshots) {
+        if (snap.updated_at_ms < cutoff) {
+          snapshotStore.delete(snap.branch_id);
+          snapshotsPruned += 1;
+        }
+      }
+      let vectorsPruned = 0;
+      for (const vec of vectors) {
+        if (vec.updated_at_ms < cutoff) {
+          vectorStore.delete(vec.branch_id);
+          vectorsPruned += 1;
+        }
+      }
+      let draftsPruned = 0;
+      for (const draft of drafts) {
+        if (draft.created_at_ms < cutoff) {
+          draftStore.delete(draft.draft_id);
+          draftsPruned += 1;
+        }
+      }
+      let terminalPruned = 0;
+      for (const op of pending) {
+        if (op.status !== "PENDING" && op.created_at_ms < cutoff) {
+          pendingStore.delete(op.client_op_id);
+          terminalPruned += 1;
+        }
+      }
+
+      await idbTxDone(tx);
+      return {
+        snapshots: snapshotsPruned,
+        stateVectors: vectorsPruned,
+        drafts: draftsPruned,
+        terminalOps: terminalPruned,
+      };
     } finally {
       db.close();
     }

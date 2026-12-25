@@ -214,7 +214,9 @@ fn copy_varint(cur: &mut CanonicalCursor<'_>, out: &mut Vec<u8>) -> Result<(), A
 fn copy_string_bytes(cur: &mut CanonicalCursor<'_>, out: &mut Vec<u8>) -> Result<(), AppError> {
     let len = cur.read_uvarint()?;
     put_uvarint(out, len);
-    let bytes = cur.take(len as usize)?;
+    let len_usize = usize::try_from(len)
+        .map_err(|_| AppError::Internal("Yrs string length exceeds usize".into()))?;
+    let bytes = cur.take(len_usize)?;
     out.extend_from_slice(bytes);
     Ok(())
 }
@@ -255,12 +257,20 @@ fn canonicalize_any_value(
         }
         118 => {
             let len = cur.read_uvarint()?;
-            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(len as usize);
-            for _ in 0..len {
-                let key_len = cur.read_uvarint()?;
-                let key_bytes = cur.take(key_len as usize)?;
+            let entry_count = usize::try_from(len)
+                .map_err(|_| AppError::Internal("Yrs map entry count exceeds usize".into()))?;
+            if entry_count > cur.remaining() {
+                return Err(AppError::Internal(
+                    "truncated Yrs map entries in update".into(),
+                ));
+            }
+            let mut entries: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(entry_count);
+            for _ in 0..entry_count {
+                let key_len = usize::try_from(cur.read_uvarint()?)
+                    .map_err(|_| AppError::Internal("Yrs map key length exceeds usize".into()))?;
+                let key_bytes = cur.take(key_len)?;
                 let mut encoded = Vec::new();
-                put_uvarint(&mut encoded, key_len);
+                put_uvarint(&mut encoded, key_len as u64);
                 encoded.extend_from_slice(key_bytes);
                 canonicalize_any_value(cur, &mut encoded)?;
                 entries.push((key_bytes.to_vec(), encoded));
@@ -712,6 +722,23 @@ fn decode_update_v1_strict(payload: &[u8]) -> Result<Update, AppError> {
         )));
     }
     Ok(update)
+}
+
+/// Verifies a stored `crdt_snapshots` payload against its declared `payload_sha256`
+/// before decoding untrusted Yrs bytes (`SA3-21`).
+fn verify_snapshot_payload_sha256(
+    snapshot_id: Uuid,
+    payload: &[u8],
+    declared_sha256: &str,
+) -> Result<(), AppError> {
+    let computed = hex::encode(Sha256::digest(payload));
+    if !declared_sha256.trim().eq_ignore_ascii_case(&computed) {
+        return Err(AppError::Internal(format!(
+            "crdt snapshot {snapshot_id} payload_sha256 mismatch (declared '{}', computed '{computed}')",
+            declared_sha256.trim()
+        )));
+    }
+    Ok(())
 }
 
 /// Decodes a granular `Yrs::Doc` scene snapshot into a [`SemanticScene`].
@@ -1627,13 +1654,16 @@ async fn execute_merge_inner(
             });
         }
 
-        let (base_payload,): (Vec<u8>,) = sqlx::query_as(
-            "SELECT snapshot_payload FROM crdt_snapshots WHERE org_id = $1 AND id = $2",
+        let (base_payload, base_payload_sha256): (Vec<u8>, String) = sqlx::query_as(
+            "SELECT snapshot_payload, payload_sha256
+             FROM crdt_snapshots
+             WHERE org_id = $1 AND id = $2",
         )
         .bind(org_id)
         .bind(base_s)
         .fetch_one(&mut *rtx)
         .await?;
+        verify_snapshot_payload_sha256(base_s, &base_payload, &base_payload_sha256)?;
 
         // Materialize the authoritative branch docs from latest snapshot + all
         // durable `crdt_update_log` deltas (`AUDIT-P0-04`).
@@ -2190,27 +2220,36 @@ pub async fn create_merge_request_handler(
             });
         };
 
-        let (base_payload,): (Vec<u8>,) = sqlx::query_as(
-            "SELECT snapshot_payload FROM crdt_snapshots WHERE org_id = $1 AND id = $2",
+        let (base_payload, base_payload_sha256): (Vec<u8>, String) = sqlx::query_as(
+            "SELECT snapshot_payload, payload_sha256
+             FROM crdt_snapshots
+             WHERE org_id = $1 AND id = $2",
         )
         .bind(claims.org_id)
         .bind(ancestor_snap_id)
         .fetch_one(&mut *rtx)
         .await?;
-        let (src_payload,): (Vec<u8>,) = sqlx::query_as(
-            "SELECT snapshot_payload FROM crdt_snapshots WHERE org_id = $1 AND id = $2",
+        verify_snapshot_payload_sha256(ancestor_snap_id, &base_payload, &base_payload_sha256)?;
+        let (src_payload, src_payload_sha256): (Vec<u8>, String) = sqlx::query_as(
+            "SELECT snapshot_payload, payload_sha256
+             FROM crdt_snapshots
+             WHERE org_id = $1 AND id = $2",
         )
         .bind(claims.org_id)
         .bind(source_snap_id)
         .fetch_one(&mut *rtx)
         .await?;
-        let (tgt_payload,): (Vec<u8>,) = sqlx::query_as(
-            "SELECT snapshot_payload FROM crdt_snapshots WHERE org_id = $1 AND id = $2",
+        verify_snapshot_payload_sha256(source_snap_id, &src_payload, &src_payload_sha256)?;
+        let (tgt_payload, tgt_payload_sha256): (Vec<u8>, String) = sqlx::query_as(
+            "SELECT snapshot_payload, payload_sha256
+             FROM crdt_snapshots
+             WHERE org_id = $1 AND id = $2",
         )
         .bind(claims.org_id)
         .bind(target_snap_id)
         .fetch_one(&mut *rtx)
         .await?;
+        verify_snapshot_payload_sha256(target_snap_id, &tgt_payload, &tgt_payload_sha256)?;
         rtx.commit().await?;
 
         (

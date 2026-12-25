@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Copy, ExternalLink, KeyRound, Link2, Shield, X } from "lucide-react";
 import {
   GhostButton,
+  NumericInput,
   PrimaryButton,
   SectionHeader,
   StatusDot,
@@ -252,25 +253,25 @@ export function TeamRbacGuestPage() {
             </label>
             <label className="grid gap-1 text-label text-[#9898A0]">
               Atomic max_views Quota
-              <input
-                type="number"
+              <NumericInput
+                ariaLabel="Atomic max_views quota"
                 min={1}
                 max={10000}
                 step={1}
-                value={Number.isFinite(maxViews) ? maxViews : ""}
-                onChange={(e) => setMaxViews(Number(e.target.value))}
+                value={maxViews}
+                onValueChange={setMaxViews}
                 className="w-28 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
               />
             </label>
             <label className="grid gap-1 text-label text-[#9898A0]">
               Link Expiry (ttl_hours, 1–720)
-              <input
-                type="number"
+              <NumericInput
+                ariaLabel="Link expiry ttl_hours"
                 min={1}
                 max={720}
                 step={1}
-                value={Number.isFinite(ttlHours) ? ttlHours : ""}
-                onChange={(e) => setTtlHours(Number(e.target.value))}
+                value={ttlHours}
+                onValueChange={setTtlHours}
                 className="w-28 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
               />
             </label>

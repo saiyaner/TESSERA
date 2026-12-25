@@ -30,8 +30,8 @@ const SECURITY_HEADERS: [(&str, &str); 5] = [
     ("X-Content-Type-Options", "nosniff"),
     // Legacy XSS filter disabled (redundant with CSP)
     ("X-XSS-Protection", "0"),
-    // Strict HTTP referrer policy — no referrer leakage to third parties
-    ("Referrer-Policy", "strict-origin-when-cross-origin"),
+    // Strict HTTP referrer policy — never leak tokens/paths to third parties
+    ("Referrer-Policy", "no-referrer"),
     // Content-Security-Policy: minimal — only frame-ancestors restriction
     (
         "Content-Security-Policy",
@@ -39,20 +39,45 @@ const SECURITY_HEADERS: [(&str, &str); 5] = [
     ),
 ];
 
+/// Returns `true` when a response path must never be cached (tokens, reset
+/// material, guest share links, and guest review payloads).
+fn is_no_store_path(path: &str) -> bool {
+    path == "/api/v1/auth"
+        || path.starts_with("/api/v1/auth/")
+        || path == "/api/v1/guest-reviews"
+        || path.starts_with("/api/v1/guest-reviews/")
+        || path == "/api/v1/ws-tickets"
+        || path.starts_with("/api/v1/ws-tickets/")
+        || path == "/api/v1/guest-links"
+        || path.starts_with("/api/v1/guest-links/")
+        || path.ends_with("/guest-links")
+}
+
+/// HSTS is emitted only in production (or when explicitly forced via
+/// `ENABLE_HSTS=true`/`1`) so plain-HTTP local development is never pinned.
+fn should_emit_hsts(is_prod: bool, enable_hsts_env: Option<&str>) -> bool {
+    let forced = matches!(
+        enable_hsts_env
+            .map(|value| value.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("true") | Some("1")
+    );
+    is_prod || forced
+}
+
 /// Axum middleware that injects security headers into every response.
 ///
-/// `Strict-Transport-Security` is only emitted in production (`SA2-22`) so local
-/// HTTP development is not pinned to HTTPS by the browser. Token/secret-bearing
-/// auth and guest-review responses carry `Cache-Control: no-store` + `Pragma: no-cache`.
+/// `Strict-Transport-Security` is only emitted in production (or with explicit
+/// `ENABLE_HSTS=true`) (`SA2-22`) so local HTTP development is not pinned to
+/// HTTPS by the browser. Token/secret-bearing auth, guest-review, ticket, and
+/// guest-link responses carry `Cache-Control: no-store` + `Pragma: no-cache`.
 async fn security_headers_middleware(
     req: Request<Body>,
     next: Next,
 ) -> Result<AxumResponse, AxumResponse> {
-    let path = req.uri().path();
-    let no_store = path == "/api/v1/auth"
-        || path.starts_with("/api/v1/auth/")
-        || path == "/api/v1/guest-reviews"
-        || path.starts_with("/api/v1/guest-reviews/");
+    let no_store = is_no_store_path(req.uri().path());
+    let enable_hsts = std::env::var("ENABLE_HSTS").ok();
+    let emit_hsts = should_emit_hsts(is_production_env(), enable_hsts.as_deref());
 
     let mut response = next.run(req).await;
     for (name, value) in &SECURITY_HEADERS {
@@ -63,7 +88,7 @@ async fn security_headers_middleware(
                 HeaderValue::from_static(value),
             );
     }
-    if is_production_env() {
+    if emit_hsts {
         response.headers_mut().insert(
             HeaderName::from_static("strict-transport-security"),
             HeaderValue::from_static("max-age=31536000; includeSubDomains"),
@@ -89,7 +114,8 @@ async fn request_timeout_middleware(req: Request<Body>, next: Next) -> AxumRespo
     match tokio::time::timeout(REQUEST_TIMEOUT, next.run(req)).await {
         Ok(response) => response,
         Err(_) => {
-            let request_id = Uuid::new_v4();
+            let request_id =
+                telemetry::current_request_id().unwrap_or_else(Uuid::new_v4);
             tracing::warn!(%request_id, "request timed out");
             let body = ApiErrorResponse {
                 code: "ERR_REQUEST_TIMEOUT".to_string(),
@@ -390,18 +416,24 @@ pub fn build_router(state: AppState) -> Router {
             "/api/v1/orgs/{org_id}/audit-logs/verify",
             post(governance::verify_org_audit_chain_handler),
         )
-        .layer(middleware::from_fn(security_headers_middleware))
-        .layer(middleware::from_fn(telemetry::traceparent_middleware))
-        .layer(middleware::from_fn(request_timeout_middleware))
-        .layer(build_cors_layer())
         .layer(TraceLayer::new_for_http().make_span_with(|req: &Request<Body>| {
             let route = telemetry::route_template_for_request(req);
+            let request_id = req
+                .headers()
+                .get(telemetry::REQUEST_ID_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-");
             tracing::info_span!(
                 "http_trace",
+                request_id = %request_id,
                 http.method = %req.method(),
                 http.route = %route
             )
         }))
+        .layer(middleware::from_fn(request_timeout_middleware))
+        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn(telemetry::traceparent_middleware))
+        .layer(build_cors_layer())
         .with_state(state)
 }
 
@@ -433,5 +465,35 @@ mod tests {
         assert_eq!(origins[0].to_str().unwrap(), "http://localhost:5173");
         assert_eq!(origins[1].to_str().unwrap(), "http://127.0.0.1:5173");
         assert!(parse_cors_origins(false, Some("http://localhost:5173\nbad")).is_err());
+    }
+
+    #[test]
+    fn hsts_is_only_emitted_in_production_or_when_explicitly_enabled() {
+        assert!(!should_emit_hsts(false, None));
+        assert!(!should_emit_hsts(false, Some("false")));
+        assert!(!should_emit_hsts(false, Some("0")));
+        assert!(should_emit_hsts(true, None));
+        assert!(should_emit_hsts(true, Some("false")));
+        assert!(should_emit_hsts(false, Some("true")));
+        assert!(should_emit_hsts(false, Some(" TRUE ")));
+        assert!(should_emit_hsts(false, Some("1")));
+    }
+
+    #[test]
+    fn no_store_covers_auth_guest_review_ticket_and_guest_link_paths() {
+        for path in [
+            "/api/v1/auth/login",
+            "/api/v1/auth",
+            "/api/v1/guest-reviews/abc",
+            "/api/v1/guest-reviews/branches/123/asset",
+            "/api/v1/ws-tickets",
+            "/api/v1/branches/123/guest-links",
+            "/api/v1/guest-links/123",
+        ] {
+            assert!(is_no_store_path(path), "expected no-store for {path}");
+        }
+        for path in ["/healthz", "/api/v1/scenes", "/api/v1/audit-logs"] {
+            assert!(!is_no_store_path(path), "unexpected no-store for {path}");
+        }
     }
 }

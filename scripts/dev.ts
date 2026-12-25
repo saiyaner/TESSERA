@@ -139,7 +139,6 @@ function buildSyncServerEnv(): NodeJS.ProcessEnv {
       "MINIO_BUCKET_RAW",
       "MINIO_BUCKET_ARTIFACTS",
       "MINIO_BUCKET_WORM",
-      "OTEL_EXPORTER_OTLP_ENDPOINT",
     ]),
     APP_DATABASE_URL:
       process.env.APP_DATABASE_URL ||
@@ -166,7 +165,6 @@ function buildAssetWorkerEnv(): NodeJS.ProcessEnv {
       "MINIO_BUCKET_RAW",
       "MINIO_BUCKET_ARTIFACTS",
       "MINIO_BUCKET_WORM",
-      "OTEL_EXPORTER_OTLP_ENDPOINT",
     ]),
     WORKER_DATABASE_URL:
       process.env.WORKER_DATABASE_URL ||
@@ -184,7 +182,15 @@ function buildAssetWorkerEnv(): NodeJS.ProcessEnv {
 function buildWebEnv(): NodeJS.ProcessEnv {
   return {
     ...pickBaseHostEnv(),
-    ...pickOptionalEnv(["VITE_API_BASE_URL", "VITE_WS_BASE_URL"]),
+    // Forward the Vite flags documented in `.env.example` so `npm run dev` honors them.
+    ...pickOptionalEnv([
+      "VITE_API_BASE_URL",
+      "VITE_WS_BASE_URL",
+      "VITE_DEV_HOST",
+      "VITE_PREVIEW_HOST",
+      "VITE_PREVIEW_PORT",
+      "VITE_ENABLE_SANDBOX",
+    ]),
   };
 }
 

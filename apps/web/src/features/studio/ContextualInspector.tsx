@@ -71,7 +71,7 @@ const PRIMITIVE_PARAM_DEFS: Record<
 const MIN_SCALE = 0.05;
 const MAX_SCALE = 1000;
 
-function isSupportedPrimitiveType(type: unknown): type is PrimitiveType {
+export function isSupportedPrimitiveType(type: unknown): type is PrimitiveType {
   return typeof type === "string" && Object.prototype.hasOwnProperty.call(PRIMITIVE_PARAM_DEFS, type);
 }
 

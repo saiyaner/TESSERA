@@ -50,11 +50,17 @@ pub fn validate_expected_sha256(expected_sha256: &str) -> Result<(), AppError> {
 
 /// Sanitizes and validates an upload filename (`SA5-17`).
 ///
-/// Rejects empty/whitespace-only inputs, `.`/`..` traversal names, and overlong names.
+/// Rejects empty/whitespace-only inputs, embedded path separators/NUL bytes,
+/// all-dot traversal names (`.`, `..`, ...), and overlong names.
 pub fn sanitize_upload_filename(raw: &str) -> Result<String, AppError> {
     if raw.trim().is_empty() {
         return Err(invalid_upload_request(
             "original_filename must not be empty",
+        ));
+    }
+    if raw.chars().any(|c| matches!(c, '/' | '\\' | '\0')) {
+        return Err(invalid_upload_request(
+            "original_filename must not contain path separators or NUL bytes",
         ));
     }
     if raw.chars().count() > MAX_FILENAME_CHARS {
@@ -72,12 +78,29 @@ pub fn sanitize_upload_filename(raw: &str) -> Result<String, AppError> {
             }
         })
         .collect();
-    if safe_name.is_empty() || safe_name == "." || safe_name == ".." {
+    if safe_name.is_empty() || safe_name.chars().all(|c| c == '.') {
         return Err(invalid_upload_request(
             "original_filename sanitizes to an invalid path segment",
         ));
     }
     Ok(safe_name)
+}
+
+/// Validates and canonicalizes a client-reported multipart part ETag:
+/// optional surrounding quotes, exactly 32 ASCII hex digits (MD5), lowercase.
+/// Rejects arbitrary strings that could corrupt the S3 `CompleteMultipartUpload` XML.
+pub fn normalize_part_etag(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    let unquoted = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    if unquoted.len() != 32 || !unquoted.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid_upload_request(
+            "part etag must be exactly 32 ASCII hexadecimal characters",
+        ));
+    }
+    Ok(unquoted.to_ascii_lowercase())
 }
 
 /// Validates part size bounds and computes the multipart part count with checked
@@ -138,6 +161,7 @@ pub fn validate_completed_parts(
                 part.part_number
             )));
         }
+        normalize_part_etag(&part.etag)?;
         if !seen.insert(part.part_number) {
             return Err(invalid_upload_request(format!(
                 "duplicate part_number {} in completed parts",
@@ -586,10 +610,28 @@ pub async fn complete_multipart_upload(
             if status == "EXPIRED"
                 || ((status == "INITIATED" || status == "UPLOADING") && is_expired)
             {
-                let _ = s3
+                if let Err(err) = s3
                     .abort_multipart_upload(&s3.buckets.raw, &key, &upload_id)
-                    .await;
-                let _ = s3.delete_object(&s3.buckets.raw, &key).await;
+                    .await
+                {
+                    tracing::warn!(
+                        org_id = %claims.org_id,
+                        session_id = %session_id,
+                        key = %key,
+                        upload_id = %upload_id,
+                        error = %err,
+                        "failed to abort expired multipart upload during completion"
+                    );
+                }
+                if let Err(err) = s3.delete_object(&s3.buckets.raw, &key).await {
+                    tracing::warn!(
+                        org_id = %claims.org_id,
+                        session_id = %session_id,
+                        key = %key,
+                        error = %err,
+                        "failed to delete expired upload object during completion"
+                    );
+                }
                 release_session_reservation_and_set_status(
                     pool,
                     claims.org_id,
@@ -620,8 +662,10 @@ pub async fn complete_multipart_upload(
         let part_pairs: Vec<(u32, String)> = req
             .parts
             .iter()
-            .map(|p| (p.part_number, p.etag.clone()))
-            .collect();
+            .map(|p| {
+                normalize_part_etag(&p.etag).map(|etag| (p.part_number, etag))
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
 
         // 2b. Finalize multipart upload in MinIO S3
         s3.complete_multipart_upload(
@@ -1023,7 +1067,7 @@ mod tests {
     fn completed_part(part_number: u32) -> CompletedPartEtag {
         CompletedPartEtag {
             part_number,
-            etag: "etag".into(),
+            etag: "0123456789abcdef0123456789abcdef".into(),
         }
     }
 
@@ -1033,6 +1077,10 @@ mod tests {
         assert!(sanitize_upload_filename("   ").is_err());
         assert!(sanitize_upload_filename(".").is_err());
         assert!(sanitize_upload_filename("..").is_err());
+        assert!(sanitize_upload_filename("...").is_err());
+        assert!(sanitize_upload_filename("../escape.glb").is_err());
+        assert!(sanitize_upload_filename("dir\\escape.glb").is_err());
+        assert!(sanitize_upload_filename("null\0byte.glb").is_err());
         assert!(sanitize_upload_filename(&"a".repeat(MAX_FILENAME_CHARS + 1)).is_err());
 
         assert_eq!(
@@ -1040,6 +1088,26 @@ mod tests {
             "model_final__v2_.glb"
         );
         assert!(sanitize_upload_filename(&"a".repeat(MAX_FILENAME_CHARS)).is_ok());
+    }
+
+    #[test]
+    fn part_etag_requires_exact_32_ascii_hex_and_normalizes() {
+        let lower = "0123456789abcdef0123456789abcdef";
+        assert_eq!(normalize_part_etag(lower).unwrap(), lower);
+        assert_eq!(
+            normalize_part_etag(&format!("\"{}\"", lower.to_ascii_uppercase())).unwrap(),
+            lower
+        );
+        assert!(normalize_part_etag("").is_err());
+        assert!(normalize_part_etag("etag").is_err());
+        assert!(normalize_part_etag("deadbeef").is_err());
+        assert!(normalize_part_etag(&"g".repeat(32)).is_err());
+        assert!(normalize_part_etag(&"a".repeat(33)).is_err());
+        assert!(normalize_part_etag(&"a".repeat(31)).is_err());
+        assert!(normalize_part_etag(&format!(
+            "{lower}</ETag><Injected>"
+        ))
+        .is_err());
     }
 
     #[test]
@@ -1080,6 +1148,9 @@ mod tests {
         assert!(validate_completed_parts(&[completed_part(2)], 1).is_err());
         assert!(validate_completed_parts(&[completed_part(1), completed_part(2)], 2).is_ok());
         assert!(validate_completed_parts(&[completed_part(1)], 0).is_err());
+        let mut bad_etag = completed_part(1);
+        bad_etag.etag = "not-a-valid-etag".into();
+        assert!(validate_completed_parts(&[bad_etag], 1).is_err());
     }
 
     #[test]

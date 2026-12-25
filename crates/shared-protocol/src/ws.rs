@@ -67,6 +67,64 @@ pub const fn is_js_safe_u64(v: u64) -> bool {
     v <= MAX_SAFE_JS_INTEGER
 }
 
+fn ensure_js_safe_u64(v: u64) -> Result<u64, ProtocolError> {
+    if is_js_safe_u64(v) {
+        Ok(v)
+    } else {
+        Err(ProtocolError::UnsafeJsInteger {
+            field: "json_u64",
+            value: v,
+        })
+    }
+}
+
+/// Serde helper enforcing JavaScript's `Number.MAX_SAFE_INTEGER` boundary on every
+/// `u64` field that crosses the JSON/REST/WS contract into TypeScript (`SA3-19`).
+pub mod js_safe_u64 {
+    use super::ensure_js_safe_u64;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        let safe = ensure_js_safe_u64(*value).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_u64(safe)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        let value = u64::deserialize(deserializer)?;
+        ensure_js_safe_u64(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Optional counterpart of [`js_safe_u64`] for nullable `u64` protocol fields.
+pub mod js_safe_u64_opt {
+    use super::ensure_js_safe_u64;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<u64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(v) => {
+                let safe = ensure_js_safe_u64(*v).map_err(serde::ser::Error::custom)?;
+                serializer.serialize_some(&safe)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        match Option::<u64>::deserialize(deserializer)? {
+            Some(value) => ensure_js_safe_u64(value)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+            None => Ok(None),
+        }
+    }
+}
+
 /// Bit flags controlling delivery semantics for each WebSocket frame.
 pub mod frame_flags {
     pub const RELIABLE: u8 = 1 << 0;
@@ -155,6 +213,21 @@ impl TryFrom<u16> for WsMessageType {
             105 => Ok(Self::ProtocolErrorNotice),
             other => Err(ProtocolError::UnknownMessageType(other)),
         }
+    }
+}
+
+/// Delivery semantics of a message type (`SA3-20`):
+/// `CursorMovement` is best-effort ephemeral, every other protocol event is durable
+/// and must travel on a `RELIABLE` frame.
+impl WsMessageType {
+    /// Returns `true` for best-effort ephemeral-only events (`CursorMovement`).
+    pub const fn is_ephemeral_only(self) -> bool {
+        matches!(self, Self::CursorMovement)
+    }
+
+    /// Returns `true` when the event is durable and requires `RELIABLE` delivery.
+    pub const fn is_durable(self) -> bool {
+        !self.is_ephemeral_only()
     }
 }
 
@@ -251,6 +324,22 @@ impl WsFrameHeader {
             if !is_js_safe_u64(value) {
                 return Err(ProtocolError::UnsafeJsInteger { field, value });
             }
+        }
+        Ok(())
+    }
+
+    /// Enforces delivery semantics between the frame flags and the message type:
+    /// durable events (everything except `CursorMovement`) MUST carry `RELIABLE`
+    /// while `CursorMovement` MUST carry `EPHEMERAL` (`SA3-20`).
+    pub fn validate_delivery_semantics(&self) -> Result<(), ProtocolError> {
+        let is_reliable = (self.flags & frame_flags::RELIABLE) != 0;
+        let is_ephemeral = (self.flags & frame_flags::EPHEMERAL) != 0;
+        if self.message_type.is_ephemeral_only() {
+            if !is_ephemeral || is_reliable || (self.flags & frame_flags::ACK_REQUIRED) != 0 {
+                return Err(ProtocolError::InvalidFlags(self.flags));
+            }
+        } else if !is_reliable || is_ephemeral {
+            return Err(ProtocolError::InvalidFlags(self.flags));
         }
         Ok(())
     }
@@ -460,6 +549,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<WsFrame, ProtocolError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct NodeLockProof {
     pub node_uuid_path: String,
+    #[serde(with = "js_safe_u64")]
     pub fencing_token: u64,
 }
 
@@ -471,6 +561,7 @@ pub struct ReplayFromSequence {
     #[serde(with = "serde_b64")]
     #[tsify(type = "string")]
     pub local_state_vector: Vec<u8>,
+    #[serde(with = "js_safe_u64")]
     pub last_acked_branch_sequence: u64,
 }
 
@@ -490,6 +581,7 @@ pub struct RenewNodeLockRequest {
     #[tsify(type = "string")]
     pub branch_id: Uuid,
     pub node_uuid_path: String,
+    #[serde(with = "js_safe_u64")]
     pub fencing_token: u64,
 }
 
@@ -499,6 +591,7 @@ pub struct ReleaseNodeLockRequest {
     #[tsify(type = "string")]
     pub branch_id: Uuid,
     pub node_uuid_path: String,
+    #[serde(with = "js_safe_u64")]
     pub fencing_token: u64,
 }
 
@@ -506,11 +599,17 @@ pub struct ReleaseNodeLockRequest {
 /// For lock operations, `branch_sequence` MUST be `0` and `fencing_token` holds the assigned/renewed/released token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct FrameAck {
+    #[serde(with = "js_safe_u64")]
     pub acked_message_id: u64,
     #[tsify(type = "string | null")]
     pub client_op_id: Option<Uuid>,
+    #[serde(with = "js_safe_u64")]
     pub branch_sequence: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "js_safe_u64_opt"
+    )]
     pub fencing_token: Option<u64>,
     pub accepted: bool,
     pub error_code: Option<String>,
@@ -568,26 +667,32 @@ pub enum WsEvent {
         holder_session_id: Uuid,
         #[tsify(type = "string")]
         acquire_request_id: Uuid,
+        #[serde(with = "js_safe_u64")]
         fencing_token: u64,
+        #[serde(with = "js_safe_u64")]
         expires_at_epoch_ms: u64,
     },
     NodeLockRenewed {
         #[tsify(type = "string")]
         branch_id: Uuid,
         node_uuid_path: String,
+        #[serde(with = "js_safe_u64")]
         fencing_token: u64,
+        #[serde(with = "js_safe_u64")]
         expires_at_epoch_ms: u64,
     },
     NodeLockReleased {
         #[tsify(type = "string")]
         branch_id: Uuid,
         node_uuid_path: String,
+        #[serde(with = "js_safe_u64")]
         fencing_token: u64,
     },
     NodeLockExpired {
         #[tsify(type = "string")]
         branch_id: Uuid,
         node_uuid_path: String,
+        #[serde(with = "js_safe_u64")]
         fencing_token: u64,
     },
     AssetProcessingCompleted {
@@ -606,7 +711,7 @@ pub enum WsEvent {
         branch_id: Uuid,
         #[tsify(type = "string | null")]
         head_snapshot_id: Option<Uuid>,
-        #[serde(default)]
+        #[serde(default, with = "js_safe_u64")]
         branch_sequence: u64,
         #[serde(default)]
         requires_full_reload: bool,
@@ -663,29 +768,97 @@ mod tests {
         assert_eq!(decoded, safe);
 
         let unsafe_boundary = MAX_SAFE_JS_INTEGER + 1;
-        for (bad, field, value) in [
-            (
-                header_with_ids(unsafe_boundary, 0, 0),
-                "message_id",
-                unsafe_boundary,
-            ),
-            (
-                header_with_ids(0, unsafe_boundary, 0),
-                "correlation_id",
-                unsafe_boundary,
-            ),
-            (
-                header_with_ids(0, 0, u64::MAX),
-                "branch_sequence",
-                u64::MAX,
-            ),
+        for bad in [
+            (header_with_ids(unsafe_boundary, 0, 0), "message_id", unsafe_boundary),
+            (header_with_ids(0, unsafe_boundary, 0), "correlation_id", unsafe_boundary),
+            (header_with_ids(0, 0, u64::MAX), "branch_sequence", u64::MAX),
         ] {
-            assert!(!bad.has_js_safe_u64_fields());
+            assert!(!bad.0.has_js_safe_u64_fields());
             assert_eq!(
-                bad.validate_js_safe_u64_fields(),
-                Err(ProtocolError::UnsafeJsInteger { field, value })
+                bad.0.validate_js_safe_u64_fields(),
+                Err(ProtocolError::UnsafeJsInteger {
+                    field: bad.1,
+                    value: bad.2
+                })
             );
-            assert!(serde_json::to_value(bad).is_err());
+            assert!(serde_json::to_value(bad.0).is_err());
         }
+    }
+
+    #[test]
+    fn payload_u64_fields_reject_values_above_js_safe_boundary() {
+        let unsafe_value = MAX_SAFE_JS_INTEGER + 1;
+        let safe_ack = FrameAck {
+            acked_message_id: MAX_SAFE_JS_INTEGER,
+            client_op_id: None,
+            branch_sequence: 0,
+            fencing_token: Some(MAX_SAFE_JS_INTEGER),
+            accepted: true,
+            error_code: None,
+        };
+        let json = serde_json::to_value(&safe_ack).expect("safe ack serializes");
+        assert_eq!(json["fencing_token"], serde_json::json!(MAX_SAFE_JS_INTEGER));
+        assert!(serde_json::from_value::<FrameAck>(json).is_ok());
+
+        let mut bad_ack = safe_ack;
+        bad_ack.fencing_token = Some(unsafe_value);
+        assert!(serde_json::to_value(&bad_ack).is_err());
+        bad_ack.fencing_token = None;
+        bad_ack.acked_message_id = unsafe_value;
+        assert!(serde_json::to_value(&bad_ack).is_err());
+
+        let bad_proof = NodeLockProof {
+            node_uuid_path: "root/node".into(),
+            fencing_token: unsafe_value,
+        };
+        assert!(serde_json::to_value(&bad_proof).is_err());
+        assert!(serde_json::from_value::<NodeLockProof>(serde_json::json!({
+            "node_uuid_path": "root/node",
+            "fencing_token": unsafe_value
+        }))
+        .is_err());
+
+        let bad_replay = ReplayFromSequence {
+            branch_id: Uuid::new_v4(),
+            local_state_vector: vec![],
+            last_acked_branch_sequence: unsafe_value,
+        };
+        assert!(serde_json::to_value(&bad_replay).is_err());
+
+        let bad_dto = crate::rest::BranchSnapshotResponse {
+            branch_id: Uuid::new_v4(),
+            head_snapshot_id: None,
+            branch_sequence: unsafe_value,
+            state_update_b64: String::new(),
+            active_locks: vec![],
+        };
+        assert!(serde_json::to_value(&bad_dto).is_err());
+    }
+
+    #[test]
+    fn delivery_semantics_require_reliable_for_durable_and_ephemeral_for_cursor() {
+        let durable = header_with_ids(1, 0, 1);
+        assert!(durable.validate_delivery_semantics().is_ok());
+
+        let mut ephemeral_durable = durable;
+        ephemeral_durable.flags = frame_flags::EPHEMERAL;
+        assert_eq!(
+            ephemeral_durable.validate_delivery_semantics(),
+            Err(ProtocolError::InvalidFlags(frame_flags::EPHEMERAL))
+        );
+
+        let mut cursor = durable;
+        cursor.message_type = WsMessageType::CursorMovement;
+        cursor.branch_sequence = 0;
+        cursor.flags = frame_flags::EPHEMERAL;
+        assert!(cursor.validate_delivery_semantics().is_ok());
+
+        cursor.flags = frame_flags::RELIABLE;
+        assert_eq!(
+            cursor.validate_delivery_semantics(),
+            Err(ProtocolError::InvalidFlags(frame_flags::RELIABLE))
+        );
+        cursor.flags = frame_flags::EPHEMERAL | frame_flags::ACK_REQUIRED;
+        assert!(cursor.validate_delivery_semantics().is_err());
     }
 }

@@ -1,3 +1,4 @@
+use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -166,7 +167,10 @@ impl AppError {
 
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
-        let request_id = Uuid::new_v4();
+        // Reuse the request-scoped correlation id bound by telemetry middleware
+        // so response bodies, error logs, spans, and `x-request-id` all match.
+        let request_id =
+            crate::telemetry::current_request_id().unwrap_or_else(Uuid::new_v4);
         let (status, code, message) = match &self {
             Self::Database(err) => match db_error_mapping(err) {
                 Some(mapping) => {
@@ -211,7 +215,13 @@ impl IntoResponse for AppError {
             message,
             request_id: Some(request_id),
         };
-        (status, Json(body)).into_response()
+        let mut response = (status, Json(body)).into_response();
+        if let Ok(value) = HeaderValue::from_str(&request_id.to_string()) {
+            response
+                .headers_mut()
+                .insert(HeaderName::from_static("x-request-id"), value);
+        }
+        response
     }
 }
 
@@ -267,6 +277,12 @@ mod tests {
     async fn internal_errors_return_generic_message_without_leaking_detail() {
         let response = AppError::Internal("SENSITIVE_SQL_STACK".to_string()).into_response();
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let header_request_id = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .expect("x-request-id header on error response")
+            .to_string();
         let bytes = axum::body::to_bytes(response.into_body(), 4096)
             .await
             .unwrap();
@@ -274,5 +290,6 @@ mod tests {
         assert!(!body.contains("SENSITIVE_SQL_STACK"));
         assert!(body.contains("internal server error"));
         assert!(body.contains("ERR_INTERNAL"));
+        assert!(body.contains(&header_request_id));
     }
 }

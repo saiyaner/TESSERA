@@ -86,9 +86,14 @@ function mapWasmOutput(raw: RawWasmMeshOutput): EvaluatedMeshData {
   };
 }
 
+const PACKED_HEADER_BYTES = 8 + 16 + 12 * 4; // magic + version + 4 scalar counts + 12 section lengths
+
 /**
- * Decodes the Rust `TMEB` little-endian packed buffer layout
- * (`magic`, `u32 version`, then 12 length-prefixed typed buffers).
+ * Decodes the Rust `TMEB` little-endian packed buffer layout produced by
+ * `encode_mesh_buffers_packed` (`crates/wasm-mesh-kernel/src/lib.rs`):
+ * `magic` ("TMEB", 4 bytes), `u32 version`, four scalar counts
+ * (`vertex_count`, `edge_count`, `face_count`, `triangle_count`), twelve `u32`
+ * section lengths, then raw little-endian `f32`/`u32` payloads back-to-back.
  */
 export function decodePackedMeshBuffers(bytes: Uint8Array): EvaluatedMeshData {
   if (bytes.byteLength < 8) {
@@ -107,27 +112,42 @@ export function decodePackedMeshBuffers(bytes: Uint8Array): EvaluatedMeshData {
   if (version !== 1) {
     throw new Error(`Unsupported packed mesh payload version: ${version}`);
   }
-  let offset = 8;
-  const readCount = (): number => {
-    if (offset + 4 > bytes.byteLength) {
-      throw new Error("Invalid packed mesh payload: truncated buffer header");
+  if (bytes.byteLength < PACKED_HEADER_BYTES) {
+    throw new Error("Invalid packed mesh payload: truncated header");
+  }
+  const vertexCount = view.getUint32(8, true);
+  const edgeCount = view.getUint32(12, true);
+  const faceCount = view.getUint32(16, true);
+  const triangleCount = view.getUint32(20, true);
+
+  const lengths: number[] = [];
+  let payloadOffset = PACKED_HEADER_BYTES;
+  let totalPayloadBytes = 0;
+  for (let i = 0; i < 12; i += 1) {
+    const len = view.getUint32(24 + i * 4, true);
+    const byteLen = len * 4;
+    if (!Number.isSafeInteger(byteLen) || payloadOffset + totalPayloadBytes + byteLen > bytes.byteLength) {
+      throw new Error("Invalid packed mesh payload: section length out of bounds");
     }
-    const count = view.getUint32(offset, true);
-    offset += 4;
-    if (count > Math.floor((bytes.byteLength - offset) / 4)) {
-      throw new Error("Invalid packed mesh payload: buffer length out of bounds");
-    }
-    return count;
+    lengths.push(len);
+    totalPayloadBytes += byteLen;
+  }
+  if (payloadOffset + totalPayloadBytes !== bytes.byteLength) {
+    throw new Error("Invalid packed mesh payload: trailing bytes");
+  }
+
+  const readF32 = (): Float32Array => {
+    const len = lengths.shift() ?? 0;
+    const slice = bytes.slice(payloadOffset, payloadOffset + len * 4);
+    payloadOffset += len * 4;
+    return new Float32Array(slice.buffer, slice.byteOffset, len);
   };
-  const readBuffer = (): ArrayBuffer => {
-    const count = readCount();
-    const byteLength = count * 4;
-    const copy = bytes.slice(offset, offset + byteLength);
-    offset += byteLength;
-    return copy.buffer;
+  const readU32 = (): Uint32Array => {
+    const len = lengths.shift() ?? 0;
+    const slice = bytes.slice(payloadOffset, payloadOffset + len * 4);
+    payloadOffset += len * 4;
+    return new Uint32Array(slice.buffer, slice.byteOffset, len);
   };
-  const readF32 = (): Float32Array => new Float32Array(readBuffer());
-  const readU32 = (): Uint32Array => new Uint32Array(readBuffer());
 
   const positions = readF32();
   const normals = readF32();
@@ -141,8 +161,15 @@ export function decodePackedMeshBuffers(bytes: Uint8Array): EvaluatedMeshData {
   const faceNormals = readF32();
   const faceVertOffsets = readU32();
   const faceVertIndices = readU32();
-  if (offset !== bytes.byteLength) {
-    throw new Error("Invalid packed mesh payload: trailing bytes");
+
+  // Header scalar counts must agree with the packed buffer cardinalities.
+  if (
+    vertexCount !== Math.floor(controlVertices.length / 3) ||
+    edgeCount !== Math.floor(edgeVertexPairs.length / 2) ||
+    faceCount !== Math.max(0, faceVertOffsets.length - 1) ||
+    triangleCount !== triFaceIds.length
+  ) {
+    throw new Error("Invalid packed mesh payload: scalar counts disagree with buffers");
   }
 
   return {
@@ -158,10 +185,10 @@ export function decodePackedMeshBuffers(bytes: Uint8Array): EvaluatedMeshData {
     faceNormals,
     faceVertOffsets,
     faceVertIndices,
-    vertexCount: Math.floor(controlVertices.length / 3),
-    edgeCount: Math.floor(edgeVertexPairs.length / 2),
-    faceCount: Math.max(0, faceVertOffsets.length - 1),
-    triangleCount: triFaceIds.length,
+    vertexCount,
+    edgeCount,
+    faceCount,
+    triangleCount,
   };
 }
 

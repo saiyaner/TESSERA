@@ -84,12 +84,14 @@ pub struct IssueWsTicketRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct IssueWsTicketResponse {
     pub ticket: String,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub expires_in_seconds: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct LoginResponse {
     pub access_token: String,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub expires_in_seconds: u64,
     pub mfa_required: bool,
     pub mfa_verified: bool,
@@ -110,6 +112,7 @@ pub struct MfaVerifyRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct RefreshTokenResponse {
     pub access_token: String,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub expires_in_seconds: u64,
 }
 
@@ -180,7 +183,9 @@ pub struct OrganizationDto {
     pub slug: String,
     pub tier: OrgTier,
     pub status: OrgStatus,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub storage_quota_bytes: u64,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub storage_used_bytes: u64,
     #[tsify(type = "string")]
     pub created_at: DateTime<Utc>,
@@ -394,6 +399,7 @@ pub struct ActiveNodeLockDto {
     pub holder_user_id: Uuid,
     #[tsify(type = "string")]
     pub holder_session_id: Uuid,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub fencing_token: u64,
     #[tsify(type = "string")]
     pub expires_at: DateTime<Utc>,
@@ -405,6 +411,7 @@ pub struct BranchSnapshotResponse {
     pub branch_id: Uuid,
     #[tsify(type = "string | null")]
     pub head_snapshot_id: Option<Uuid>,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub branch_sequence: u64,
     pub state_update_b64: String,
     pub active_locks: Vec<ActiveNodeLockDto>,
@@ -429,6 +436,7 @@ pub enum UploadStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct InitiateUploadRequest {
     pub original_filename: String,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub expected_size_bytes: u64,
     pub expected_sha256: String,
     pub part_size_bytes: u32,
@@ -488,6 +496,7 @@ pub struct PasswordResetVerifyRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct PasswordResetTokenValidatedResponse {
     /// Valid until the token TTL expires
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub valid_for_seconds: u64,
 }
 
@@ -557,8 +566,11 @@ pub enum CompressionRecommendation {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Tsify)]
 pub struct PreFlightAuditReport {
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub byte_length: u64,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub triangle_count: u64,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub vertex_count: u64,
     pub draw_calls: u32,
     pub material_count: u32,
@@ -566,6 +578,7 @@ pub struct PreFlightAuditReport {
     pub max_texture_dimension: u32,
     pub has_skinning: bool,
     pub has_morph_targets: bool,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub estimated_vram_bytes: u64,
     pub estimated_vram_mb: f64,
     pub sha256_hash: String,
@@ -586,9 +599,12 @@ pub struct AssetVersionDto {
     pub branch_id: Uuid,
     pub version_number: u32,
     pub raw_storage_key: String,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub actual_size_bytes: u64,
     pub sha256_hash: String,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub triangle_count: u64,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub vertex_count: u64,
     pub draw_calls: u32,
     pub max_texture_dimension: u32,
@@ -612,6 +628,7 @@ pub struct AssetArtifactDto {
     pub asset_version_id: Uuid,
     pub artifact_type: ArtifactType,
     pub storage_key: String,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub size_bytes: u64,
     pub sha256_hash: String,
     pub compression_codec: Option<String>,
@@ -959,6 +976,7 @@ pub struct AuditLogDto {
     pub id: Uuid,
     #[tsify(type = "string")]
     pub org_id: Uuid,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub chain_sequence: u64,
     pub actor_type: AuditActorType,
     #[tsify(type = "string | null")]
@@ -987,7 +1005,9 @@ pub struct AuditHashCheckpointDto {
     pub id: Uuid,
     #[tsify(type = "string")]
     pub org_id: Uuid,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub start_chain_sequence: u64,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub end_chain_sequence: u64,
     pub event_count: u32,
     pub merkle_root: String,
@@ -1002,7 +1022,9 @@ pub struct AuditHashCheckpointDto {
 pub struct AuditChainVerificationDto {
     #[tsify(type = "string")]
     pub org_id: Uuid,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub verified_events: u64,
+    #[serde(with = "crate::ws::js_safe_u64")]
     pub head_chain_sequence: u64,
     pub head_event_hash: String,
     pub contiguous: bool,

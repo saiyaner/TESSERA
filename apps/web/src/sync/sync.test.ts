@@ -437,6 +437,108 @@ describe("IndexedDB v2 Offline Store & Selective Rollback Reconciliation (AC-08)
     expect(await db.listDraftAnnotations(branchId)).toHaveLength(0);
   });
 
+  it("prunes stale records by age and bounds draft annotations per branch (SA7-24)", async () => {
+    const db = new OfflineSyncDb(`tessera_test_${crypto.randomUUID()}`);
+    const branchId = "55555555-5555-4555-8555-555555555555";
+    const now = Date.now();
+    const old = now - 10_000;
+    await db.saveLocalSnapshot({
+      branch_id: branchId,
+      snapshot_bytes: new Uint8Array([1, 2]),
+      server_ack_cursor: 10,
+      updated_at_ms: old,
+    });
+    await db.saveStateVector(branchId, new Uint8Array([3, 4]));
+    for (let i = 0; i < 4; i += 1) {
+      await db.saveDraftAnnotation({
+        draft_id: `draft-old-${i}`,
+        branch_id: branchId,
+        asset_version_id: "av",
+        title: `Old ${i}`,
+        body: "body",
+        severity: "MINOR",
+        position: [0, 0, 0],
+        normal: [0, 1, 0],
+        created_at_ms: old + i,
+      });
+    }
+    // Cap drafts per branch on write.
+    for (let i = 0; i < 6; i += 1) {
+      await db.saveDraftAnnotation({
+        draft_id: `draft-new-${i}`,
+        branch_id: branchId,
+        asset_version_id: "av",
+        title: `New ${i}`,
+        body: "body",
+        severity: "MINOR",
+        position: [0, 0, 0],
+        normal: [0, 1, 0],
+        created_at_ms: now + i,
+      });
+    }
+    const prunedDrafts = await db.pruneDraftAnnotations(branchId, 5);
+    expect(prunedDrafts).toBe(5);
+    const remainingDrafts = await db.listDraftAnnotations(branchId);
+    expect(remainingDrafts).toHaveLength(5);
+
+    const pending = await db.enqueuePendingOp({
+      branch_id: branchId,
+      node_uuid_path: "root/chassis/kept",
+      last_known_fencing_token: 0,
+      update_bytes: new Uint8Array([7, 8]),
+    });
+    const stale = await db.enqueuePendingOp({
+      branch_id: branchId,
+      node_uuid_path: "root/chassis/stale",
+      last_known_fencing_token: 0,
+      update_bytes: new Uint8Array([9, 10]),
+    });
+    await db.markPendingOpRolledBack(stale.client_op_id, "ROLLED_BACK", "old terminal");
+
+    // Save state vector and snapshot with stale timestamps to prove age pruning.
+    const rawDb = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(db.dbName);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = rawDb.transaction(["local_snapshots", "state_vectors", "pending_operations_queue"], "readwrite");
+        tx.objectStore("local_snapshots").put({
+          branch_id: branchId,
+          snapshot_bytes: new Uint8Array([1]),
+          server_ack_cursor: 10,
+          updated_at_ms: old,
+        });
+        tx.objectStore("state_vectors").put({
+          branch_id: branchId,
+          state_vector: new Uint8Array([2]),
+          updated_at_ms: old,
+        });
+        tx.objectStore("pending_operations_queue").put({
+          ...stale,
+          status: "ROLLED_BACK",
+          created_at_ms: old,
+        });
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+    } finally {
+      rawDb.close();
+    }
+
+    const result = await db.pruneStaleRecords(5_000, now);
+    expect(result.snapshots).toBe(1);
+    expect(result.stateVectors).toBe(1);
+    expect(result.terminalOps).toBe(1);
+    expect(result.drafts).toBe(0);
+    expect(await db.getLocalSnapshot(branchId)).toBeUndefined();
+    expect((await db.getStateVector(branchId)).byteLength).toBe(0);
+    const ops = await db.listPendingOps(branchId);
+    expect(ops.find((op) => op.client_op_id === pending.client_op_id)?.status).toBe("PENDING");
+    expect(ops.find((op) => op.client_op_id === stale.client_op_id)).toBeUndefined();
+  });
+
   it("namespaces IndexedDB by userId suffix for tenant isolation (SA7-06 / AUDIT-P1-27)", () => {
     expect(offlineDbNameForUser("user-a")).toBe("tessera_offline_v2:user-a");
     expect(offlineDbNameForUser(null)).toBe("tessera_offline_v2");

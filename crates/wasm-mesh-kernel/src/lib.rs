@@ -63,7 +63,10 @@ pub const PACKED_MESH_VERSION: u32 = 1;
 ///
 /// Layout: magic `TMEB` (4 bytes), version `u32`, scalar counts
 /// (`vertex_count`, `edge_count`, `face_count`, `triangle_count`), twelve
-/// section lengths (`u32`), then raw little-endian `f32`/`u32` payloads. This
+/// section lengths (`u32`) in payload order (`positions`, `normals`, `uvs`,
+/// `indices`, `tri_face_ids`, `control_vertices`, `edge_segments`,
+/// `edge_vertex_pairs`, `face_centers`, `face_normals`, `face_vert_offsets`,
+/// `face_vert_indices`), then raw little-endian `f32`/`u32` payloads. This
 /// avoids the large JS Array serialization overhead of `serde_wasm_bindgen`.
 pub fn encode_mesh_buffers_packed(buffers: &EvaluatedMeshBuffers) -> Vec<u8> {
     fn push_u32(out: &mut Vec<u8>, value: u32) {
@@ -80,25 +83,22 @@ pub fn encode_mesh_buffers_packed(buffers: &EvaluatedMeshBuffers) -> Vec<u8> {
         }
     }
 
-    let float_sections = [
+    let sections = [
         buffers.positions.len(),
         buffers.normals.len(),
         buffers.uvs.len(),
-        buffers.control_vertices.len(),
-        buffers.edge_segments.len(),
-        buffers.face_centers.len(),
-        buffers.face_normals.len(),
-    ];
-    let uint_sections = [
         buffers.indices.len(),
         buffers.tri_face_ids.len(),
+        buffers.control_vertices.len(),
+        buffers.edge_segments.len(),
         buffers.edge_vertex_pairs.len(),
+        buffers.face_centers.len(),
+        buffers.face_normals.len(),
         buffers.face_vert_offsets.len(),
         buffers.face_vert_indices.len(),
     ];
-    let payload_bytes = float_sections
+    let payload_bytes = sections
         .iter()
-        .chain(uint_sections.iter())
         .fold(0usize, |acc, len| acc.saturating_add(len.saturating_mul(4)));
     let header_bytes: usize = 4 + 4 + 4 * 4 + 12 * 4;
     let mut out = Vec::with_capacity(header_bytes.saturating_add(payload_bytes));
@@ -109,10 +109,7 @@ pub fn encode_mesh_buffers_packed(buffers: &EvaluatedMeshBuffers) -> Vec<u8> {
     push_u32(&mut out, buffers.edge_count);
     push_u32(&mut out, buffers.face_count);
     push_u32(&mut out, buffers.triangle_count);
-    for len in float_sections {
-        push_u32(&mut out, len as u32);
-    }
-    for len in uint_sections {
+    for len in sections {
         push_u32(&mut out, len as u32);
     }
 

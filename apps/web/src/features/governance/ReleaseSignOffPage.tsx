@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { Lock, ShieldAlert, ShieldCheck } from "lucide-react";
-import { GhostButton, PrimaryButton, SectionHeader, StatusDot } from "../../components/ui";
+import { GhostButton, NumericInput, PrimaryButton, SectionHeader, StatusDot } from "../../components/ui";
 import { useAuthStore } from "../../store/useAuthStore";
 import { useGovernanceStore } from "../../store/useGovernanceStore";
 import { useViewportStore } from "../../store/useViewportStore";
@@ -129,13 +129,13 @@ export function ReleaseSignOffPage() {
           <div className="mt-3 space-y-3">
             <label className="grid gap-1 text-label text-[#9898A0]">
               Override Tolerance (% above max_poly_budget, max 25%)
-              <input
-                type="number"
+              <NumericInput
+                ariaLabel="Override tolerance percent"
                 min={0.01}
                 max={25}
                 step={0.5}
-                value={Number.isFinite(overridePct) ? overridePct : ""}
-                onChange={(e) => setOverridePct(Number(e.target.value))}
+                value={overridePct}
+                onValueChange={setOverridePct}
                 className="w-32 rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-1.5 font-telemetry text-label text-[#EDEDEC]"
               />
             </label>

@@ -12,7 +12,6 @@
     "typecheck": "tsc -p scripts/tsconfig.json --noEmit && npm --prefix apps/web run typecheck",
     "test:web": "npm --prefix apps/web run test",
     "verify:wasm": "node infra/verify-wasm.mjs",
-    "pretest:e2e": "npm run build",
     "test:e2e": "npm --prefix apps/web run test:e2e",
     "test:e2e:sandbox": "npm --prefix apps/web run test:e2e:sandbox",
     "test:e2e:live": "npm --prefix apps/web run test:e2e:live"

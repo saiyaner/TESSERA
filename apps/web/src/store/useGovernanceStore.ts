@@ -24,6 +24,7 @@ import type {
   WorkspaceRole,
 } from "../types/protocol";
 import { useAuthStore } from "./useAuthStore";
+import { registerGovernanceBridge } from "./storeBridge";
 
 export interface GovernanceState {
   scenes: SceneDto[];
@@ -1154,3 +1155,11 @@ export const useGovernanceStore = create<GovernanceState>((set, get) => ({
       .showToast("Verifikasi WORM memerlukan koneksi live ke sync-server.");
   },
 }));
+
+registerGovernanceBridge({
+  hydrateLiveWorkspace: (orgId) =>
+    useGovernanceStore.getState().hydrateLiveWorkspace(orgId),
+  hydrateSandboxWorkspace: (orgId) =>
+    useGovernanceStore.getState().hydrateSandboxWorkspace(orgId),
+  resetForLogout: () => useGovernanceStore.getState().resetForLogout(),
+});

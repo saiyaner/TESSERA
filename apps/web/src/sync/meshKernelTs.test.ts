@@ -899,7 +899,7 @@ function encodePackedForTest(data: EvaluatedMeshData): Uint8Array {
     { kind: "u32", arr: data.faceVertOffsets },
     { kind: "u32", arr: data.faceVertIndices },
   ];
-  const total = 8 + parts.reduce((sum, p) => sum + 4 + p.arr.length * 4, 0);
+  const total = 8 + 16 + 12 * 4 + parts.reduce((sum, p) => sum + p.arr.length * 4, 0);
   const out = new Uint8Array(total);
   const view = new DataView(out.buffer);
   out[0] = 0x54;
@@ -907,10 +907,17 @@ function encodePackedForTest(data: EvaluatedMeshData): Uint8Array {
   out[2] = 0x45;
   out[3] = 0x42;
   view.setUint32(4, 1, true);
-  let offset = 8;
+  // Rust `encode_mesh_buffers_packed` header: 4 scalar counts + 12 section lengths.
+  view.setUint32(8, data.vertexCount, true);
+  view.setUint32(12, data.edgeCount, true);
+  view.setUint32(16, data.faceCount, true);
+  view.setUint32(20, data.triangleCount, true);
+  let offset = 24;
   for (const part of parts) {
     view.setUint32(offset, part.arr.length, true);
     offset += 4;
+  }
+  for (const part of parts) {
     for (let i = 0; i < part.arr.length; i += 1) {
       const value = part.arr[i] ?? 0;
       if (part.kind === "f32") view.setFloat32(offset + i * 4, value, true);

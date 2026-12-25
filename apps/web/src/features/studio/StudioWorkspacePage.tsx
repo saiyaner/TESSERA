@@ -29,7 +29,7 @@ import { meshKernelClient } from "../../sync/meshKernelClient";
 import { getVertexIdsForSelection } from "../../sync/meshKernelTs";
 import { DEFAULT_PRIMITIVE_PARAMS } from "../../sync/yjsSceneBinding";
 import { CommandPalette } from "./CommandPalette";
-import { ContextualInspector } from "./ContextualInspector";
+import { ContextualInspector, isSupportedPrimitiveType } from "./ContextualInspector";
 import { FloatingToolDock } from "./FloatingToolDock";
 import { HierarchyOutliner } from "./HierarchyOutliner";
 import { useStudioShortcuts } from "./ShortcutManager";
@@ -159,6 +159,18 @@ export function StudioWorkspacePage({
     return true;
   };
 
+  const guardUnsupportedPrimitive = (
+    node: (typeof nodes)[number] | null | undefined
+  ): boolean => {
+    if (!node?.primitive || isSupportedPrimitiveType(node.primitive.type)) return false;
+    useAuthStore
+      .getState()
+      .showToast(
+        `Primitive type "${String(node.primitive.type)}" tidak didukung — operasi edit dibatalkan.`
+      );
+    return true;
+  };
+
   // Auto-exit Edit Mode if user switches to a non-editable node
   useEffect(() => {
     if (editorMode !== "edit") return;
@@ -194,7 +206,7 @@ export function StudioWorkspacePage({
       showToast("Pilih node primitive atau editable_mesh untuk masuk ke Edit Mode.");
       return;
     }
-    if (guardLockedNode(target)) return;
+    if (guardUnsupportedPrimitive(target) || guardLockedNode(target)) return;
     vp.setEditorMode("edit");
   }, [showToast, currentUser]);
 
@@ -204,7 +216,7 @@ export function StudioWorkspacePage({
       const doc = useSceneDocStore.getState();
       const target = doc.nodes.find((n) => n.id === doc.selectedNodeId);
       if (!target || (target.kind !== "primitive" && target.kind !== "editable_mesh")) return;
-      if (guardLockedNode(target)) return;
+      if (guardUnsupportedPrimitive(target) || guardLockedNode(target)) return;
       if (vp.selectedFaceIds.length === 0) {
         showToast("Pilih minimal 1 face (mode Face / 3) sebelum Extrude.");
         return;
@@ -225,7 +237,7 @@ export function StudioWorkspacePage({
       const doc = useSceneDocStore.getState();
       const target = doc.nodes.find((n) => n.id === doc.selectedNodeId);
       if (!target || (target.kind !== "primitive" && target.kind !== "editable_mesh")) return;
-      if (guardLockedNode(target)) return;
+      if (guardUnsupportedPrimitive(target) || guardLockedNode(target)) return;
       if (vp.selectedFaceIds.length === 0) {
         showToast("Pilih minimal 1 face (mode Face / 3) sebelum Inset.");
         return;
@@ -247,7 +259,7 @@ export function StudioWorkspacePage({
       const doc = useSceneDocStore.getState();
       const target = doc.nodes.find((n) => n.id === doc.selectedNodeId);
       if (!target || (target.kind !== "primitive" && target.kind !== "editable_mesh")) return;
-      if (guardLockedNode(target)) return;
+      if (guardUnsupportedPrimitive(target) || guardLockedNode(target)) return;
       if (vp.selectedEdgeIds.length === 0) {
         showToast("Pilih minimal 1 edge (mode Edge / 2) sebelum Bevel.");
         return;
@@ -267,7 +279,7 @@ export function StudioWorkspacePage({
       const doc = useSceneDocStore.getState();
       const target = doc.nodes.find((n) => n.id === doc.selectedNodeId);
       if (!target || (target.kind !== "primitive" && target.kind !== "editable_mesh")) return;
-      if (guardLockedNode(target)) return;
+      if (guardUnsupportedPrimitive(target) || guardLockedNode(target)) return;
       doc.appendMeshOp(target.id, {
         op: "subdivide",
         levels,
@@ -285,7 +297,7 @@ export function StudioWorkspacePage({
       const doc = useSceneDocStore.getState();
       const target = doc.nodes.find((n) => n.id === doc.selectedNodeId);
       if (!target || (target.kind !== "primitive" && target.kind !== "editable_mesh")) return;
-      if (guardLockedNode(target)) return;
+      if (guardUnsupportedPrimitive(target) || guardLockedNode(target)) return;
       const activeIds =
         vp.editSubMode === "vertex"
           ? vp.selectedVertexIds

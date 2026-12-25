@@ -329,7 +329,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Wait for SIGTERM/SIGINT on Unix or Ctrl+C on Windows/other platforms.
     shutdown_signal().await;
-    let _ = shutdown_tx.send(true);
+    if shutdown_tx.send(true).is_err() {
+        tracing::debug!("all background tasks already stopped before shutdown broadcast");
+    }
 
     tracing::info!("shutdown signal received, waiting for background tasks...");
 

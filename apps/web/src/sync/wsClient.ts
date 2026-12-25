@@ -621,6 +621,10 @@ export class LiveBranchWsClient {
         }
         ws.send(this.engine.buildDurableOpFrame(op));
       }
+      // Best-effort age-bounded pruning so offline stores cannot grow forever.
+      void this.engine.db.pruneStaleRecords().catch(() => {
+        // Pruning failures must never block reconnect replay.
+      });
     } catch (err) {
       if (gen !== this.generation || this.socket !== ws) return;
       this.handlers.onError?.(

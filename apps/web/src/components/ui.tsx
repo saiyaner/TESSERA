@@ -1,7 +1,9 @@
 import {
   useEffect,
   useRef,
+  useState,
   type ButtonHTMLAttributes,
+  type ChangeEvent,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -158,6 +160,77 @@ export function SectionHeader({
       </span>
       {right}
     </div>
+  );
+}
+
+/**
+ * Clearable controlled numeric input (`SA9-20`): keeps an editable string draft
+ * so users can empty the field, type negatives/decimals, and let form validation
+ * reject invalid/empty values instead of snapping to `0` on clear.
+ */
+export function NumericInput({
+  value,
+  onValueChange,
+  min,
+  max,
+  step,
+  className = "",
+  ariaLabel,
+}: {
+  value: number;
+  onValueChange: (next: number) => void;
+  min?: number;
+  max?: number;
+  step?: number;
+  className?: string;
+  ariaLabel?: string;
+}) {
+  const format = (next: number) => (Number.isFinite(next) ? String(next) : "");
+  const [draft, setDraft] = useState<string>(() => format(value));
+  const focusedRef = useRef(false);
+
+  useEffect(() => {
+    if (!focusedRef.current) {
+      setDraft(format(value));
+    }
+  }, [value]);
+
+  const handleChange = (e: ChangeEvent<HTMLInputElement>) => {
+    const raw = e.target.value;
+    setDraft(raw);
+    if (raw.trim() === "" || raw === "-" || raw === "." || raw === "-.") {
+      onValueChange(Number.NaN);
+      return;
+    }
+    const parsed = Number(raw);
+    onValueChange(Number.isFinite(parsed) ? parsed : Number.NaN);
+  };
+
+  return (
+    <input
+      type="number"
+      inputMode="decimal"
+      aria-label={ariaLabel}
+      min={min}
+      max={max}
+      step={step}
+      value={draft}
+      onFocus={() => {
+        focusedRef.current = true;
+      }}
+      onChange={handleChange}
+      onBlur={() => {
+        focusedRef.current = false;
+        const parsed = Number(draft);
+        if (draft.trim() !== "" && Number.isFinite(parsed)) {
+          setDraft(format(parsed));
+          if (parsed !== value) onValueChange(parsed);
+        } else {
+          setDraft(format(value));
+        }
+      }}
+      className={className}
+    />
   );
 }
 

@@ -69,15 +69,55 @@ fn wrap_pubsub_envelope(instance_id: Uuid, wire_bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-fn unwrap_pubsub_envelope(self_instance_id: Uuid, raw: &[u8]) -> Option<Vec<u8>> {
-    if raw.len() >= PUBSUB_ENVELOPE_HEADER_LEN && &raw[..4] == PUBSUB_ENVELOPE_MAGIC {
-        if &raw[4..20] == self_instance_id.as_bytes() {
-            return None; // drop self-originated echo
-        }
-        return Some(raw[PUBSUB_ENVELOPE_HEADER_LEN..].to_vec());
+fn unwrap_pubsub_envelope(
+    self_instance_id: Uuid,
+    raw: &[u8],
+) -> Result<Option<&[u8]>, AppError> {
+    let max_enveloped_len = MAX_FRAME_BYTES + PUBSUB_ENVELOPE_HEADER_LEN;
+    if raw.len() > max_enveloped_len {
+        return Err(AppError::PayloadTooLarge {
+            code: "ERR_PUBSUB_PAYLOAD_TOO_LARGE",
+            message: format!(
+                "Redis Pub/Sub payload {} bytes exceeds hard cap {max_enveloped_len}",
+                raw.len()
+            ),
+        });
     }
-    // Raw binary frame published by external producers (e.g. `asset-worker` Lock Reaper)
-    Some(raw.to_vec())
+    if raw.len() >= 4 && &raw[..4] == PUBSUB_ENVELOPE_MAGIC {
+        if raw.len() < PUBSUB_ENVELOPE_HEADER_LEN {
+            return Err(AppError::BadRequest {
+                code: "ERR_INVALID_PUBSUB_ENVELOPE",
+                message: format!(
+                    "truncated Redis Pub/Sub envelope: {} bytes < {PUBSUB_ENVELOPE_HEADER_LEN}",
+                    raw.len()
+                ),
+            });
+        }
+        if &raw[4..20] == self_instance_id.as_bytes() {
+            return Ok(None); // drop self-originated echo
+        }
+        let frame_bytes = &raw[PUBSUB_ENVELOPE_HEADER_LEN..];
+        if frame_bytes.len() > MAX_FRAME_BYTES {
+            return Err(AppError::PayloadTooLarge {
+                code: "ERR_PUBSUB_PAYLOAD_TOO_LARGE",
+                message: format!(
+                    "Redis Pub/Sub enveloped frame {} bytes exceeds hard cap {MAX_FRAME_BYTES}",
+                    frame_bytes.len()
+                ),
+            });
+        }
+        return Ok(Some(frame_bytes));
+    }
+    if raw.len() > MAX_FRAME_BYTES {
+        return Err(AppError::PayloadTooLarge {
+            code: "ERR_PUBSUB_PAYLOAD_TOO_LARGE",
+            message: format!(
+                "raw Redis Pub/Sub frame {} bytes exceeds hard cap {MAX_FRAME_BYTES}",
+                raw.len()
+            ),
+        });
+    }
+    Ok(Some(raw))
 }
 
 /// Result returned after executing the 11-step durable CRDT mutation pipeline.
@@ -146,8 +186,8 @@ pub async fn materialize_branch_doc_in_tx(
         None => (None, 0, None),
     };
 
-    let deltas: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-        "SELECT branch_sequence, update_payload
+    let deltas: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT branch_sequence, payload_hash, update_payload
          FROM crdt_update_log
          WHERE org_id = $1
            AND scene_id = $2
@@ -175,7 +215,15 @@ pub async fn materialize_branch_doc_in_tx(
                     .map_err(|e| AppError::Internal(format!("apply crdt snapshot: {e}")))?;
             }
         }
-        for (seq, update_bytes) in &deltas {
+        for (seq, declared_hash, update_bytes) in &deltas {
+            let computed_hash = hex::encode(Sha256::digest(update_bytes));
+            if !declared_hash.trim().eq_ignore_ascii_case(&computed_hash) {
+                return Err(AppError::Internal(format!(
+                    "crdt delta seq {seq} payload_hash mismatch (declared '{}', computed '{}')",
+                    declared_hash.trim(),
+                    computed_hash
+                )));
+            }
             let upd = Update::decode_v1(update_bytes).map_err(|e| {
                 AppError::Internal(format!("decode crdt delta seq {seq}: {e}"))
             })?;
@@ -369,6 +417,7 @@ enum RemoteFrameOutcome {
     GapDetected { expected: u64, received: u64 },
 }
 
+#[derive(Debug)]
 enum PubSubRoute {
     Forward(Vec<u8>),
     Ignored,
@@ -841,6 +890,15 @@ impl WsHub {
                 return;
             }
         };
+        if let Err(error) = frame.header.validate_js_safe_u64_fields() {
+            tracing::error!(
+                branch_id = %branch_id,
+                ?message_type,
+                error = %error,
+                "durable WS frame header exceeds JS safe integer boundary; refusing to broadcast"
+            );
+            return;
+        }
         let wire_bytes = match encode_frame(&frame) {
             Ok(bytes) => bytes,
             Err(error) => {
@@ -1027,12 +1085,10 @@ impl WsHub {
                 message: "ephemeral cursor frames must carry branch_sequence = 0".into(),
             });
         }
-        if (frame.header.flags & frame_flags::EPHEMERAL) == 0
-            || (frame.header.flags & frame_flags::RELIABLE) != 0
-        {
+        if frame.header.flags != frame_flags::EPHEMERAL {
             return Err(AppError::BadRequest {
                 code: "ERR_EXPECTED_EPHEMERAL_FRAME",
-                message: "expected EPHEMERAL flag on ephemeral path".into(),
+                message: "expected exactly EPHEMERAL flag on ephemeral path".into(),
             });
         }
         if frame.payload.len() > MAX_EPHEMERAL_CURSOR_PAYLOAD_BYTES {
@@ -1108,10 +1164,10 @@ impl WsHub {
                 message: "ephemeral path only accepts CursorMovement frames".into(),
             });
         }
-        if (frame.header.flags & frame_flags::EPHEMERAL) == 0 {
+        if frame.header.flags != frame_flags::EPHEMERAL {
             return Err(AppError::BadRequest {
                 code: "ERR_EXPECTED_EPHEMERAL_FRAME",
-                message: "expected EPHEMERAL flag on ephemeral path".into(),
+                message: "expected exactly EPHEMERAL flag on ephemeral path".into(),
             });
         }
         if frame.header.branch_sequence != 0 {
@@ -1124,6 +1180,12 @@ impl WsHub {
             return Err(AppError::PayloadTooLarge {
                 code: "ERR_EPHEMERAL_PAYLOAD_TOO_LARGE",
                 message: "ephemeral cursor payload exceeds 2 KiB cap".into(),
+            });
+        }
+        if let Err(err) = frame.header.validate_js_safe_u64_fields() {
+            return Err(AppError::BadRequest {
+                code: "ERR_INVALID_WS_FRAME",
+                message: format!("ephemeral frame u64 header field exceeds JS safe boundary: {err}"),
             });
         }
         let encoded = encode_frame(frame).map_err(|e| AppError::BadRequest {
@@ -1470,40 +1532,72 @@ impl WsHub {
         let event_payload = serde_json::to_vec(&broadcast_event)
             .map_err(|e| AppError::Internal(format!("serialize crdt broadcast: {e}")))?;
 
-        if let Ok(broadcast_frame) = WsFrame::new_reliable(
+        let broadcast_frame = WsFrame::new_reliable(
             WsMessageType::CrdtUpdate,
             message_id,
             0,
             next_seq,
             event_payload,
             false,
-        ) {
-            if let Ok(wire_bytes) = encode_frame(&broadcast_frame) {
-                room.backpressure.record_attempt();
-                let _ = room.tx.send(wire_bytes.clone());
-
-                // Fan-out via Redis Pub/Sub with retry.
-                let channel = format!("tessera:branch:{branch_id}:durable");
-                let enveloped = wrap_pubsub_envelope(self.instance_id, &wire_bytes);
-                let retry_config = RetryConfig::default();
-                let publish_result = retry_config
-                    .execute_async(|| async {
-                        let mut conn = self.redis.clone();
-                        let n = conn
-                            .publish::<_, _, i64>(&channel, &enveloped)
-                            .await
-                            .map_err(|e| format!("redis publish failed: {e}"))?;
-                        Ok::<i64, String>(n)
-                    })
-                    .await;
-                if let Err(error) = publish_result {
-                    tracing::warn!(
-                        branch_id = %branch_id,
+        );
+        match broadcast_frame {
+            Ok(frame) => {
+                if let Err(error) = frame.header.validate_js_safe_u64_fields() {
+                    tracing::error!(
+                        %branch_id,
+                        message_id,
                         branch_sequence = next_seq,
                         error = %error,
-                        "durable CRDT Redis Pub/Sub publish failed after retries"
+                        "CRDT broadcast frame header exceeds JS safe integer boundary; skipping fan-out"
                     );
+                } else {
+                    match encode_frame(&frame) {
+                        Ok(wire_bytes) => {
+                            room.backpressure.record_attempt();
+                            let _ = room.tx.send(wire_bytes.clone());
+
+                            // Fan-out via Redis Pub/Sub with retry.
+                            let channel = format!("tessera:branch:{branch_id}:durable");
+                            let enveloped = wrap_pubsub_envelope(self.instance_id, &wire_bytes);
+                            let retry_config = RetryConfig::default();
+                            let publish_result = retry_config
+                                .execute_async(|| async {
+                                    let mut conn = self.redis.clone();
+                                    let n = conn
+                                        .publish::<_, _, i64>(&channel, &enveloped)
+                                        .await
+                                        .map_err(|e| format!("redis publish failed: {e}"))?;
+                                    Ok::<i64, String>(n)
+                                })
+                                .await;
+                            if let Err(error) = publish_result {
+                                tracing::warn!(
+                                    branch_id = %branch_id,
+                                    branch_sequence = next_seq,
+                                    error = %error,
+                                    "durable CRDT Redis Pub/Sub publish failed after retries"
+                                );
+                            }
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                %branch_id,
+                                branch_sequence = next_seq,
+                                error = %error,
+                                "failed to encode CRDT broadcast frame for fan-out"
+                            );
+                        }
+                    }
                 }
+            }
+            Err(error) => {
+                tracing::error!(
+                    %branch_id,
+                    message_id,
+                    branch_sequence = next_seq,
+                    error = %error,
+                    "failed to build CRDT broadcast WS frame"
+                );
             }
         }
 
@@ -1743,10 +1837,10 @@ async fn catch_up_room_to_inner(
         if applied >= target_sequence {
             break;
         }
-        let rows: Vec<(i64, Vec<u8>)> = {
+        let rows: Vec<(i64, String, Vec<u8>)> = {
             let mut tx = begin_tenant_tx(pool, org_id, actor_id).await?;
             let rows = sqlx::query_as(
-                "SELECT branch_sequence, update_payload
+                "SELECT branch_sequence, payload_hash, update_payload
                  FROM crdt_update_log
                  WHERE org_id = $1
                    AND scene_id = $2
@@ -1779,7 +1873,7 @@ async fn catch_up_room_to_inner(
         // between `applied` and the next delta) and switch to full DB rehydration.
         let mut expected = applied.saturating_add(1);
         let mut has_gap = false;
-        for (seq, _) in &rows {
+        for (seq, _, _) in &rows {
             let seq = (*seq).max(0) as u64;
             if seq < expected {
                 continue;
@@ -1798,29 +1892,49 @@ async fn catch_up_room_to_inner(
         let mut progressed = false;
         let mut discontinuity = false;
         {
+            // Build catch-up on a private candidate `Doc` and swap it in only after every
+            // delta hash, decode, and apply succeeds (`SA3-21`: no in-place partial mutation).
             let mut state = room.doc.write().unwrap_or_else(|p| p.into_inner());
-            for (seq, update_bytes) in rows {
+            let base_state = state
+                .doc
+                .transact()
+                .encode_state_as_update_v1(&StateVector::default());
+            let candidate = doc_from_update_bytes(&base_state)?;
+            let mut next_sequence = state.applied_sequence;
+            for (seq, declared_hash, update_bytes) in rows {
                 let seq = seq.max(0) as u64;
                 if seq <= state.applied_sequence {
                     continue;
                 }
-                if seq != state.applied_sequence.saturating_add(1) {
+                if seq != next_sequence.saturating_add(1) {
                     discontinuity = true;
                     break;
+                }
+                let computed_hash = hex::encode(Sha256::digest(&update_bytes));
+                if !declared_hash.trim().eq_ignore_ascii_case(&computed_hash) {
+                    return Err(AppError::Internal(format!(
+                        "catch-up crdt delta seq {seq} payload_hash mismatch (declared '{}', computed '{}')",
+                        declared_hash.trim(),
+                        computed_hash
+                    )));
                 }
                 let upd = Update::decode_v1(&update_bytes).map_err(|e| {
                     AppError::Internal(format!("catch-up decode delta seq {seq}: {e}"))
                 })?;
                 {
-                    let mut ytxn = state.doc.transact_mut();
+                    let mut ytxn = candidate.transact_mut();
                     ytxn.apply_update(upd).map_err(|e| {
                         AppError::Internal(format!("catch-up apply delta seq {seq}: {e}"))
                     })?;
                 }
-                state.applied_sequence = seq;
+                next_sequence = seq;
+                progressed = true;
+            }
+            if !discontinuity && progressed {
+                state.doc = candidate;
+                state.applied_sequence = next_sequence;
                 state.rehydrated = true;
                 state.last_active_at = Instant::now();
-                progressed = true;
             }
         }
         if discontinuity {
@@ -2160,8 +2274,16 @@ async fn run_pubsub_supervisor(
                 message = stream.next() => {
                     match message {
                         Some(msg) => {
-                            let raw = msg.get_payload_bytes();
-                            match route_pubsub_payload(&room, branch_id, instance_id, raw) {
+                            let channel = msg.get_channel_name().to_string();
+                            let payload_bytes = msg.get_payload_bytes().len();
+                            let route = route_pubsub_payload(
+                                &room,
+                                branch_id,
+                                instance_id,
+                                msg.get_payload_bytes(),
+                                channel == ephemeral_ch,
+                            );
+                            match route {
                                 Ok(PubSubRoute::Forward(frame_bytes)) => {
                                     room.backpressure.record_attempt();
                                     let _ = room_tx.send(frame_bytes);
@@ -2184,6 +2306,8 @@ async fn run_pubsub_supervisor(
                                 Err(error) => {
                                     tracing::warn!(
                                         %branch_id,
+                                        channel = %channel,
+                                        payload_bytes,
                                         error = %error,
                                         "dropping invalid Redis Pub/Sub payload"
                                     );
@@ -2213,16 +2337,49 @@ fn route_pubsub_payload(
     expected_branch_id: Uuid,
     self_instance_id: Uuid,
     raw: &[u8],
+    is_ephemeral_channel: bool,
 ) -> Result<PubSubRoute, AppError> {
-    let Some(frame_bytes) = unwrap_pubsub_envelope(self_instance_id, raw) else {
+    let Some(frame_bytes) = unwrap_pubsub_envelope(self_instance_id, raw)? else {
         return Ok(PubSubRoute::Ignored);
     };
-    let frame = decode_frame(&frame_bytes).map_err(|e| AppError::BadRequest {
+    if frame_bytes.len() > MAX_FRAME_BYTES {
+        return Err(AppError::PayloadTooLarge {
+            code: "ERR_PUBSUB_PAYLOAD_TOO_LARGE",
+            message: format!(
+                "Redis Pub/Sub frame {} bytes exceeds hard cap {MAX_FRAME_BYTES}",
+                frame_bytes.len()
+            ),
+        });
+    }
+    let frame = decode_frame(frame_bytes).map_err(|e| AppError::BadRequest {
         code: "ERR_INVALID_WS_FRAME",
         message: format!("invalid Redis Pub/Sub WS frame: {e}"),
     })?;
+    frame.header.validate_js_safe_u64_fields().map_err(|e| {
+        AppError::BadRequest {
+            code: "ERR_INVALID_WS_FRAME",
+            message: format!("Redis Pub/Sub WS frame has unsafe JS u64 field: {e}"),
+        }
+    })?;
+    frame
+        .header
+        .validate_delivery_semantics()
+        .map_err(|e| AppError::BadRequest {
+            code: "ERR_INVALID_WS_FRAME",
+            message: format!("Redis Pub/Sub WS frame violates delivery flag semantics: {e}"),
+        })?;
+    if frame.header.message_type.is_ephemeral_only() != is_ephemeral_channel {
+        return Err(AppError::BadRequest {
+            code: "ERR_PUBSUB_CHANNEL_MISMATCH",
+            message: format!(
+                "message type {:?} is not allowed on the {} Redis Pub/Sub channel",
+                frame.header.message_type,
+                if is_ephemeral_channel { "ephemeral" } else { "durable" }
+            ),
+        });
+    }
     match handle_remote_pubsub_frame(room, expected_branch_id, &frame)? {
-        RemoteFrameOutcome::Forward => Ok(PubSubRoute::Forward(frame_bytes)),
+        RemoteFrameOutcome::Forward => Ok(PubSubRoute::Forward(frame_bytes.to_vec())),
         RemoteFrameOutcome::Ignored => Ok(PubSubRoute::Ignored),
         RemoteFrameOutcome::GapDetected { expected, received } => {
             Ok(PubSubRoute::GapDetected { expected, received })
@@ -2252,6 +2409,7 @@ fn handle_remote_pubsub_frame(
             })?;
             let WsEvent::CrdtUpdate {
                 branch_id,
+                payload_hash,
                 update_bytes,
                 ..
             } = event
@@ -2267,6 +2425,22 @@ fn handle_remote_pubsub_frame(
                     message: "remote CRDT update branch_id does not match Pub/Sub channel".into(),
                 });
             }
+            let computed_hash = hex::encode(Sha256::digest(&update_bytes));
+            if !payload_hash.trim().eq_ignore_ascii_case(&computed_hash) {
+                return Err(AppError::BadRequest {
+                    code: "ERR_PAYLOAD_HASH_MISMATCH",
+                    message: format!(
+                        "remote CRDT update payload_hash '{}' does not match SHA-256 '{computed_hash}'",
+                        payload_hash.trim()
+                    ),
+                });
+            }
+            let update = decode_yrs_update_v1_strict(&update_bytes).map_err(|e| {
+                AppError::BadRequest {
+                    code: "ERR_INVALID_YRS_UPDATE",
+                    message: format!("failed to decode remote Yrs update: {e}"),
+                }
+            })?;
 
             let mut state = room.doc.write().unwrap_or_else(|p| p.into_inner());
             let received = frame.header.branch_sequence;
@@ -2283,10 +2457,6 @@ fn handle_remote_pubsub_frame(
                 });
             }
 
-            let update = Update::decode_v1(&update_bytes).map_err(|e| AppError::BadRequest {
-                code: "ERR_INVALID_YRS_UPDATE",
-                message: format!("failed to decode remote Yrs update: {e}"),
-            })?;
             {
                 let mut ytxn = state.doc.transact_mut();
                 ytxn.apply_update(update).map_err(|e| {
@@ -2434,21 +2604,53 @@ fn send_ack(
     ack: &FrameAck,
     correlation_id: u64,
 ) -> Result<(), ()> {
-    let Ok(payload) = serde_json::to_vec(ack) else {
-        return Ok(());
+    let payload = match serde_json::to_vec(ack) {
+        Ok(payload) => payload,
+        Err(error) => {
+            tracing::warn!(
+                acked_message_id = ack.acked_message_id,
+                error = %error,
+                "failed to serialize FrameAck payload"
+            );
+            return Ok(());
+        }
     };
-    let Ok(frame) = WsFrame::new_reliable(
+    let frame = match WsFrame::new_reliable(
         WsMessageType::FrameAck,
         ack.acked_message_id,
         correlation_id,
         ack.branch_sequence,
         payload,
         false,
-    ) else {
-        return Ok(());
+    ) {
+        Ok(frame) => frame,
+        Err(error) => {
+            tracing::warn!(
+                acked_message_id = ack.acked_message_id,
+                error = %error,
+                "failed to build FrameAck WS frame"
+            );
+            return Ok(());
+        }
     };
-    let Ok(wire) = encode_frame(&frame) else {
+    if let Err(error) = frame.header.validate_js_safe_u64_fields() {
+        tracing::warn!(
+            acked_message_id = ack.acked_message_id,
+            error = %error,
+            "FrameAck WS header exceeds JS safe integer boundary"
+        );
         return Ok(());
+    }
+    let wire = match encode_frame(&frame) {
+        Ok(wire) => wire,
+        Err(error) => {
+            tracing::warn!(
+                acked_message_id = ack.acked_message_id,
+                error = %error,
+                "failed to encode FrameAck WS frame"
+            );
+            return Ok(());
+        }
     };
     direct_tx.try_send(wire).map(|_| ()).map_err(|_| ())
 }
@@ -2463,6 +2665,10 @@ fn build_direct_event_wire(
     let frame =
         WsFrame::new_reliable(message_type, message_id, 0, branch_sequence, payload, false)
             .map_err(|e| e.to_string())?;
+    frame
+        .header
+        .validate_js_safe_u64_fields()
+        .map_err(|e| e.to_string())?;
     encode_frame(&frame).map_err(|e| e.to_string())
 }
 
@@ -2592,16 +2798,24 @@ async fn handle_ws_connection(
             continue;
         };
         let msg_id = frame.header.message_id;
+        if !frame.header.has_js_safe_u64_fields() {
+            tracing::warn!(
+                %branch_id,
+                message_id = msg_id,
+                "closing WS connection: frame header u64 field exceeds JS safe integer boundary"
+            );
+            break 'conn;
+        }
 
-        let is_durable_type = matches!(
-            frame.header.message_type,
-            WsMessageType::CrdtUpdate
-                | WsMessageType::AcquireNodeLock
-                | WsMessageType::RenewNodeLock
-                | WsMessageType::ReleaseNodeLock
-                | WsMessageType::ReplayFromSequence
-        );
-        if is_durable_type && (frame.header.flags & frame_flags::RELIABLE) == 0 {
+        if let Err(error) = frame.header.validate_delivery_semantics() {
+            if frame.header.message_type == WsMessageType::CursorMovement {
+                tracing::warn!(
+                    %branch_id,
+                    error = %error,
+                    "dropping CursorMovement frame without exact EPHEMERAL flags"
+                );
+                continue;
+            }
             if send_ack(
                 &direct_tx,
                 &error_ack(msg_id, None, "ERR_INVALID_FRAME_FLAGS"),
@@ -2611,12 +2825,6 @@ async fn handle_ws_connection(
             {
                 break 'conn;
             }
-            continue;
-        }
-        if frame.header.message_type == WsMessageType::CursorMovement
-            && (frame.header.flags & frame_flags::EPHEMERAL) == 0
-        {
-            tracing::warn!(%branch_id, "dropping CursorMovement frame without EPHEMERAL flag");
             continue;
         }
 
@@ -2634,10 +2842,17 @@ async fn handle_ws_connection(
                             );
                             continue;
                         }
-                        let _ = state
+                        if let Err(error) = state
                             .ws_hub
                             .handle_ephemeral_frame(branch_id, &sanitized)
-                            .await;
+                            .await
+                        {
+                            tracing::warn!(
+                                %branch_id,
+                                error = %error,
+                                "failed to broadcast sanitized ephemeral cursor frame"
+                            );
+                        }
                     }
                     Err(error) => {
                         tracing::debug!(
@@ -3587,12 +3802,14 @@ mod tests {
         let other_id = Uuid::new_v4();
 
         // Raw garbage is rejected by decode_frame before forwarding.
-        assert!(route_pubsub_payload(&room, branch_id, self_id, b"not-a-frame").is_err());
+        assert!(
+            route_pubsub_payload(&room, branch_id, self_id, b"not-a-frame", false).is_err()
+        );
 
         // Self-originated envelope is dropped silently.
         let raw = wrap_pubsub_envelope(self_id, b"anything");
         assert!(matches!(
-            route_pubsub_payload(&room, branch_id, self_id, &raw).unwrap(),
+            route_pubsub_payload(&room, branch_id, self_id, &raw, false).unwrap(),
             PubSubRoute::Ignored
         ));
 
@@ -3600,7 +3817,7 @@ mod tests {
         let frame = crdt_update_frame(branch_id, 1, "peer-1");
         let wire = encode_frame(&frame).unwrap();
         let raw = wrap_pubsub_envelope(other_id, &wire);
-        match route_pubsub_payload(&room, branch_id, self_id, &raw).unwrap() {
+        match route_pubsub_payload(&room, branch_id, self_id, &raw, false).unwrap() {
             PubSubRoute::Forward(forwarded) => assert_eq!(forwarded, wire),
             _ => panic!("expected contiguous legal frame to be forwarded"),
         }
@@ -3609,7 +3826,7 @@ mod tests {
         // Duplicate sequence is ignored.
         let dup_raw = wrap_pubsub_envelope(other_id, &wire);
         assert!(matches!(
-            route_pubsub_payload(&room, branch_id, self_id, &dup_raw).unwrap(),
+            route_pubsub_payload(&room, branch_id, self_id, &dup_raw, false).unwrap(),
             PubSubRoute::Ignored
         ));
 
@@ -3618,7 +3835,7 @@ mod tests {
         let gap_wire = encode_frame(&gap_frame).unwrap();
         let gap_raw = wrap_pubsub_envelope(other_id, &gap_wire);
         assert!(matches!(
-            route_pubsub_payload(&room, branch_id, self_id, &gap_raw).unwrap(),
+            route_pubsub_payload(&room, branch_id, self_id, &gap_raw, false).unwrap(),
             PubSubRoute::GapDetected {
                 expected: 2,
                 received: 3,
@@ -3626,6 +3843,75 @@ mod tests {
         ));
         assert_eq!(room.applied_sequence(), 1);
         assert!(!room.is_rehydrated());
+
+        // Oversized envelopes are rejected before decoding/copying.
+        let oversized = vec![0u8; MAX_FRAME_BYTES + PUBSUB_ENVELOPE_HEADER_LEN + 1];
+        let err = route_pubsub_payload(&room, branch_id, self_id, &oversized, false)
+            .unwrap_err();
+        assert_eq!(err.code(), "ERR_PUBSUB_PAYLOAD_TOO_LARGE");
+
+        // Truncated envelopes are rejected instead of treated as raw frames.
+        let truncated_env = b"TENVshort".to_vec();
+        let err =
+            route_pubsub_payload(&room, branch_id, self_id, &truncated_env, false).unwrap_err();
+        assert_eq!(err.code(), "ERR_INVALID_PUBSUB_ENVELOPE");
+
+        // Durable frame on the ephemeral channel and ephemeral frame on durable channel
+        // are both rejected.
+        let err = route_pubsub_payload(&room, branch_id, self_id, &raw, true).unwrap_err();
+        assert_eq!(err.code(), "ERR_PUBSUB_CHANNEL_MISMATCH");
+
+        let cursor_event = WsEvent::CursorMovement {
+            branch_id,
+            user_id: Uuid::new_v4(),
+            session_id: Uuid::new_v4(),
+            position: Vec3 {
+                x: 1.0,
+                y: 2.0,
+                z: 3.0,
+            },
+            target: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+        };
+        let cursor_frame = WsFrame::new_ephemeral(
+            WsMessageType::CursorMovement,
+            1,
+            0,
+            serde_json::to_vec(&cursor_event).unwrap(),
+        )
+        .unwrap();
+        let cursor_wire = encode_frame(&cursor_frame).unwrap();
+        let cursor_env = wrap_pubsub_envelope(other_id, &cursor_wire);
+        match route_pubsub_payload(&room, branch_id, self_id, &cursor_env, true).unwrap() {
+            PubSubRoute::Forward(forwarded) => assert_eq!(forwarded, cursor_wire),
+            _ => panic!("expected ephemeral cursor frame to be forwarded on ephemeral channel"),
+        }
+        let err = route_pubsub_payload(&room, branch_id, self_id, &cursor_env, false)
+            .unwrap_err();
+        assert_eq!(err.code(), "ERR_PUBSUB_CHANNEL_MISMATCH");
+
+        // Durable-delivery message type marked EPHEMERAL violates flag semantics.
+        let ephemeral_crdt = WsFrame {
+            header: shared_protocol::ws::WsFrameHeader {
+                magic: shared_protocol::ws::PROTOCOL_MAGIC,
+                protocol_version: shared_protocol::ws::PROTOCOL_VERSION,
+                flags: frame_flags::EPHEMERAL,
+                message_type: WsMessageType::CrdtUpdate,
+                payload_len: frame.payload.len() as u32,
+                message_id: 2,
+                correlation_id: 0,
+                branch_sequence: 1,
+            },
+            payload: frame.payload.clone(),
+        };
+        let bad_wire = encode_frame(&ephemeral_crdt).unwrap();
+        let bad_env = wrap_pubsub_envelope(other_id, &bad_wire);
+        let err =
+            route_pubsub_payload(&room, branch_id, self_id, &bad_env, true).unwrap_err();
+        assert_eq!(err.code(), "ERR_INVALID_WS_FRAME");
     }
 
     #[test]

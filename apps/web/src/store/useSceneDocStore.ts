@@ -35,6 +35,7 @@ import {
 import type { NodeLockProof } from "../types/protocol";
 import { useAuthStore } from "./useAuthStore";
 import { useGovernanceStore } from "./useGovernanceStore";
+import { registerSceneBridge } from "./storeBridge";
 
 export type SceneNodeLock = NodeLockBadge & {
   pending?: boolean;
@@ -1446,6 +1447,13 @@ export const useSceneDocStore = create<SceneDocState>((set, get) => ({
       });
   },
 }));
+
+registerSceneBridge({
+  disconnectLiveBranchWs: () => useSceneDocStore.getState().disconnectLiveBranchWs(),
+  resetTenantSceneState: () => useSceneDocStore.getState().resetTenantSceneState(),
+  resetForLogout: () => useSceneDocStore.getState().resetForLogout(),
+  hydrateSandboxScene: () => useSceneDocStore.getState().hydrateSandboxScene(),
+});
 
 // Keep initial environment reference typed & exported
 storeReady = true;
