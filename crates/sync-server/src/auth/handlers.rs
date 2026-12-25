@@ -108,7 +108,9 @@ pub async fn register_handler(
     let workspace_id = Uuid::new_v4();
     let scene_id = Uuid::new_v4();
     let base_slug = slugify(org_name);
-    let org_slug = format!("{}-{}", base_slug, &org_id.to_string()[..6]);
+    let org_id_str = org_id.to_string();
+    let org_id_suffix = org_id_str.get(..6).unwrap_or(org_id_str.as_str());
+    let org_slug = format!("{base_slug}-{org_id_suffix}");
 
     let mut tx = db::begin_tenant_tx(&state.db, org_id, user_id).await?;
 

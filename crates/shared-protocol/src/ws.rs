@@ -514,9 +514,24 @@ pub fn decode_frame(bytes: &[u8]) -> Result<WsFrame, ProtocolError> {
     let message_type = WsMessageType::try_from(raw_type)?;
 
     let payload_len = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
-    let message_id = u64::from_be_bytes(bytes[10..18].try_into().expect("8 bytes"));
-    let correlation_id = u64::from_be_bytes(bytes[18..26].try_into().expect("8 bytes"));
-    let branch_sequence = u64::from_be_bytes(bytes[26..34].try_into().expect("8 bytes"));
+    let message_id = u64::from_be_bytes(bytes[10..18].try_into().map_err(|_| {
+        ProtocolError::FrameTooShort {
+            expected: FRAME_HEADER_BYTES,
+            actual: bytes.len(),
+        }
+    })?);
+    let correlation_id = u64::from_be_bytes(bytes[18..26].try_into().map_err(|_| {
+        ProtocolError::FrameTooShort {
+            expected: FRAME_HEADER_BYTES,
+            actual: bytes.len(),
+        }
+    })?);
+    let branch_sequence = u64::from_be_bytes(bytes[26..34].try_into().map_err(|_| {
+        ProtocolError::FrameTooShort {
+            expected: FRAME_HEADER_BYTES,
+            actual: bytes.len(),
+        }
+    })?);
 
     let actual_payload = &bytes[FRAME_HEADER_BYTES..];
     if actual_payload.len() != payload_len as usize {

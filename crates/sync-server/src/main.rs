@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use std::time::Duration;
 use sync_server::auth::{is_production_env, AuthService};
 use sync_server::collab::ws_hub::WsHub;
@@ -5,20 +7,18 @@ use sync_server::db::build_app_pool;
 use sync_server::s3::S3Client;
 use sync_server::telemetry::init_json_tracing;
 use sync_server::uploads::clean_expired_upload_sessions_once;
-use sync_server::{build_router, AppState};
+use sync_server::{build_cors_layer, build_router, AppState};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
 /// Cross-platform shutdown signal: SIGTERM or SIGINT on Unix, Ctrl+C elsewhere.
-async fn shutdown_signal() {
+async fn shutdown_signal() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
 
-        let mut sigterm =
-            signal(SignalKind::terminate()).expect("failed to listen for SIGTERM");
-        let mut sigint =
-            signal(SignalKind::interrupt()).expect("failed to listen for SIGINT");
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
         tokio::select! {
             _ = sigterm.recv() => info!("received SIGTERM"),
             _ = sigint.recv() => info!("received SIGINT"),
@@ -27,19 +27,21 @@ async fn shutdown_signal() {
 
     #[cfg(not(unix))]
     {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => info!("received Ctrl+C"),
-            Err(err) => tracing::error!(error = %err, "failed to listen for Ctrl+C"),
-        }
+        tokio::signal::ctrl_c().await?;
+        info!("received Ctrl+C");
     }
+
+    Ok(())
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_json_tracing();
 
+    let _ = build_cors_layer()
+        .map_err(|message| format!("invalid CORS configuration: {message}"))?;
     let app_db_url = std::env::var("APP_DATABASE_URL")
-        .expect("APP_DATABASE_URL (non-superuser tessera_app_role) must be set");
+        .map_err(|_| "APP_DATABASE_URL (non-superuser tessera_app_role) must be set".to_string())?;
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
     let bind_addr =
@@ -120,7 +122,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     let server = axum::serve(listener, app).with_graceful_shutdown(async move {
-        shutdown_signal().await;
+        if let Err(err) = shutdown_signal().await {
+            tracing::error!(error = %err, "failed to listen for shutdown signal");
+        }
         let _ = shutdown_tx.send(true);
         info!("draining WebSocket connections...");
         ws_hub_clone.shutdown().await;

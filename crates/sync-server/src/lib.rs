@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 //! TESSERA v3.1 Modular Monolith Backend (`sync-server`).
 
 use axum::body::Body;
@@ -23,19 +25,33 @@ use crate::auth::is_production_env;
 // =============================================================================
 
 /// OWASP-recommended security headers applied to every API response.
-const SECURITY_HEADERS: [(&str, &str); 5] = [
+const SECURITY_HEADERS: [(HeaderName, HeaderValue); 5] = [
     // Prevent clickjacking — never allow iframe embedding
-    ("X-Frame-Options", "DENY"),
+    (
+        HeaderName::from_static("x-frame-options"),
+        HeaderValue::from_static("DENY"),
+    ),
     // Prevent MIME-type sniffing
-    ("X-Content-Type-Options", "nosniff"),
+    (
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    ),
     // Legacy XSS filter disabled (redundant with CSP)
-    ("X-XSS-Protection", "0"),
+    (
+        HeaderName::from_static("x-xss-protection"),
+        HeaderValue::from_static("0"),
+    ),
     // Strict HTTP referrer policy — never leak tokens/paths to third parties
-    ("Referrer-Policy", "no-referrer"),
+    (
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    ),
     // Content-Security-Policy: minimal — only frame-ancestors restriction
     (
-        "Content-Security-Policy",
-        "default-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+        ),
     ),
 ];
 
@@ -81,12 +97,7 @@ async fn security_headers_middleware(
 
     let mut response = next.run(req).await;
     for (name, value) in &SECURITY_HEADERS {
-        response
-            .headers_mut()
-            .insert(
-                HeaderName::from_static(name),
-                HeaderValue::from_static(value),
-            );
+        response.headers_mut().insert(name.clone(), value.clone());
     }
     if emit_hsts {
         response.headers_mut().insert(
@@ -241,11 +252,13 @@ fn parse_cors_origins(is_prod: bool, raw: Option<&str>) -> Result<Vec<HeaderValu
 /// (comma-separated, defaulting to `http://localhost:5173,http://127.0.0.1:5173`
 /// in non-production) with `allow_credentials(true)` for rotating HttpOnly
 /// refresh cookies. Fails fast on misconfiguration (`AUDIT-P2-11`).
-pub fn build_cors_layer() -> CorsLayer {
+pub fn build_cors_layer() -> Result<CorsLayer, String> {
     let raw = std::env::var("CORS_ALLOWED_ORIGINS").ok();
-    let origins = parse_cors_origins(is_production_env(), raw.as_deref())
-        .unwrap_or_else(|message| panic!("invalid CORS configuration: {message}"));
+    let origins = parse_cors_origins(is_production_env(), raw.as_deref())?;
+    Ok(cors_layer_from_origins(origins))
+}
 
+fn cors_layer_from_origins(origins: Vec<HeaderValue>) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(origins)
         .allow_methods([
@@ -269,6 +282,16 @@ pub fn build_cors_layer() -> CorsLayer {
 /// Builds the full Axum HTTP + WebSocket router for `sync-server` with W3C `traceparent`
 /// OpenTelemetry propagation middleware and allowlist CORS.
 pub fn build_router(state: AppState) -> Router {
+    let cors_layer = match build_cors_layer() {
+        Ok(layer) => layer,
+        Err(message) => {
+            tracing::error!(
+                error = %message,
+                "invalid CORS configuration; denying all cross-origin requests"
+            );
+            CorsLayer::new()
+        }
+    };
     Router::new()
         .route("/healthz", get(healthz))
         // Auth, Registration, MFA, Refresh Rotation, & One-Time WS Tickets
@@ -433,7 +456,7 @@ pub fn build_router(state: AppState) -> Router {
         .layer(middleware::from_fn(request_timeout_middleware))
         .layer(middleware::from_fn(security_headers_middleware))
         .layer(middleware::from_fn(telemetry::traceparent_middleware))
-        .layer(build_cors_layer())
+        .layer(cors_layer)
         .with_state(state)
 }
 

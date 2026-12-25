@@ -137,17 +137,25 @@ pub fn compute_merkle_root_hex(leaves: &[String]) -> String {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             let mut hasher = Sha256::new();
-            hasher.update(&pair[0]);
-            if pair.len() == 2 {
-                hasher.update(&pair[1]);
-            } else {
-                hasher.update(&pair[0]);
+            match pair {
+                [first, second, ..] => {
+                    hasher.update(first);
+                    hasher.update(second);
+                }
+                [first] => {
+                    hasher.update(first);
+                    hasher.update(first);
+                }
+                [] => continue,
             }
             next.push(hasher.finalize().to_vec());
         }
         level = next;
     }
-    hex::encode(&level[0])
+    match level.first() {
+        Some(root) => hex::encode(root),
+        None => "0".repeat(64),
+    }
 }
 
 /// Canonical domain-separated WORM checkpoint signing payload (`SA5-18`).
@@ -776,13 +784,16 @@ async fn checkpoint_org_once(
     .fetch_all(&mut *read_tx)
     .await?;
 
-    if events.is_empty() {
+    let Some(first) = events.first() else {
         read_tx.commit().await?;
         return Ok(None);
-    }
-
-    let start_seq = events.first().unwrap().0;
-    let end_seq = events.last().unwrap().0;
+    };
+    let Some(last) = events.last() else {
+        read_tx.commit().await?;
+        return Ok(None);
+    };
+    let start_seq = first.0;
+    let end_seq = last.0;
     let event_count = events.len() as i32;
     let leaf_hashes: Vec<String> = events.iter().map(|(_, h)| h.trim().to_string()).collect();
     let merkle_root = compute_merkle_root_hex(&leaf_hashes);
@@ -990,5 +1001,21 @@ mod tests {
         .unwrap();
         assert!(signing_key.verify(payload_a.as_bytes(), &signature).is_ok());
         assert!(signing_key.verify(root.as_bytes(), &signature).is_err());
+    }
+
+    #[test]
+    fn merkle_root_handles_empty_single_and_odd_leaf_counts() {
+        assert_eq!(compute_merkle_root_hex(&[]), "0".repeat(64));
+
+        let one = ["a".repeat(64)];
+        assert_eq!(compute_merkle_root_hex(&one).len(), 64);
+
+        let two = ["a".repeat(64), "b".repeat(64)];
+        let three = ["a".repeat(64), "b".repeat(64), "c".repeat(64)];
+        let root_two = compute_merkle_root_hex(&two);
+        let root_three = compute_merkle_root_hex(&three);
+        assert_eq!(root_two.len(), 64);
+        assert_eq!(root_three.len(), 64);
+        assert_ne!(root_three, root_two);
     }
 }

@@ -1616,17 +1616,25 @@ pub fn compute_merkle_root_hex(leaves: &[String]) -> String {
         let mut next = Vec::with_capacity(level.len().div_ceil(2));
         for pair in level.chunks(2) {
             let mut hasher = Sha256::new();
-            hasher.update(&pair[0]);
-            if pair.len() == 2 {
-                hasher.update(&pair[1]);
-            } else {
-                hasher.update(&pair[0]);
+            match pair {
+                [first, second, ..] => {
+                    hasher.update(first);
+                    hasher.update(second);
+                }
+                [only] => {
+                    hasher.update(only);
+                    hasher.update(only);
+                }
+                [] => continue,
             }
             next.push(hasher.finalize().to_vec());
         }
         level = next;
     }
-    hex::encode(&level[0])
+    level
+        .first()
+        .map(hex::encode)
+        .unwrap_or_else(|| "0".repeat(64))
 }
 
 /// `POST /api/v1/orgs/{org_id}/audit-logs/verify` — tenant-scoped integrity & Merkle WORM verifier.

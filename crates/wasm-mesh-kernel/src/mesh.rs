@@ -254,11 +254,22 @@ fn push_face_checked(
 }
 
 fn dsu_find(parent: &mut [usize], mut x: usize) -> usize {
-    while parent[x] != x {
-        parent[x] = parent[parent[x]];
-        x = parent[x];
+    loop {
+        let Some(&px) = parent.get(x) else {
+            return x;
+        };
+        if px == x {
+            return x;
+        }
+        let Some(&ppx) = parent.get(px) else {
+            return x;
+        };
+        let Some(slot) = parent.get_mut(x) else {
+            return x;
+        };
+        *slot = ppx;
+        x = ppx;
     }
-    x
 }
 
 fn get_or_create_slide(
@@ -272,7 +283,17 @@ fn get_or_create_slide(
     if let Some(&idx) = slides.get(&key) {
         return Ok(idx);
     }
-    let p = lerp3(vertices[v as usize], vertices[neighbor as usize], off);
+    let Some(&pv) = vertices.get(v as usize) else {
+        return Err(MeshKernelError::InvalidOp {
+            detail: format!("bevel slide vertex id {v} out of bounds"),
+        });
+    };
+    let Some(&pn) = vertices.get(neighbor as usize) else {
+        return Err(MeshKernelError::InvalidOp {
+            detail: format!("bevel slide neighbor vertex id {neighbor} out of bounds"),
+        });
+    };
+    let p = lerp3(pv, pn, off);
     let idx = push_vertex_checked(vertices, p)?;
     slides.insert(key, idx);
     Ok(idx)
@@ -474,10 +495,19 @@ impl EditableMesh {
             }
             for iy in 0..nv {
                 for ix in 0..nu {
-                    let a = grid[iy as usize][ix as usize];
-                    let b = grid[iy as usize][(ix + 1) as usize];
-                    let c = grid[(iy + 1) as usize][(ix + 1) as usize];
-                    let d = grid[(iy + 1) as usize][ix as usize];
+                    let (Some(row_a), Some(row_b)) =
+                        (grid.get(iy as usize), grid.get((iy + 1) as usize))
+                    else {
+                        continue;
+                    };
+                    let (Some(&a), Some(&b), Some(&c), Some(&d)) = (
+                        row_a.get(ix as usize),
+                        row_a.get((ix + 1) as usize),
+                        row_b.get((ix + 1) as usize),
+                        row_b.get(ix as usize),
+                    ) else {
+                        continue;
+                    };
                     faces.push(vec![a, b, c, d]);
                 }
             }
@@ -626,26 +656,44 @@ impl EditableMesh {
         if let Some(first_ring) = rings.first() {
             for ix in 0..width_segs {
                 let next = (ix + 1) % width_segs;
-                faces.push(vec![top_pole, first_ring[next as usize], first_ring[ix as usize]]);
+                let (Some(&a), Some(&b)) = (first_ring.get(next as usize), first_ring.get(ix as usize)) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: "sphere ring index out of bounds".into(),
+                    });
+                };
+                faces.push(vec![top_pole, a, b]);
             }
         }
         for r in 0..rings.len().saturating_sub(1) {
-            let r0 = &rings[r];
-            let r1 = &rings[r + 1];
+            let (Some(r0), Some(r1)) = (rings.get(r), rings.get(r + 1)) else {
+                return Err(MeshKernelError::InvalidOp {
+                    detail: "sphere ring adjacency out of bounds".into(),
+                });
+            };
             for ix in 0..width_segs {
                 let next = (ix + 1) % width_segs;
-                faces.push(vec![
-                    r0[ix as usize],
-                    r0[next as usize],
-                    r1[next as usize],
-                    r1[ix as usize],
-                ]);
+                let (Some(&a), Some(&b), Some(&c), Some(&d)) = (
+                    r0.get(ix as usize),
+                    r0.get(next as usize),
+                    r1.get(next as usize),
+                    r1.get(ix as usize),
+                ) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: "sphere ring index out of bounds".into(),
+                    });
+                };
+                faces.push(vec![a, b, c, d]);
             }
         }
         if let Some(last_ring) = rings.last() {
             for ix in 0..width_segs {
                 let next = (ix + 1) % width_segs;
-                faces.push(vec![bot_pole, last_ring[ix as usize], last_ring[next as usize]]);
+                let (Some(&a), Some(&b)) = (last_ring.get(ix as usize), last_ring.get(next as usize)) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: "sphere ring index out of bounds".into(),
+                    });
+                };
+                faces.push(vec![bot_pole, a, b]);
             }
         }
 
@@ -747,26 +795,44 @@ impl EditableMesh {
         if let Some(first_ring) = rings.first() {
             for j in 0..radial_segs {
                 let nj = (j + 1) % radial_segs;
-                faces.push(vec![top_pole, first_ring[nj as usize], first_ring[j as usize]]);
+                let (Some(&a), Some(&b)) = (first_ring.get(nj as usize), first_ring.get(j as usize)) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: "capsule ring index out of bounds".into(),
+                    });
+                };
+                faces.push(vec![top_pole, a, b]);
             }
         }
         for r in 0..rings.len().saturating_sub(1) {
-            let r0 = &rings[r];
-            let r1 = &rings[r + 1];
+            let (Some(r0), Some(r1)) = (rings.get(r), rings.get(r + 1)) else {
+                return Err(MeshKernelError::InvalidOp {
+                    detail: "capsule ring adjacency out of bounds".into(),
+                });
+            };
             for j in 0..radial_segs {
                 let nj = (j + 1) % radial_segs;
-                faces.push(vec![
-                    r0[j as usize],
-                    r0[nj as usize],
-                    r1[nj as usize],
-                    r1[j as usize],
-                ]);
+                let (Some(&a), Some(&b), Some(&c), Some(&d)) = (
+                    r0.get(j as usize),
+                    r0.get(nj as usize),
+                    r1.get(nj as usize),
+                    r1.get(j as usize),
+                ) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: "capsule ring index out of bounds".into(),
+                    });
+                };
+                faces.push(vec![a, b, c, d]);
             }
         }
         if let Some(last_ring) = rings.last() {
             for j in 0..radial_segs {
                 let nj = (j + 1) % radial_segs;
-                faces.push(vec![bot_pole, last_ring[j as usize], last_ring[nj as usize]]);
+                let (Some(&a), Some(&b)) = (last_ring.get(j as usize), last_ring.get(nj as usize)) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: "capsule ring index out of bounds".into(),
+                    });
+                };
+                faces.push(vec![bot_pole, a, b]);
             }
         }
 
@@ -783,8 +849,9 @@ impl EditableMesh {
                 continue;
             }
             for i in 0..k {
-                let a = face[i];
-                let b = face[(i + 1) % k];
+                let (Some(&a), Some(&b)) = (face.get(i), face.get((i + 1) % k)) else {
+                    continue;
+                };
                 if a != b && a < vertex_count && b < vertex_count {
                     set.insert(canon_key(a, b));
                 }
@@ -801,10 +868,13 @@ impl EditableMesh {
         let mut n = [0.0_f64; 3];
         let k = face.len();
         for i in 0..k {
-            let Some(&curr) = self.vertices.get(face[i] as usize) else {
+            let (Some(&vi), Some(&vj)) = (face.get(i), face.get((i + 1) % k)) else {
                 return [0.0, 1.0, 0.0];
             };
-            let Some(&next) = self.vertices.get(face[(i + 1) % k] as usize) else {
+            let Some(&curr) = self.vertices.get(vi as usize) else {
+                return [0.0, 1.0, 0.0];
+            };
+            let Some(&next) = self.vertices.get(vj as usize) else {
                 return [0.0, 1.0, 0.0];
             };
             n[0] += (curr[1] - next[1]) * (curr[2] + next[2]);
@@ -873,12 +943,15 @@ impl EditableMesh {
         let mut corner_ids: HashMap<u64, usize> = HashMap::new();
         let mut corner_vertex: Vec<u32> = Vec::new();
         for &fi in &selected {
-            let f = &self.faces[fi];
+            let Some(f) = self.faces.get(fi) else {
+                continue;
+            };
             avg_n = add3(avg_n, self.face_normal(f));
             let k = f.len();
             for i in 0..k {
-                let a = f[i];
-                let b = f[(i + 1) % k];
+                let (Some(&a), Some(&b)) = (f.get(i), f.get((i + 1) % k)) else {
+                    continue;
+                };
                 directed.insert(pack_pair(a, b));
                 corner_ids.entry(pack_pair(fi as u32, a)).or_insert_with(|| {
                     let id = corner_vertex.len();
@@ -895,24 +968,30 @@ impl EditableMesh {
         let mut parent: Vec<usize> = (0..corner_vertex.len()).collect();
         let mut edge_first_face: HashMap<u64, usize> = HashMap::new();
         for &fi in &selected {
-            let f = &self.faces[fi];
+            let Some(f) = self.faces.get(fi) else {
+                continue;
+            };
             let k = f.len();
             for i in 0..k {
-                let a = f[i];
-                let b = f[(i + 1) % k];
+                let (Some(&a), Some(&b)) = (f.get(i), f.get((i + 1) % k)) else {
+                    continue;
+                };
                 let edge = canon_key(a, b);
                 if let Some(&first_fi) = edge_first_face.get(&edge) {
                     if first_fi != fi {
                         for v in [a, b] {
-                            let ca = corner_ids[&pack_pair(first_fi as u32, v)];
-                            let cb = corner_ids[&pack_pair(fi as u32, v)];
+                            let (Some(&ca), Some(&cb)) = (
+                                corner_ids.get(&pack_pair(first_fi as u32, v)),
+                                corner_ids.get(&pack_pair(fi as u32, v)),
+                            ) else {
+                                continue;
+                            };
                             let ra = dsu_find(&mut parent, ca);
                             let rb = dsu_find(&mut parent, cb);
                             if ra != rb {
-                                if ra < rb {
-                                    parent[rb] = ra;
-                                } else {
-                                    parent[ra] = rb;
+                                let (old_root, new_root) = if ra < rb { (rb, ra) } else { (ra, rb) };
+                                if let Some(slot) = parent.get_mut(old_root) {
+                                    *slot = new_root;
                                 }
                             }
                         }
@@ -925,11 +1004,14 @@ impl EditableMesh {
 
         let mut boundary_edges: Vec<(u32, u32, usize)> = Vec::new();
         for &fi in &selected {
-            let f = &self.faces[fi];
+            let Some(f) = self.faces.get(fi) else {
+                continue;
+            };
             let k = f.len();
             for i in 0..k {
-                let a = f[i];
-                let b = f[(i + 1) % k];
+                let (Some(&a), Some(&b)) = (f.get(i), f.get((i + 1) % k)) else {
+                    continue;
+                };
                 if !directed.contains(&pack_pair(b, a)) {
                     boundary_edges.push((a, b, fi));
                 }
@@ -954,9 +1036,14 @@ impl EditableMesh {
 
         let mut root_to_new: HashMap<usize, u32> = HashMap::new();
         for (&v, roots) in &vertex_roots {
+            let Some(&base) = self.vertices.get(v as usize) else {
+                return Err(MeshKernelError::InvalidOp {
+                    detail: format!("extrude vertex id {v} out of bounds"),
+                });
+            };
             for &root in roots {
                 let new_idx = self.vertices.len() as u32;
-                let p = add3(self.vertices[v as usize], offset_vec);
+                let p = add3(base, offset_vec);
                 self.vertices.push(p);
                 root_to_new.insert(root, new_idx);
             }
@@ -965,21 +1052,39 @@ impl EditableMesh {
         let mut corner_new: Vec<u32> = vec![0; corner_vertex.len()];
         for (id, slot) in corner_new.iter_mut().enumerate() {
             let root = dsu_find(&mut parent, id);
-            *slot = root_to_new[&root];
+            let Some(&new_idx) = root_to_new.get(&root) else {
+                return Err(MeshKernelError::InvalidOp {
+                    detail: format!("extrude corner root {root} has no mapped vertex"),
+                });
+            };
+            *slot = new_idx;
         }
 
         for &fi in &selected {
-            let f = &mut self.faces[fi];
+            let Some(f) = self.faces.get_mut(fi) else {
+                continue;
+            };
             for vi in f.iter_mut() {
-                if let Some(&id) = corner_ids.get(&pack_pair(fi as u32, *vi)) {
-                    *vi = corner_new[id];
-                }
+                let Some(&id) = corner_ids.get(&pack_pair(fi as u32, *vi)) else {
+                    continue;
+                };
+                let Some(&new_idx) = corner_new.get(id) else {
+                    continue;
+                };
+                *vi = new_idx;
             }
         }
 
         for (a, b, fi) in boundary_edges {
-            let ma = corner_new[corner_ids[&pack_pair(fi as u32, a)]];
-            let mb = corner_new[corner_ids[&pack_pair(fi as u32, b)]];
+            let (Some(&ca), Some(&cb)) = (
+                corner_ids.get(&pack_pair(fi as u32, a)),
+                corner_ids.get(&pack_pair(fi as u32, b)),
+            ) else {
+                continue;
+            };
+            let (Some(&ma), Some(&mb)) = (corner_new.get(ca), corner_new.get(cb)) else {
+                continue;
+            };
             self.faces.push(vec![a, b, mb, ma]);
         }
         Ok(())
@@ -1009,7 +1114,10 @@ impl EditableMesh {
         let mut add_verts = 0usize;
         let mut add_faces = 0usize;
         for &fi in &selected {
-            let k = self.faces[fi].len();
+            let Some(face) = self.faces.get(fi) else {
+                continue;
+            };
+            let k = face.len();
             if k >= 3 {
                 add_verts = add_verts.checked_add(k).ok_or_else(|| {
                     MeshKernelError::BudgetExceeded {
@@ -1031,7 +1139,9 @@ impl EditableMesh {
         )?;
 
         for fi in selected {
-            let orig_face = self.faces[fi].clone();
+            let Some(orig_face) = self.faces.get(fi).cloned() else {
+                continue;
+            };
             let k = orig_face.len();
             if k < 3 {
                 continue;
@@ -1042,7 +1152,12 @@ impl EditableMesh {
 
             let mut inner_verts = Vec::with_capacity(k);
             for &vi in &orig_face {
-                let p = add3(lerp3(self.vertices[vi as usize], center, amt), depth_vec);
+                let Some(&base) = self.vertices.get(vi as usize) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: format!("inset vertex id {vi} out of bounds"),
+                    });
+                };
+                let p = add3(lerp3(base, center, amt), depth_vec);
                 let new_idx = self.vertices.len() as u32;
                 self.vertices.push(p);
                 inner_verts.push(new_idx);
@@ -1050,14 +1165,19 @@ impl EditableMesh {
 
             for i in 0..k {
                 let next = (i + 1) % k;
-                self.faces.push(vec![
-                    orig_face[i],
-                    orig_face[next],
-                    inner_verts[next],
-                    inner_verts[i],
-                ]);
+                let (Some(&a), Some(&b), Some(&c), Some(&d)) = (
+                    orig_face.get(i),
+                    orig_face.get(next),
+                    inner_verts.get(next),
+                    inner_verts.get(i),
+                ) else {
+                    continue;
+                };
+                self.faces.push(vec![a, b, c, d]);
             }
-            self.faces[fi] = inner_verts;
+            if let Some(slot) = self.faces.get_mut(fi) {
+                *slot = inner_verts;
+            }
         }
         Ok(())
     }
@@ -1092,8 +1212,9 @@ impl EditableMesh {
         for (fi, face) in self.faces.iter().enumerate() {
             let k = face.len();
             for i in 0..k {
-                let a = face[i];
-                let b = face[(i + 1) % k];
+                let (Some(&a), Some(&b)) = (face.get(i), face.get((i + 1) % k)) else {
+                    continue;
+                };
                 directed_to_face.insert(pack_pair(a, b), fi);
                 if touched_verts.contains(&a) {
                     vert_faces.entry(a).or_default().push(fi);
@@ -1111,12 +1232,18 @@ impl EditableMesh {
                 continue;
             }
             for i in 0..k {
-                let v = face[i];
+                let Some(&v) = face.get(i) else {
+                    continue;
+                };
                 if !touched_verts.contains(&v) {
                     continue;
                 }
-                let prev = face[(i + k - 1) % k];
-                let next = face[(i + 1) % k];
+                let Some(&prev) = face.get((i + k - 1) % k) else {
+                    continue;
+                };
+                let Some(&next) = face.get((i + 1) % k) else {
+                    continue;
+                };
                 let prev_sel = selected_edges.contains(&canon_key(prev, v));
                 let next_sel = selected_edges.contains(&canon_key(v, next));
                 if !prev_sel && prev != v {
@@ -1151,21 +1278,33 @@ impl EditableMesh {
             let k = face.len();
             let mut next_ring: Vec<u32> = Vec::with_capacity(k + 2);
             for i in 0..k {
-                let v = face[i];
+                let Some(&v) = face.get(i) else {
+                    continue;
+                };
                 if !touched_verts.contains(&v) {
                     next_ring.push(v);
                     continue;
                 }
-                let prev = face[(i + k - 1) % k];
-                let next = face[(i + 1) % k];
+                let Some(&prev) = face.get((i + k - 1) % k) else {
+                    continue;
+                };
+                let Some(&next) = face.get((i + 1) % k) else {
+                    continue;
+                };
                 let prev_sel = selected_edges.contains(&canon_key(prev, v));
                 let next_sel = selected_edges.contains(&canon_key(v, next));
                 let corner_key = pack_pair(fi as u32, v);
 
                 let (seq_first, seq_second) = if prev_sel && next_sel {
-                    let pv = self.vertices[v as usize];
-                    let p_prev = self.vertices[prev as usize];
-                    let p_next = self.vertices[next as usize];
+                    let (Some(&pv), Some(&p_prev), Some(&p_next)) = (
+                        self.vertices.get(v as usize),
+                        self.vertices.get(prev as usize),
+                        self.vertices.get(next as usize),
+                    ) else {
+                        return Err(MeshKernelError::InvalidOp {
+                            detail: format!("bevel vertex id out of bounds at face corner {v}"),
+                        });
+                    };
                     let p = add3(
                         pv,
                         scale3(add3(sub3(p_prev, pv), sub3(p_next, pv)), off),
@@ -1439,8 +1578,9 @@ impl EditableMesh {
             for (fi, face) in self.faces.iter().enumerate() {
                 let k = face.len();
                 for i in 0..k {
-                    let a = face[i];
-                    let b = face[(i + 1) % k];
+                    let (Some(&a), Some(&b)) = (face.get(i), face.get((i + 1) % k)) else {
+                        continue;
+                    };
                     let e = canon_key(a, b);
                     edge_faces.entry(e).or_default().push(fi);
                     if let Some(list) = vert_faces.get_mut(a as usize) {
@@ -1479,12 +1619,21 @@ impl EditableMesh {
 
             // Updated original vertices V'
             for v in 0..orig_v_count {
-                let pos = self.vertices[v];
+                let Some(&pos) = self.vertices.get(v) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: format!("subdivide vertex id {v} out of bounds"),
+                    });
+                };
                 if !smooth {
                     new_verts.push(pos);
                     continue;
                 }
-                let mut boundary_neighbors: Vec<u32> = vert_edges[v]
+                let Some(edges_v) = vert_edges.get(v) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: format!("subdivide edge adjacency missing for vertex {v}"),
+                    });
+                };
+                let mut boundary_neighbors: Vec<u32> = edges_v
                     .iter()
                     .filter(|e| edge_faces.get(*e).is_some_and(|fs| fs.len() == 1))
                     .map(|&key| {
@@ -1500,8 +1649,21 @@ impl EditableMesh {
 
                 if !boundary_neighbors.is_empty() {
                     if boundary_neighbors.len() >= 2 {
-                        let p1 = self.vertices[boundary_neighbors[0] as usize];
-                        let p2 = self.vertices[boundary_neighbors[1] as usize];
+                        let (Some(&p1_id), Some(&p2_id)) =
+                            (boundary_neighbors.first(), boundary_neighbors.get(1))
+                        else {
+                            return Err(MeshKernelError::InvalidOp {
+                                detail: "subdivide boundary neighbor out of bounds".into(),
+                            });
+                        };
+                        let (Some(&p1), Some(&p2)) = (
+                            self.vertices.get(p1_id as usize),
+                            self.vertices.get(p2_id as usize),
+                        ) else {
+                            return Err(MeshKernelError::InvalidOp {
+                                detail: "subdivide boundary neighbor vertex out of bounds".into(),
+                            });
+                        };
                         new_verts.push([
                             (6.0 * pos[0] + p1[0] + p2[0]) / 8.0,
                             (6.0 * pos[1] + p1[1] + p2[1]) / 8.0,
@@ -1513,22 +1675,40 @@ impl EditableMesh {
                     continue;
                 }
 
-                let n = vert_edges[v].len() as f64;
-                let f_count = vert_faces[v].len() as f64;
+                let Some(faces_v) = vert_faces.get(v) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: format!("subdivide face adjacency missing for vertex {v}"),
+                    });
+                };
+                let n = edges_v.len() as f64;
+                let f_count = faces_v.len() as f64;
                 if n < 3.0 || f_count < 1.0 {
                     new_verts.push(pos);
                     continue;
                 }
                 let mut f_avg = [0.0_f64; 3];
-                for &fi in &vert_faces[v] {
-                    f_avg = add3(f_avg, face_points[fi]);
+                for &fi in faces_v {
+                    let Some(&fp) = face_points.get(fi) else {
+                        return Err(MeshKernelError::InvalidOp {
+                            detail: format!("subdivide face point {fi} out of bounds"),
+                        });
+                    };
+                    f_avg = add3(f_avg, fp);
                 }
                 f_avg = scale3(f_avg, 1.0 / f_count);
 
                 let mut r_avg = [0.0_f64; 3];
-                for &key in &vert_edges[v] {
+                for &key in edges_v {
                     let (a, b) = unpack_pair(key);
-                    let mid = lerp3(self.vertices[a as usize], self.vertices[b as usize], 0.5);
+                    let (Some(&pa), Some(&pb)) = (
+                        self.vertices.get(a as usize),
+                        self.vertices.get(b as usize),
+                    ) else {
+                        return Err(MeshKernelError::InvalidOp {
+                            detail: format!("subdivide edge ({a}, {b}) references missing vertex"),
+                        });
+                    };
+                    let mid = lerp3(pa, pb, 0.5);
                     r_avg = add3(r_avg, mid);
                 }
                 r_avg = scale3(r_avg, 1.0 / n);
@@ -1548,11 +1728,27 @@ impl EditableMesh {
             let mut ep_map: HashMap<u64, u32> = HashMap::new();
             for (&key, fs) in &edge_faces {
                 let (a, b) = unpack_pair(key);
-                let pa = self.vertices[a as usize];
-                let pb = self.vertices[b as usize];
+                let (Some(&pa), Some(&pb)) = (
+                    self.vertices.get(a as usize),
+                    self.vertices.get(b as usize),
+                ) else {
+                    return Err(MeshKernelError::InvalidOp {
+                        detail: format!("subdivide edge ({a}, {b}) references missing vertex"),
+                    });
+                };
                 let ep = if smooth && fs.len() == 2 {
-                    let f0 = face_points[fs[0]];
-                    let f1 = face_points[fs[1]];
+                    let (Some(&f0_idx), Some(&f1_idx)) = (fs.first(), fs.get(1)) else {
+                        return Err(MeshKernelError::InvalidOp {
+                            detail: "subdivide edge face adjacency out of bounds".into(),
+                        });
+                    };
+                    let (Some(&f0), Some(&f1)) =
+                        (face_points.get(f0_idx), face_points.get(f1_idx))
+                    else {
+                        return Err(MeshKernelError::InvalidOp {
+                            detail: "subdivide face point out of bounds".into(),
+                        });
+                    };
                     [
                         (pa[0] + pb[0] + f0[0] + f1[0]) * 0.25,
                         (pa[1] + pb[1] + f0[1] + f1[1]) * 0.25,
@@ -1572,11 +1768,21 @@ impl EditableMesh {
                 let k = face.len();
                 let fp_idx = fp_start + fi as u32;
                 for i in 0..k {
-                    let v = face[i];
-                    let prev = face[(i + k - 1) % k];
-                    let next = face[(i + 1) % k];
-                    let e_next = ep_map[&canon_key(v, next)];
-                    let e_prev = ep_map[&canon_key(prev, v)];
+                    let (Some(&v), Some(&prev), Some(&next)) = (
+                        face.get(i),
+                        face.get((i + k - 1) % k),
+                        face.get((i + 1) % k),
+                    ) else {
+                        continue;
+                    };
+                    let (Some(&e_next), Some(&e_prev)) = (
+                        ep_map.get(&canon_key(v, next)),
+                        ep_map.get(&canon_key(prev, v)),
+                    ) else {
+                        return Err(MeshKernelError::InvalidOp {
+                            detail: "subdivide edge point mapping missing".into(),
+                        });
+                    };
                     new_faces.push(vec![v, e_next, fp_idx, e_prev]);
                 }
             }
@@ -1603,7 +1809,9 @@ impl EditableMesh {
             .filter(|&v| v < self.vertices.len())
             .collect();
         for vi in unique {
-            self.vertices[vi] = add3(self.vertices[vi], delta);
+            if let Some(slot) = self.vertices.get_mut(vi) {
+                *slot = add3(*slot, delta);
+            }
         }
         Ok(())
     }
@@ -1695,21 +1903,31 @@ impl EditableMesh {
             if k < 3 {
                 continue;
             }
-            let fn_vec = face_normals_vec[fi];
+            let fn_vec = face_normals_vec
+                .get(fi)
+                .copied()
+                .unwrap_or([0.0, 1.0, 0.0]);
             let ax = fn_vec[0].abs();
             let ay = fn_vec[1].abs();
             let az = fn_vec[2].abs();
 
             let base_vert = (positions.len() / 3) as u32;
             for &vi in face {
-                let p = self.vertices[vi as usize];
+                let p = self
+                    .vertices
+                    .get(vi as usize)
+                    .copied()
+                    .unwrap_or([0.0, 0.0, 0.0]);
                 positions.extend(p.iter().map(|&v| v as f32));
 
                 // Crease-angle auto-smooth normal (42°)
                 let mut smooth_n = [0.0_f64; 3];
                 if let Some(user_faces) = vert_to_faces.get(vi as usize) {
                     for &g in user_faces {
-                        let gn = face_normals_vec[g];
+                        let gn = face_normals_vec
+                            .get(g)
+                            .copied()
+                            .unwrap_or([0.0, 0.0, 0.0]);
                         if dot3(fn_vec, gn) >= AUTO_SMOOTH_COS_F64 {
                             smooth_n = add3(smooth_n, gn);
                         }
@@ -1747,8 +1965,18 @@ impl EditableMesh {
         let mut edge_segments: Vec<f32> = Vec::with_capacity(edges.len() * 6);
         let mut edge_vertex_pairs: Vec<u32> = Vec::with_capacity(edges.len() * 2);
         for &(a, b) in &edges {
-            edge_segments.extend(self.vertices[a as usize].iter().map(|&c| c as f32));
-            edge_segments.extend(self.vertices[b as usize].iter().map(|&c| c as f32));
+            let pa = self
+                .vertices
+                .get(a as usize)
+                .copied()
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let pb = self
+                .vertices
+                .get(b as usize)
+                .copied()
+                .unwrap_or([0.0, 0.0, 0.0]);
+            edge_segments.extend(pa.iter().map(|&c| c as f32));
+            edge_segments.extend(pb.iter().map(|&c| c as f32));
             edge_vertex_pairs.push(a);
             edge_vertex_pairs.push(b);
         }

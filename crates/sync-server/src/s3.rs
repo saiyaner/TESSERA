@@ -159,16 +159,20 @@ impl S3Client {
         out
     }
 
-    fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
+    fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<Vec<u8>, AppError> {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
+            .map_err(|e| AppError::Internal(format!("s3 hmac init: {e}")))?;
         mac.update(msg);
-        mac.finalize().into_bytes().to_vec()
+        Ok(mac.finalize().into_bytes().to_vec())
     }
 
-    fn signing_key(&self, date_stamp: &str) -> Vec<u8> {
-        let k_date = Self::hmac_sha256(format!("AWS4{}", self.secret_key).as_bytes(), date_stamp.as_bytes());
-        let k_region = Self::hmac_sha256(&k_date, self.region.as_bytes());
-        let k_service = Self::hmac_sha256(&k_region, b"s3");
+    fn signing_key(&self, date_stamp: &str) -> Result<Vec<u8>, AppError> {
+        let k_date = Self::hmac_sha256(
+            format!("AWS4{}", self.secret_key).as_bytes(),
+            date_stamp.as_bytes(),
+        )?;
+        let k_region = Self::hmac_sha256(&k_date, self.region.as_bytes())?;
+        let k_service = Self::hmac_sha256(&k_region, b"s3")?;
         Self::hmac_sha256(&k_service, b"aws4_request")
     }
 
@@ -256,7 +260,7 @@ impl S3Client {
         canonical_query: &str,
         payload_sha256: &str,
         extra_headers: &[(&str, &str)],
-    ) -> HeaderMap {
+    ) -> Result<HeaderMap, AppError> {
         let now = Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
@@ -288,10 +292,11 @@ impl S3Client {
 
         let scope = format!("{date_stamp}/{}/s3/aws4_request", self.region);
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+        let signing_key = self.signing_key(&date_stamp)?;
         let sig = hex::encode(Self::hmac_sha256(
-            &self.signing_key(&date_stamp),
+            &signing_key,
             string_to_sign.as_bytes(),
-        ));
+        )?);
 
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
@@ -299,18 +304,27 @@ impl S3Client {
         );
 
         let mut map = HeaderMap::new();
-        map.insert(HOST, HeaderValue::from_str(&self.host_header).unwrap());
+        map.insert(
+            HOST,
+            HeaderValue::from_str(&self.host_header)
+                .map_err(|e| AppError::Internal(format!("invalid S3 host header: {e}")))?,
+        );
         map.insert(
             HeaderName::from_static("x-amz-content-sha256"),
-            HeaderValue::from_str(payload_sha256).unwrap(),
+            HeaderValue::from_str(payload_sha256).map_err(|e| {
+                AppError::Internal(format!("invalid S3 payload hash header: {e}"))
+            })?,
         );
         map.insert(
             HeaderName::from_static("x-amz-date"),
-            HeaderValue::from_str(&amz_date).unwrap(),
+            HeaderValue::from_str(&amz_date)
+                .map_err(|e| AppError::Internal(format!("invalid S3 date header: {e}")))?,
         );
         map.insert(
             HeaderName::from_static("authorization"),
-            HeaderValue::from_str(&auth).unwrap(),
+            HeaderValue::from_str(&auth).map_err(|e| {
+                AppError::Internal(format!("invalid S3 authorization header: {e}"))
+            })?,
         );
         for (k, v) in extra_headers {
             if let (Ok(hn), Ok(hv)) = (
@@ -320,7 +334,7 @@ impl S3Client {
                 map.insert(hn, hv);
             }
         }
-        map
+        Ok(map)
     }
 
     /// Creates a bucket if it does not exist (`object_lock = true` enables WORM mode on MinIO
@@ -332,7 +346,7 @@ impl S3Client {
         if object_lock {
             extra.push(("x-amz-bucket-object-lock-enabled", "true"));
         }
-        let headers = self.sign_headers("PUT", &uri, "", &empty_hash, &extra);
+        let headers = self.sign_headers("PUT", &uri, "", &empty_hash, &extra)?;
         let resp = self
             .http
             .put(format!("{}{}", self.endpoint, uri))
@@ -378,7 +392,7 @@ impl S3Client {
                 ("content-type", "application/xml"),
                 ("content-md5", content_md5.as_str()),
             ],
-        );
+        )?;
         let resp = self
             .http
             .put(format!(
@@ -410,7 +424,7 @@ impl S3Client {
         );
         let query = "uploads=";
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("POST", &uri, query, &empty_hash, &[]);
+        let headers = self.sign_headers("POST", &uri, query, &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -447,7 +461,7 @@ impl S3Client {
         upload_id: &str,
         part_number: u32,
         expires_secs: u64,
-    ) -> String {
+    ) -> Result<String, AppError> {
         let now = Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
@@ -483,15 +497,16 @@ impl S3Client {
         );
         let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+        let signing_key = self.signing_key(&date_stamp)?;
         let sig = hex::encode(Self::hmac_sha256(
-            &self.signing_key(&date_stamp),
+            &signing_key,
             string_to_sign.as_bytes(),
-        ));
+        )?);
 
-        format!(
+        Ok(format!(
             "{}{}?{}&X-Amz-Signature={}",
             self.endpoint, uri, canonical_query, sig
-        )
+        ))
     }
 
     /// Uploads a single multipart chunk directly (returns ETag).
@@ -514,7 +529,7 @@ impl S3Client {
             Self::uri_encode(upload_id, true)
         );
         let payload_hash = hex::encode(Sha256::digest(&bytes));
-        let headers = self.sign_headers("PUT", &uri, &query, &payload_hash, &[]);
+        let headers = self.sign_headers("PUT", &uri, &query, &payload_hash, &[])?;
 
         let resp = self
             .http
@@ -573,7 +588,7 @@ impl S3Client {
             &query,
             &payload_hash,
             &[("content-type", "application/xml")],
-        );
+        )?;
 
         let resp = self
             .http
@@ -608,7 +623,7 @@ impl S3Client {
         );
         let query = format!("uploadId={}", Self::uri_encode(upload_id, true));
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("DELETE", &uri, &query, &empty_hash, &[]);
+        let headers = self.sign_headers("DELETE", &uri, &query, &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -659,7 +674,7 @@ impl S3Client {
             Self::uri_encode(key, false)
         );
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[]);
+        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -728,7 +743,7 @@ impl S3Client {
             Self::uri_encode(key, false)
         );
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("HEAD", &uri, "", &empty_hash, &[]);
+        let headers = self.sign_headers("HEAD", &uri, "", &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -775,8 +790,12 @@ impl S3Client {
             "",
             &payload_hash,
             &[("content-type", content_type)],
+        )?;
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_str(content_type)
+                .map_err(|e| AppError::Internal(format!("invalid content-type header: {e}")))?,
         );
-        headers.insert(CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap());
 
         let resp = self
             .http
@@ -829,7 +848,7 @@ impl S3Client {
             ("x-amz-object-lock-mode", "COMPLIANCE"),
             ("x-amz-object-lock-retain-until-date", retain_until.as_str()),
         ];
-        let mut headers = self.sign_headers("PUT", &uri, "", &payload_hash, &extra);
+        let mut headers = self.sign_headers("PUT", &uri, "", &payload_hash, &extra)?;
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_str(content_type)
@@ -868,7 +887,7 @@ impl S3Client {
             Self::uri_encode(key, false)
         );
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("DELETE", &uri, "", &empty_hash, &[]);
+        let headers = self.sign_headers("DELETE", &uri, "", &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -896,7 +915,7 @@ impl S3Client {
             Self::uri_encode(key, false)
         );
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[]);
+        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -937,7 +956,7 @@ impl S3Client {
             Self::uri_encode(key, false)
         );
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[]);
+        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -1009,7 +1028,7 @@ impl S3Client {
             Self::uri_encode(key, false)
         );
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("HEAD", &uri, "", &empty_hash, &[]);
+        let headers = self.sign_headers("HEAD", &uri, "", &empty_hash, &[])?;
 
         let resp = self
             .http

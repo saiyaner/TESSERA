@@ -477,8 +477,9 @@ pub async fn initiate_multipart_upload(
         return Err(err);
     }
 
-    let parts = (1..=total_parts)
-        .map(|part_number| PresignedPartUrl {
+    let mut parts = Vec::new();
+    for part_number in 1..=total_parts {
+        parts.push(PresignedPartUrl {
             part_number,
             put_url: s3.presign_upload_part(
                 &s3.buckets.raw,
@@ -486,9 +487,9 @@ pub async fn initiate_multipart_upload(
                 &s3_upload_id,
                 part_number,
                 UPLOAD_SESSION_TTL_SECS as u64,
-            ),
-        })
-        .collect();
+            )?,
+        });
+    }
 
     Ok(InitiateUploadResponse {
         session_id,

@@ -34,6 +34,37 @@ pub const MAX_GLB_JSON_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 /// adversarial deeply nested `extras` from risking stack exhaustion).
 const MAX_JSON_NESTING_DEPTH: usize = 128;
 
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let arr: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let arr: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_be_bytes(arr))
+}
+
+fn read_u24_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(3)?;
+    let arr: [u8; 3] = bytes.get(offset..end)?.try_into().ok()?;
+    let [b0, b1, b2] = arr;
+    Some(u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16))
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let arr: [u8; 2] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u16::from_le_bytes(arr))
+}
+
+fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let arr: [u8; 2] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u16::from_be_bytes(arr))
+}
+
 #[derive(Debug, Clone)]
 pub struct SanitizedAssetMetrics {
     pub triangle_count: u64,
@@ -47,13 +78,19 @@ pub struct SanitizedAssetMetrics {
 }
 
 fn extract_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), WorkerError> {
-    if bytes.len() < 12 {
-        return Err(WorkerError::SanitizerRejected {
-            code: "ERR_GLB_HEADER_INVALID",
-            message: format!("GLB buffer too short: {} bytes", bytes.len()),
-        });
-    }
-    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let header_too_short = || WorkerError::SanitizerRejected {
+        code: "ERR_GLB_HEADER_INVALID",
+        message: format!("GLB buffer too short: {} bytes", bytes.len()),
+    };
+    let Some(magic) = read_u32_le(bytes, 0) else {
+        return Err(header_too_short());
+    };
+    let Some(version) = read_u32_le(bytes, 4) else {
+        return Err(header_too_short());
+    };
+    let Some(declared_len_raw) = read_u32_le(bytes, 8) else {
+        return Err(header_too_short());
+    };
     if magic != GLB_MAGIC {
         if bytes.iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'{') {
             return Err(WorkerError::SanitizerRejected {
@@ -66,14 +103,13 @@ fn extract_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), WorkerErro
             message: format!("invalid GLB magic: 0x{magic:08X}"),
         });
     }
-    let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
     if version != 2 {
         return Err(WorkerError::SanitizerRejected {
             code: "ERR_GLB_VERSION_UNSUPPORTED",
             message: format!("unsupported GLB version: {version}"),
         });
     }
-    let declared_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let declared_len = declared_len_raw as usize;
     if declared_len != bytes.len() || declared_len < 20 {
         return Err(WorkerError::SanitizerRejected {
             code: "ERR_GLB_CORRUPT_LENGTH",
@@ -87,27 +123,33 @@ fn extract_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), WorkerErro
     let mut idx = 0usize;
 
     while offset < bytes.len() {
-        if offset + 8 > bytes.len() {
+        let Some(header_end) = offset.checked_add(8) else {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLB_CORRUPT_CHUNK",
+                message: "truncated chunk header".into(),
+            });
+        };
+        if header_end > bytes.len() {
             return Err(WorkerError::SanitizerRejected {
                 code: "ERR_GLB_CORRUPT_CHUNK",
                 message: "truncated chunk header".into(),
             });
         }
-        let chunk_len = u32::from_le_bytes([
-            bytes[offset],
-            bytes[offset + 1],
-            bytes[offset + 2],
-            bytes[offset + 3],
-        ]) as usize;
-        let chunk_type = u32::from_le_bytes([
-            bytes[offset + 4],
-            bytes[offset + 5],
-            bytes[offset + 6],
-            bytes[offset + 7],
-        ]);
-        let end = offset
-            .checked_add(8)
-            .and_then(|v| v.checked_add(chunk_len))
+        let Some(chunk_len_raw) = read_u32_le(bytes, offset) else {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLB_CORRUPT_CHUNK",
+                message: "truncated chunk header".into(),
+            });
+        };
+        let Some(chunk_type) = read_u32_le(bytes, offset + 4) else {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLB_CORRUPT_CHUNK",
+                message: "truncated chunk header".into(),
+            });
+        };
+        let chunk_len = chunk_len_raw as usize;
+        let end = header_end
+            .checked_add(chunk_len)
             .ok_or_else(|| WorkerError::SanitizerRejected {
                 code: "ERR_GLB_CORRUPT_CHUNK",
                 message: "chunk size overflow".into(),
@@ -118,7 +160,12 @@ fn extract_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), WorkerErro
                 message: "chunk bounds invalid or unaligned".into(),
             });
         }
-        let chunk_data = &bytes[offset + 8..end];
+        let Some(chunk_data) = bytes.get(header_end..end) else {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLB_CORRUPT_CHUNK",
+                message: "chunk bounds invalid or unaligned".into(),
+            });
+        };
         if idx == 0 {
             if chunk_type != GLB_CHUNK_JSON {
                 return Err(WorkerError::SanitizerRejected {
@@ -157,13 +204,16 @@ fn extract_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), WorkerErro
 /// Supports PNG, JPEG, WebP (`VP8X` / `VP8L` / `VP8 `), and KTX2.
 fn parse_image_dims(data: &[u8]) -> Option<(u32, u32, u32)> {
     // PNG IHDR
-    if data.len() >= 26 && &data[0..8] == b"\x89PNG\r\n\x1a\n" && &data[12..16] == b"IHDR" {
-        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+    if data.len() >= 26
+        && data.starts_with(b"\x89PNG\r\n\x1a\n")
+        && data.get(12..16).is_some_and(|chunk| chunk == b"IHDR")
+    {
+        let w = read_u32_be(data, 16)?;
+        let h = read_u32_be(data, 20)?;
         if w == 0 || h == 0 {
             return None;
         }
-        let bpp = match data[25] {
+        let bpp = match data.get(25).copied()? {
             0 => 1,
             4 => 2,
             _ => 4,
@@ -172,9 +222,9 @@ fn parse_image_dims(data: &[u8]) -> Option<(u32, u32, u32)> {
     }
 
     // KTX2
-    if data.len() >= 28 && &data[0..12] == b"\xABKTX 20\xBB\r\n\x1A\n" {
-        let w = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
-        let h = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
+    if data.len() >= 28 && data.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
+        let w = read_u32_le(data, 20)?;
+        let h = read_u32_le(data, 24)?;
         if w == 0 || h == 0 {
             return None;
         }
@@ -182,54 +232,59 @@ fn parse_image_dims(data: &[u8]) -> Option<(u32, u32, u32)> {
     }
 
     // WebP (RIFF....WEBP)
-    if data.len() >= 20 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        let chunk = &data[12..16];
-        if chunk == b"VP8X" && data.len() >= 30 {
-            let w = u32::from_le_bytes([data[24], data[25], data[26], 0]) + 1;
-            let h = u32::from_le_bytes([data[27], data[28], data[29], 0]) + 1;
+    if data.len() >= 20
+        && data.starts_with(b"RIFF")
+        && data.get(8..12).is_some_and(|chunk| chunk == b"WEBP")
+    {
+        let chunk = data.get(12..16);
+        if chunk.is_some_and(|c| c == b"VP8X") && data.len() >= 30 {
+            let w = read_u24_le(data, 24)? + 1;
+            let h = read_u24_le(data, 27)? + 1;
             return (w > 0 && h > 0).then_some((w, h, 4));
         }
-        if chunk == b"VP8L" && data.len() >= 25 && data[20] == 0x2F {
-            let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
+        if chunk.is_some_and(|c| c == b"VP8L") && data.len() >= 25 && data.get(20) == Some(&0x2F) {
+            let bits = read_u32_le(data, 21)?;
             let w = (bits & 0x3FFF) + 1;
             let h = ((bits >> 14) & 0x3FFF) + 1;
             return (w > 0 && h > 0).then_some((w, h, 4));
         }
-        if chunk == b"VP8 "
+        if chunk.is_some_and(|c| c == b"VP8 ")
             && data.len() >= 30
-            && data[23] == 0x9D
-            && data[24] == 0x01
-            && data[25] == 0x2A
+            && data.get(23) == Some(&0x9D)
+            && data.get(24) == Some(&0x01)
+            && data.get(25) == Some(&0x2A)
         {
-            let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3FFF) as u32;
-            let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3FFF) as u32;
+            let w = (read_u16_le(data, 26)? & 0x3FFF) as u32;
+            let h = (read_u16_le(data, 28)? & 0x3FFF) as u32;
             return (w > 0 && h > 0).then_some((w, h, 4));
         }
     }
 
     // JPEG SOF0/1/2
-    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
+    if data.len() >= 4 && data.first() == Some(&0xFF) && data.get(1) == Some(&0xD8) {
         let mut i = 2;
         while i + 4 < data.len() {
-            if data[i] != 0xFF {
+            let Some(&byte) = data.get(i) else {
+                break;
+            };
+            if byte != 0xFF {
                 i += 1;
                 continue;
             }
-            while i < data.len() && data[i] == 0xFF {
+            while data.get(i) == Some(&0xFF) {
                 i += 1;
             }
-            if i >= data.len() {
+            let Some(&marker) = data.get(i) else {
                 break;
-            }
-            let marker = data[i];
+            };
             i += 1;
             if marker == 0xD9 || marker == 0xDA || i + 2 > data.len() {
                 break;
             }
-            let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+            let seg_len = usize::from(read_u16_be(data, i)?);
             if matches!(marker, 0xC0..=0xC2) && i + 7 <= data.len() {
-                let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
-                let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+                let h = u32::from(read_u16_be(data, i + 3)?);
+                let w = u32::from(read_u16_be(data, i + 5)?);
                 if w == 0 || h == 0 {
                     return None;
                 }
@@ -311,7 +366,13 @@ fn decode_bounded_data_uri(uri: &str) -> Result<Vec<u8>, WorkerError> {
             message: "data: URI missing metadata/payload separator".into(),
         });
     };
-    let meta = trimmed[5..comma_idx].to_ascii_lowercase();
+    let Some(meta_raw) = trimmed.get(5..comma_idx) else {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_DATA_URI_INVALID",
+            message: "data: URI metadata is out of bounds".into(),
+        });
+    };
+    let meta = meta_raw.to_ascii_lowercase();
     if !meta.split(';').any(|part| part.trim() == "base64") {
         return Err(WorkerError::SanitizerRejected {
             code: "ERR_DATA_URI_INVALID",
@@ -319,7 +380,13 @@ fn decode_bounded_data_uri(uri: &str) -> Result<Vec<u8>, WorkerError> {
         });
     }
 
-    let b64_payload = trimmed[comma_idx + 1..].trim();
+    let Some(b64_raw) = trimmed.get(comma_idx + 1..) else {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_DATA_URI_INVALID",
+            message: "data: URI payload is out of bounds".into(),
+        });
+    };
+    let b64_payload = b64_raw.trim();
     if b64_payload.is_empty() {
         return Err(WorkerError::SanitizerRejected {
             code: "ERR_DATA_URI_INVALID",
@@ -416,14 +483,20 @@ fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> Option<usi
 fn contains_oversized_data_uri(json_bytes: &[u8]) -> bool {
     let mut search_from = 0usize;
     while search_from < json_bytes.len() {
-        let Some(rel) = contains_ascii_case_insensitive(&json_bytes[search_from..], b"data:") else {
+        let Some(search_slice) = json_bytes.get(search_from..) else {
+            break;
+        };
+        let Some(rel) = contains_ascii_case_insensitive(search_slice, b"data:") else {
             break;
         };
         let after_meta = search_from + rel + 5;
         if after_meta >= json_bytes.len() {
             break;
         }
-        let Some(comma_rel) = json_bytes[after_meta..]
+        let Some(after_meta_slice) = json_bytes.get(after_meta..) else {
+            break;
+        };
+        let Some(comma_rel) = after_meta_slice
             .iter()
             .take(512)
             .position(|&b| b == b',')
@@ -432,7 +505,10 @@ fn contains_oversized_data_uri(json_bytes: &[u8]) -> bool {
             continue;
         };
         let payload_start = after_meta + comma_rel + 1;
-        let payload_end = json_bytes[payload_start..]
+        let Some(payload_slice) = json_bytes.get(payload_start..) else {
+            break;
+        };
+        let payload_end = payload_slice
             .iter()
             .position(|&b| b == b'"')
             .map(|p| payload_start + p)
@@ -651,13 +727,12 @@ pub fn sanitize_glb_bytes(
                 };
                 let start = view.offset();
                 let end = start.saturating_add(view.length());
-                if end > bin.len() {
+                let Some(raw_img) = bin.get(start..end) else {
                     return Err(WorkerError::SanitizerRejected {
                         code: "ERR_GLB_CORRUPT_CHUNK",
                         message: "image bufferView exceeds BIN chunk".into(),
                     });
-                }
-                let raw_img = &bin[start..end];
+                };
                 validate_and_account_image(
                     raw_img,
                     max_texture_res,
@@ -958,6 +1033,25 @@ mod tests {
                 assert_eq!(code, "ERR_GLB_JSON_TOO_LARGE")
             }
             other => panic!("expected ERR_GLB_JSON_TOO_LARGE, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_truncated_chunk_header_after_valid_json_chunk() {
+        let mut glb = Vec::new();
+        glb.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&28u32.to_le_bytes());
+        glb.extend_from_slice(&4u32.to_le_bytes());
+        glb.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+        glb.extend_from_slice(b"{}  ");
+        glb.extend_from_slice(&[0u8; 4]);
+        let err = sanitize_glb_bytes(&glb, 2048).unwrap_err();
+        match err {
+            WorkerError::SanitizerRejected { code, .. } => {
+                assert_eq!(code, "ERR_GLB_CORRUPT_CHUNK")
+            }
+            other => panic!("expected ERR_GLB_CORRUPT_CHUNK, got {other:?}"),
         }
     }
 

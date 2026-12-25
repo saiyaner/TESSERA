@@ -500,7 +500,13 @@ impl AuthService {
     pub fn compute_totp_code(secret: &[u8], unix_secs: u64) -> String {
         type HmacSha1 = Hmac<Sha1>;
         let counter = unix_secs / 30;
-        let mut mac = <HmacSha1 as Mac>::new_from_slice(secret).expect("HMAC accepts any key size");
+        let mut mac = match <HmacSha1 as Mac>::new_from_slice(secret) {
+            Ok(mac) => mac,
+            Err(err) => {
+                tracing::error!(error = %err, "failed to initialize HMAC-SHA1 for TOTP");
+                return String::new();
+            }
+        };
         mac.update(&counter.to_be_bytes());
         let digest = mac.finalize().into_bytes();
         let offset = (digest[19] & 0x0F) as usize;

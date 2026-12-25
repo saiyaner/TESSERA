@@ -163,19 +163,20 @@ impl WorkerS3Client {
         out
     }
 
-    fn hmac_sha256(key: &[u8], msg: &[u8]) -> Vec<u8> {
-        let mut mac = <HmacSha256 as Mac>::new_from_slice(key).expect("HMAC key");
+    fn hmac_sha256(key: &[u8], msg: &[u8]) -> Result<Vec<u8>, WorkerError> {
+        let mut mac = <HmacSha256 as Mac>::new_from_slice(key)
+            .map_err(|_| WorkerError::Internal("invalid HMAC key length".into()))?;
         mac.update(msg);
-        mac.finalize().into_bytes().to_vec()
+        Ok(mac.finalize().into_bytes().to_vec())
     }
 
-    fn signing_key(&self, date_stamp: &str) -> Vec<u8> {
+    fn signing_key(&self, date_stamp: &str) -> Result<Vec<u8>, WorkerError> {
         let k_date = Self::hmac_sha256(
             format!("AWS4{}", self.secret_key).as_bytes(),
             date_stamp.as_bytes(),
-        );
-        let k_region = Self::hmac_sha256(&k_date, self.region.as_bytes());
-        let k_service = Self::hmac_sha256(&k_region, b"s3");
+        )?;
+        let k_region = Self::hmac_sha256(&k_date, self.region.as_bytes())?;
+        let k_service = Self::hmac_sha256(&k_region, b"s3")?;
         Self::hmac_sha256(&k_service, b"aws4_request")
     }
 
@@ -263,7 +264,7 @@ impl WorkerS3Client {
         canonical_query: &str,
         payload_sha256: &str,
         extra_headers: &[(&str, &str)],
-    ) -> HeaderMap {
+    ) -> Result<HeaderMap, WorkerError> {
         let now = Utc::now();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
         let date_stamp = now.format("%Y%m%d").to_string();
@@ -295,38 +296,45 @@ impl WorkerS3Client {
 
         let scope = format!("{date_stamp}/{}/s3/aws4_request", self.region);
         let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+        let signing_key = self.signing_key(&date_stamp)?;
         let sig = hex::encode(Self::hmac_sha256(
-            &self.signing_key(&date_stamp),
+            &signing_key,
             string_to_sign.as_bytes(),
-        ));
+        )?);
         let auth = format!(
             "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
             self.access_key
         );
 
         let mut map = HeaderMap::new();
-        map.insert(HOST, HeaderValue::from_str(&self.host_header).unwrap());
+        map.insert(
+            HOST,
+            HeaderValue::from_str(&self.host_header)
+                .map_err(|e| WorkerError::S3(format!("invalid host header: {e}")))?,
+        );
         map.insert(
             HeaderName::from_static("x-amz-content-sha256"),
-            HeaderValue::from_str(payload_sha256).unwrap(),
+            HeaderValue::from_str(payload_sha256)
+                .map_err(|e| WorkerError::S3(format!("invalid payload sha256 header: {e}")))?,
         );
         map.insert(
             HeaderName::from_static("x-amz-date"),
-            HeaderValue::from_str(&amz_date).unwrap(),
+            HeaderValue::from_str(&amz_date)
+                .map_err(|e| WorkerError::S3(format!("invalid x-amz-date header: {e}")))?,
         );
         map.insert(
             HeaderName::from_static("authorization"),
-            HeaderValue::from_str(&auth).unwrap(),
+            HeaderValue::from_str(&auth)
+                .map_err(|e| WorkerError::S3(format!("invalid authorization header: {e}")))?,
         );
         for (k, v) in extra_headers {
-            if let (Ok(hn), Ok(hv)) = (
-                HeaderName::from_bytes(k.as_bytes()),
-                HeaderValue::from_str(v),
-            ) {
-                map.insert(hn, hv);
-            }
+            let hn = HeaderName::from_bytes(k.as_bytes())
+                .map_err(|e| WorkerError::S3(format!("invalid header name '{k}': {e}")))?;
+            let hv = HeaderValue::from_str(v)
+                .map_err(|e| WorkerError::S3(format!("invalid header value for '{k}': {e}")))?;
+            map.insert(hn, hv);
         }
-        map
+        Ok(map)
     }
 
     pub async fn ensure_bucket(&self, bucket: &str, object_lock: bool) -> Result<(), WorkerError> {
@@ -336,7 +344,7 @@ impl WorkerS3Client {
         if object_lock {
             extra.push(("x-amz-bucket-object-lock-enabled", "true"));
         }
-        let headers = self.sign_headers("PUT", &uri, "", &empty_hash, &extra);
+        let headers = self.sign_headers("PUT", &uri, "", &empty_hash, &extra)?;
         let resp = self
             .http
             .put(format!("{}{}", self.endpoint, uri))
@@ -382,7 +390,7 @@ impl WorkerS3Client {
                 ("content-type", "application/xml"),
                 ("content-md5", content_md5.as_str()),
             ],
-        );
+        )?;
         let resp = self
             .http
             .put(format!("{}{}?object-lock", self.endpoint, uri))
@@ -415,7 +423,7 @@ impl WorkerS3Client {
             Self::uri_encode(key, false)
         );
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[]);
+        let headers = self.sign_headers("GET", &uri, "", &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -486,8 +494,12 @@ impl WorkerS3Client {
             "",
             &payload_hash,
             &[("content-type", content_type)],
+        )?;
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_str(content_type)
+                .map_err(|e| WorkerError::S3(format!("invalid content-type header: {e}")))?,
         );
-        headers.insert(CONTENT_TYPE, HeaderValue::from_str(content_type).unwrap());
 
         let resp = self
             .http
@@ -569,7 +581,7 @@ impl WorkerS3Client {
         let payload_hash = hex::encode(Sha256::digest(&bytes));
         let extra =
             Self::worm_retention_headers(content_type, &content_md5, &retain_until);
-        let mut headers = self.sign_headers("PUT", &uri, "", &payload_hash, &extra);
+        let mut headers = self.sign_headers("PUT", &uri, "", &payload_hash, &extra)?;
         headers.insert(
             CONTENT_TYPE,
             HeaderValue::from_str(content_type)
@@ -607,7 +619,7 @@ impl WorkerS3Client {
             Self::uri_encode(key, false)
         );
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("DELETE", &uri, "", &empty_hash, &[]);
+        let headers = self.sign_headers("DELETE", &uri, "", &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -640,7 +652,7 @@ impl WorkerS3Client {
         );
         let query = format!("uploadId={}", Self::uri_encode(upload_id, true));
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("DELETE", &uri, &query, &empty_hash, &[]);
+        let headers = self.sign_headers("DELETE", &uri, &query, &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -667,7 +679,7 @@ impl WorkerS3Client {
             Self::uri_encode(key, false)
         );
         let empty_hash = hex::encode(Sha256::digest(b""));
-        let headers = self.sign_headers("HEAD", &uri, "", &empty_hash, &[]);
+        let headers = self.sign_headers("HEAD", &uri, "", &empty_hash, &[])?;
 
         let resp = self
             .http
@@ -813,5 +825,44 @@ mod tests {
             test_buckets(),
         )
         .is_ok());
+    }
+
+    #[test]
+    fn sign_headers_returns_errors_instead_of_panicking_on_invalid_headers() {
+        let bad_host = WorkerS3Client::new(
+            "http://invalid\nhost",
+            "access",
+            "secret",
+            test_buckets(),
+        )
+        .unwrap();
+        let err = bad_host
+            .sign_headers("GET", "/raw", "", "payloadhash", &[])
+            .unwrap_err();
+        assert!(matches!(err, WorkerError::S3(_)));
+
+        let client = WorkerS3Client::new(
+            "http://127.0.0.1:9000",
+            "access",
+            "secret",
+            test_buckets(),
+        )
+        .unwrap();
+        let err = client
+            .sign_headers(
+                "GET",
+                "/raw",
+                "",
+                "payloadhash",
+                &[("x-test", "bad\nvalue")],
+            )
+            .unwrap_err();
+        assert!(matches!(err, WorkerError::S3(_)));
+
+        let headers = client
+            .sign_headers("GET", "/raw", "", "payloadhash", &[])
+            .unwrap();
+        assert!(headers.contains_key(HOST));
+        assert!(headers.contains_key("authorization"));
     }
 }

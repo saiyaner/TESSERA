@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use asset_worker::error::WorkerError;
 use asset_worker::reapers::{
     is_production_env, load_worm_signing_key_from_env, run_audit_checkpointer_once,
@@ -72,12 +74,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let worker_db_url = std::env::var("WORKER_DATABASE_URL")
-        .expect("WORKER_DATABASE_URL (non-superuser tessera_worker_role) must be set");
+    let worker_db_url = std::env::var("WORKER_DATABASE_URL").map_err(|_| {
+        "WORKER_DATABASE_URL (non-superuser tessera_worker_role) must be set".to_string()
+    })?;
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
-    let worker_id = std::env::var("WORKER_ID")
-        .unwrap_or_else(|_| format!("tessera-worker-{}", &Uuid::new_v4().to_string()[..8]));
+    let worker_id = std::env::var("WORKER_ID").unwrap_or_else(|_| {
+        let uuid = Uuid::new_v4().to_string();
+        format!("tessera-worker-{}", uuid.get(..8).unwrap_or(uuid.as_str()))
+    });
 
     let pool = build_worker_pool(&worker_db_url, 12).await?;
     let redis_client = redis::Client::open(redis_url)?;
@@ -328,7 +333,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }));
 
     // Wait for SIGTERM/SIGINT on Unix or Ctrl+C on Windows/other platforms.
-    shutdown_signal().await;
+    shutdown_signal().await?;
     if shutdown_tx.send(true).is_err() {
         tracing::debug!("all background tasks already stopped before shutdown broadcast");
     }
@@ -347,15 +352,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Cross-platform shutdown signal: SIGTERM or SIGINT on Unix, Ctrl+C elsewhere.
-async fn shutdown_signal() {
+async fn shutdown_signal() -> Result<(), WorkerError> {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
 
-        let mut sigterm =
-            signal(SignalKind::terminate()).expect("failed to listen for SIGTERM");
-        let mut sigint =
-            signal(SignalKind::interrupt()).expect("failed to listen for SIGINT");
+        let mut sigterm = signal(SignalKind::terminate()).map_err(|err| {
+            WorkerError::Internal(format!("failed to listen for SIGTERM: {err}"))
+        })?;
+        let mut sigint = signal(SignalKind::interrupt()).map_err(|err| {
+            WorkerError::Internal(format!("failed to listen for SIGINT: {err}"))
+        })?;
         tokio::select! {
             _ = sigterm.recv() => tracing::info!("received SIGTERM"),
             _ = sigint.recv() => tracing::info!("received SIGINT"),
@@ -364,9 +371,11 @@ async fn shutdown_signal() {
 
     #[cfg(not(unix))]
     {
-        match tokio::signal::ctrl_c().await {
-            Ok(()) => tracing::info!("received Ctrl+C"),
-            Err(err) => tracing::error!(error = %err, "failed to listen for Ctrl+C"),
-        }
+        tokio::signal::ctrl_c().await.map_err(|err| {
+            WorkerError::Internal(format!("failed to listen for Ctrl+C: {err}"))
+        })?;
+        tracing::info!("received Ctrl+C");
     }
+
+    Ok(())
 }

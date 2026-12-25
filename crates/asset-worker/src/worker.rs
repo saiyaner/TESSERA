@@ -284,7 +284,7 @@ fn truncate_error_message(message: &str) -> String {
     while end > 0 && !message.is_char_boundary(end) {
         end -= 1;
     }
-    format!("{}...", &message[..end])
+    format!("{}...", message.get(..end).unwrap_or(message))
 }
 
 /// Records an execution failure for a claimed job (`AUDIT-P1-22`).
@@ -832,4 +832,24 @@ pub async fn execute_claimed_job(
     }
     .instrument(span)
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate_error_message;
+
+    #[test]
+    fn truncate_error_message_preserves_utf8_boundaries() {
+        assert_eq!(truncate_error_message("short"), "short");
+
+        let ascii = "a".repeat(2100);
+        let truncated_ascii = truncate_error_message(&ascii);
+        assert_eq!(truncated_ascii.len(), 2003);
+        assert!(truncated_ascii.ends_with("..."));
+
+        let multibyte = format!("a{}", "é".repeat(1200));
+        let truncated_multibyte = truncate_error_message(&multibyte);
+        assert!(truncated_multibyte.ends_with("..."));
+        assert!(truncated_multibyte.len() <= 2003);
+    }
 }

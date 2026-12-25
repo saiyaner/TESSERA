@@ -52,6 +52,36 @@ jobs:
       - name: sync-server 3-way merge stress tests
         run: cargo test -p sync-server --test merge_stress_tests --locked
 
+      - name: wasm-mesh-kernel benchmark tests
+        run: cargo test -p wasm-mesh-kernel --test mesh_bench_tests --locked
+
+      - name: wasm-mesh-kernel adversarial geometry tests
+        run: cargo test -p wasm-mesh-kernel --test adversarial_geometry_tests --locked
+
+      - name: asset-worker performance tests
+        run: cargo test -p asset-worker --test worker_perf_tests --locked
+
+      - name: asset-worker chaos tests
+        run: cargo test -p asset-worker --test worker_chaos_tests --locked
+
+      - name: sync-server collab merge benchmark
+        run: cargo test -p sync-server --test collab_merge_bench --locked
+
+      - name: sync-server upload performance tests
+        run: cargo test -p sync-server --test upload_perf_tests --locked
+
+      - name: sync-server security negative matrix
+        run: cargo test -p sync-server --test security_negative_matrix --locked
+
+      - name: sync-server collab chaos tests
+        run: cargo test -p sync-server --test collab_chaos_tests --locked
+
+      - name: sync-server OpenAPI contract tests
+        run: cargo test -p sync-server --test openapi_contract_tests --locked
+
+      - name: sync-server security headers tests
+        run: cargo test -p sync-server --test security_headers_tests --locked
+
       - name: Clippy (all targets, deny warnings)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
@@ -86,6 +116,9 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+      - name: Check bundle budget and sandbox fixture exclusion
+        run: npm run check:bundle-budget
 
       - name: Verify sandbox fixtures are excluded from the production entry bundle
         shell: bash

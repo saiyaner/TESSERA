@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 //! TESSERA v3.1 Client-Side Rust WASM `.glb`/`.gltf` Pre-Flight Inspector.
 //!
 //! Designed to execute inside a browser Web Worker (`wasm32-unknown-unknown`)
@@ -64,14 +65,43 @@ pub enum InspectorError {
     GltfParseError(String),
 }
 
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let arr: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_le_bytes(arr))
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(4)?;
+    let arr: [u8; 4] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u32::from_be_bytes(arr))
+}
+
+fn read_u24_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let end = offset.checked_add(3)?;
+    let arr: [u8; 3] = bytes.get(offset..end)?.try_into().ok()?;
+    let [b0, b1, b2] = arr;
+    Some(u32::from(b0) | (u32::from(b1) << 8) | (u32::from(b2) << 16))
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let arr: [u8; 2] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u16::from_le_bytes(arr))
+}
+
+fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let arr: [u8; 2] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u16::from_be_bytes(arr))
+}
+
 /// Validates and extracts `(json_bytes, optional_bin_bytes)` from either a binary
 /// `.glb` container or a standalone `.gltf` JSON payload.
 fn extract_gltf_payloads(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), InspectorError> {
-    if bytes.len() < 4 {
+    let Some(magic) = read_u32_le(bytes, 0) else {
         return Err(InspectorError::InvalidMagic);
-    }
-
-    let magic = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    };
     if magic == GLB_MAGIC {
         if bytes.len() < 12 {
             return Err(InspectorError::CorruptChunkBounds {
@@ -79,12 +109,21 @@ fn extract_gltf_payloads(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), Inspect
             });
         }
 
-        let version = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let Some(version) = read_u32_le(bytes, 4) else {
+            return Err(InspectorError::CorruptChunkBounds {
+                detail: format!("GLB truncated header: {} bytes < 12", bytes.len()),
+            });
+        };
         if version != 2 {
             return Err(InspectorError::UnsupportedGltfVersion(version));
         }
 
-        let declared_total = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        let Some(declared_total_raw) = read_u32_le(bytes, 8) else {
+            return Err(InspectorError::CorruptChunkBounds {
+                detail: format!("GLB truncated header: {} bytes < 12", bytes.len()),
+            });
+        };
+        let declared_total = declared_total_raw as usize;
         if declared_total < 20 || declared_total != bytes.len() {
             return Err(InspectorError::CorruptChunkBounds {
                 detail: format!(
@@ -101,24 +140,28 @@ fn extract_gltf_payloads(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), Inspect
         let mut chunk_index: usize = 0;
 
         while offset < bytes.len() {
-            if offset.checked_add(8).is_none_or(|end| end > bytes.len()) {
+            let Some(header_end) = offset.checked_add(8) else {
+                return Err(InspectorError::CorruptChunkBounds {
+                    detail: format!("truncated chunk header at byte offset {}", offset),
+                });
+            };
+            if header_end > bytes.len() {
                 return Err(InspectorError::CorruptChunkBounds {
                     detail: format!("truncated chunk header at byte offset {}", offset),
                 });
             }
 
-            let chunk_len = u32::from_le_bytes([
-                bytes[offset],
-                bytes[offset + 1],
-                bytes[offset + 2],
-                bytes[offset + 3],
-            ]) as usize;
-            let chunk_type = u32::from_le_bytes([
-                bytes[offset + 4],
-                bytes[offset + 5],
-                bytes[offset + 6],
-                bytes[offset + 7],
-            ]);
+            let Some(chunk_len_raw) = read_u32_le(bytes, offset) else {
+                return Err(InspectorError::CorruptChunkBounds {
+                    detail: format!("truncated chunk header at byte offset {}", offset),
+                });
+            };
+            let Some(chunk_type) = read_u32_le(bytes, offset + 4) else {
+                return Err(InspectorError::CorruptChunkBounds {
+                    detail: format!("truncated chunk header at byte offset {}", offset),
+                });
+            };
+            let chunk_len = chunk_len_raw as usize;
 
             if !chunk_len.is_multiple_of(4) {
                 return Err(InspectorError::CorruptChunkBounds {
@@ -129,14 +172,13 @@ fn extract_gltf_payloads(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), Inspect
                 });
             }
 
-            let data_start = offset + 8;
-            let data_end = data_start
+            let data_end = header_end
                 .checked_add(chunk_len)
                 .ok_or_else(|| InspectorError::CorruptChunkBounds {
                     detail: "chunk length integer overflow".into(),
                 })?;
 
-            if data_end > bytes.len() {
+            let Some(data) = bytes.get(header_end..data_end) else {
                 return Err(InspectorError::CorruptChunkBounds {
                     detail: format!(
                         "chunk {} extends to {} beyond file length {}",
@@ -145,9 +187,7 @@ fn extract_gltf_payloads(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), Inspect
                         bytes.len()
                     ),
                 });
-            }
-
-            let data = &bytes[data_start..data_end];
+            };
             if chunk_index == 0 {
                 if chunk_type != GLB_CHUNK_JSON {
                     return Err(InspectorError::CorruptChunkBounds {
@@ -209,12 +249,12 @@ fn reject_external_uri(uri: &str) -> Result<(), InspectorError> {
 fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
     // 1. PNG: 8-byte signature + IHDR chunk (width @ 16..20, height @ 20..24)
     if data.len() >= 26
-        && &data[0..8] == b"\x89PNG\r\n\x1a\n"
-        && &data[12..16] == b"IHDR"
+        && data.starts_with(b"\x89PNG\r\n\x1a\n")
+        && data.get(12..16).is_some_and(|chunk| chunk == b"IHDR")
     {
-        let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
-        let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
-        let color_type = data[25];
+        let w = read_u32_be(data, 16)?;
+        let h = read_u32_be(data, 20)?;
+        let color_type = data.get(25).copied()?;
         // GPU uploads RGB/RGBA as 4 bytes/pixel; single-channel grayscale as 1 bpp.
         let bpp = match color_type {
             0 => 1,
@@ -225,30 +265,30 @@ fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
     }
 
     // 2. KTX2: 12-byte identifier, pixelWidth @ 20..24 LE, pixelHeight @ 24..28 LE
-    if data.len() >= 28
-        && &data[0..12] == b"\xABKTX 20\xBB\r\n\x1A\n"
-    {
-        let w = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
-        let h = u32::from_le_bytes([data[24], data[25], data[26], data[27]]);
+    if data.len() >= 28 && data.starts_with(b"\xABKTX 20\xBB\r\n\x1A\n") {
+        let w = read_u32_le(data, 20)?;
+        let h = read_u32_le(data, 24)?;
         // GPU block-compressed KTX2 (UASTC/ETC1S) averages ~1 byte/pixel in VRAM
         return Some((w, h, 1));
     }
 
     // 3. JPEG: SOI (FF D8) followed by SOF0/SOF1/SOF2 marker
-    if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xD8 {
+    if data.len() >= 4 && data.first() == Some(&0xFF) && data.get(1) == Some(&0xD8) {
         let mut i = 2;
         while i + 4 < data.len() {
-            if data[i] != 0xFF {
+            let Some(&byte) = data.get(i) else {
+                break;
+            };
+            if byte != 0xFF {
                 i += 1;
                 continue;
             }
-            while i < data.len() && data[i] == 0xFF {
+            while data.get(i) == Some(&0xFF) {
                 i += 1;
             }
-            if i >= data.len() {
+            let Some(&marker) = data.get(i) else {
                 break;
-            }
-            let marker = data[i];
+            };
             i += 1;
             if marker == 0xD9 || marker == 0xDA {
                 break;
@@ -256,10 +296,10 @@ fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
             if i + 2 > data.len() {
                 break;
             }
-            let seg_len = u16::from_be_bytes([data[i], data[i + 1]]) as usize;
+            let seg_len = usize::from(read_u16_be(data, i)?);
             if matches!(marker, 0xC0..=0xC2) && i + 7 <= data.len() {
-                let h = u16::from_be_bytes([data[i + 3], data[i + 4]]) as u32;
-                let w = u16::from_be_bytes([data[i + 5], data[i + 6]]) as u32;
+                let h = u32::from(read_u16_be(data, i + 3)?);
+                let w = u32::from(read_u16_be(data, i + 5)?);
                 return Some((w, h, 4));
             }
             if seg_len < 2 {
@@ -270,15 +310,21 @@ fn inspect_image_header(data: &[u8]) -> Option<(u32, u32, u32)> {
     }
 
     // 4. WebP: RIFF....WEBP (VP8X / VP8L / VP8 )
-    if data.len() >= 30 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
-        if &data[12..16] == b"VP8X" {
-            let w = 1 + (data[24] as u32 | ((data[25] as u32) << 8) | ((data[26] as u32) << 16));
-            let h = 1 + (data[27] as u32 | ((data[28] as u32) << 8) | ((data[29] as u32) << 16));
+    if data.len() >= 30
+        && data.starts_with(b"RIFF")
+        && data.get(8..12).is_some_and(|chunk| chunk == b"WEBP")
+    {
+        let chunk = data.get(12..16);
+        if chunk.is_some_and(|c| c == b"VP8X") {
+            let w = 1 + read_u24_le(data, 24)?;
+            let h = 1 + read_u24_le(data, 27)?;
             return Some((w, h, 4));
         }
-        if &data[12..16] == b"VP8 " && &data[23..26] == b"\x9d\x01\x2a" {
-            let w = (u16::from_le_bytes([data[26], data[27]]) & 0x3FFF) as u32;
-            let h = (u16::from_le_bytes([data[28], data[29]]) & 0x3FFF) as u32;
+        if chunk.is_some_and(|c| c == b"VP8 ")
+            && data.get(23..26).is_some_and(|sig| sig == b"\x9d\x01\x2a")
+        {
+            let w = (read_u16_le(data, 26)? & 0x3FFF) as u32;
+            let h = (read_u16_le(data, 28)? & 0x3FFF) as u32;
             return Some((w, h, 4));
         }
     }
@@ -295,12 +341,16 @@ fn decode_data_uri_bytes(uri: &str) -> Result<Option<Vec<u8>>, InspectorError> {
     let Some(comma) = uri.find(',') else {
         return Ok(None);
     };
-    let header = &uri[..comma];
+    let Some(header) = uri.get(..comma) else {
+        return Ok(None);
+    };
     let lower_header = header.to_ascii_lowercase();
     if !lower_header.starts_with("data:") || !lower_header.contains(";base64") {
         return Ok(None);
     }
-    let b64_bytes = &uri.as_bytes()[comma + 1..];
+    let Some(b64_bytes) = uri.as_bytes().get(comma + 1..) else {
+        return Ok(None);
+    };
     if b64_bytes.len() > MAX_BASE64_INPUT_BYTES {
         return Err(InspectorError::DataUriTooLarge {
             size: b64_bytes.len(),
@@ -561,9 +611,7 @@ pub fn inspect_asset(
                 if let Some(bin) = bin_chunk {
                     let start = view.offset();
                     let end = start.saturating_add(view.length());
-                    if end <= bin.len() {
-                        inspect_image_header(&bin[start..end])
-                    } else {
+                    let Some(raw_image) = bin.get(start..end) else {
                         return Err(InspectorError::CorruptChunkBounds {
                             detail: format!(
                                 "image bufferView {}..{} exceeds BIN chunk length {}",
@@ -572,7 +620,8 @@ pub fn inspect_asset(
                                 bin.len()
                             ),
                         });
-                    }
+                    };
+                    inspect_image_header(raw_image)
                 } else {
                     None
                 }
@@ -775,6 +824,38 @@ mod tests {
         let glb = pack_glb_chunks(&[(GLB_CHUNK_JSON, padded_json(&json))], None);
         let err = inspect_asset(&glb, None).unwrap_err();
         assert!(matches!(err, InspectorError::DataUriTooLarge { .. }));
+    }
+
+    #[test]
+    fn malformed_headers_and_truncated_chunks_return_errors_without_panicking() {
+        assert!(matches!(
+            extract_gltf_payloads(&[]),
+            Err(InspectorError::InvalidMagic)
+        ));
+        assert!(matches!(
+            extract_gltf_payloads(&GLB_MAGIC.to_le_bytes()),
+            Err(InspectorError::CorruptChunkBounds { .. })
+        ));
+
+        let mut truncated_chunk = Vec::new();
+        truncated_chunk.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+        truncated_chunk.extend_from_slice(&2u32.to_le_bytes());
+        truncated_chunk.extend_from_slice(&28u32.to_le_bytes());
+        truncated_chunk.extend_from_slice(&4u32.to_le_bytes());
+        truncated_chunk.extend_from_slice(&GLB_CHUNK_JSON.to_le_bytes());
+        truncated_chunk.extend_from_slice(b"{}  ");
+        truncated_chunk.extend_from_slice(&[0u8; 4]);
+        assert!(matches!(
+            extract_gltf_payloads(&truncated_chunk),
+            Err(InspectorError::CorruptChunkBounds { .. })
+        ));
+    }
+
+    #[test]
+    fn data_uri_edge_cases_do_not_panic_on_missing_or_trailing_commas() {
+        assert_eq!(decode_data_uri_bytes("data:image/png;base64"), Ok(None));
+        assert_eq!(decode_data_uri_bytes("data:image/png;base64,"), Ok(Some(Vec::new())));
+        assert_eq!(decode_data_uri_bytes(","), Ok(None));
     }
 
     #[test]

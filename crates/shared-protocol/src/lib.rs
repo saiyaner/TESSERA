@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 //! TESSERA v3.1 Shared Protocol Crate.
 //!
 //! Provides:

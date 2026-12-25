@@ -178,7 +178,10 @@ impl<'a> CanonicalCursor<'a> {
         if end > self.buf.len() {
             return Err(AppError::Internal("truncated Yrs update".into()));
         }
-        let slice = &self.buf[self.pos..end];
+        let slice = self
+            .buf
+            .get(self.pos..end)
+            .ok_or_else(|| AppError::Internal("truncated Yrs update".into()))?;
         self.pos = end;
         Ok(slice)
     }
@@ -882,7 +885,9 @@ pub fn detect_hierarchy_cycles(nodes: &BTreeMap<String, SemanticNode>) -> Vec<St
         let mut chain_pos: HashMap<&str, usize> = HashMap::new();
         while let Some(id) = cur {
             if let Some(&pos) = chain_pos.get(id) {
-                let representative = chain[pos..]
+                let representative = chain
+                    .get(pos..)
+                    .unwrap_or(&[])
                     .iter()
                     .min()
                     .copied()
@@ -1145,7 +1150,12 @@ pub fn compute_three_way_diff(
 
                 // Delete-Modify conflict check
                 if s_deleted && !t_deleted {
-                    let tn = t_opt.expect("target exists");
+                    let tn = t_opt.ok_or_else(|| {
+                        AppError::Internal(
+                            "merge invariant violated: target node missing after deletion check"
+                                .into(),
+                        )
+                    })?;
                     if node_modified_from(bn, tn) {
                         let cid = format!("{path}::delete_modify");
                         if let Some(res) = resolution_map.get(cid.as_str()) {
@@ -1183,7 +1193,12 @@ pub fn compute_three_way_diff(
                 }
 
                 if t_deleted && !s_deleted {
-                    let sn = s_opt.expect("source exists");
+                    let sn = s_opt.ok_or_else(|| {
+                        AppError::Internal(
+                            "merge invariant violated: source node missing after deletion check"
+                                .into(),
+                        )
+                    })?;
                     if node_modified_from(bn, sn) {
                         let cid = format!("{path}::delete_modify");
                         if let Some(res) = resolution_map.get(cid.as_str()) {
@@ -1230,8 +1245,16 @@ pub fn compute_three_way_diff(
                 }
 
                 // Both source & target exist and are not deleted -> property-by-property 3-way merge
-                let sn = s_opt.expect("source exists");
-                let tn = t_opt.expect("target exists");
+                let sn = s_opt.ok_or_else(|| {
+                    AppError::Internal(
+                        "merge invariant violated: source node missing for live-node merge".into(),
+                    )
+                })?;
+                let tn = t_opt.ok_or_else(|| {
+                    AppError::Internal(
+                        "merge invariant violated: target node missing for live-node merge".into(),
+                    )
+                })?;
                 let mut out = bn.clone();
                 out.deleted = false;
 

@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 //! TESSERA Phase 2 Rust WASM Mesh Editing Kernel.
 //!
 //! Supports deterministic replay of `MeshOp` stacks (`extrude_faces`, `inset_faces`,
@@ -668,5 +669,46 @@ mod tests {
             Err(MeshKernelError::InvalidOpsJson(_))
         ));
         let _unused: BTreeSet<u32> = BTreeSet::new();
+    }
+
+    #[test]
+    fn out_of_range_op_ids_are_ignored_without_panicking() {
+        let mut mesh = EditableMesh::from_primitive(&unit_box_spec()).expect("box");
+        let verts_before = mesh.vertices.len();
+        let faces_before = mesh.faces.len();
+        assert!(mesh.extrude_faces(&[999], 0.5).is_ok());
+        assert!(mesh.inset_faces(&[999], 0.25, 0.05).is_ok());
+        assert!(mesh.bevel_edges(&[999], 0.12).is_ok());
+        assert!(mesh
+            .move_vertices(&[999], [0.1, 0.2, 0.3])
+            .is_ok());
+        assert_eq!(mesh.vertices.len(), verts_before);
+        assert_eq!(mesh.faces.len(), faces_before);
+    }
+
+    #[test]
+    fn malformed_internal_mesh_indices_return_explicit_errors() {
+        let malformed = || EditableMesh {
+            vertices: vec![[0.0, 0.0, 0.0]; 3],
+            faces: vec![vec![0, 1, 2], vec![0, 1, 9]],
+        };
+
+        let mut bevel_mesh = malformed();
+        assert!(matches!(
+            bevel_mesh.bevel_edges(&[0], 0.12),
+            Err(MeshKernelError::InvalidOp { .. })
+        ));
+
+        let mut inset_mesh = malformed();
+        assert!(matches!(
+            inset_mesh.inset_faces(&[1], 0.25, 0.05),
+            Err(MeshKernelError::InvalidOp { .. })
+        ));
+
+        let mut subdivide_mesh = malformed();
+        assert!(matches!(
+            subdivide_mesh.subdivide(1, true),
+            Err(MeshKernelError::InvalidOp { .. })
+        ));
     }
 }
