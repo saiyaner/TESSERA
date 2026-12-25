@@ -24,6 +24,11 @@ pub const MAX_DATA_URI_BASE64_BYTES: usize = 32 * 1024 * 1024;
 /// Hard ceiling on `data:` buffer URIs embedded in glTF/GLB documents (64 MiB).
 pub const MAX_DATA_BUFFER_URI_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum JSON container nesting accepted before handing the JSON chunk to the
+/// glTF parser (mirrors serde_json's default recursion limit and prevents
+/// adversarial deeply nested `extras` from risking stack exhaustion).
+const MAX_JSON_NESTING_DEPTH: usize = 128;
+
 #[derive(Debug, Clone)]
 pub struct SanitizedAssetMetrics {
     pub triangle_count: u64,
@@ -108,6 +113,7 @@ fn extract_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), WorkerErro
                 message: "chunk bounds invalid or unaligned".into(),
             });
         }
+        let chunk_data = &bytes[offset + 8..end];
         if idx == 0 {
             if chunk_type != GLB_CHUNK_JSON {
                 return Err(WorkerError::SanitizerRejected {
@@ -115,10 +121,22 @@ fn extract_glb_chunks(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), WorkerErro
                     message: "chunk 0 is not JSON".into(),
                 });
             }
-            json_chunk = Some(&bytes[offset + 8..end]);
-        } else if chunk_type == GLB_CHUNK_BIN && bin_chunk.is_none() {
-            bin_chunk = Some(&bytes[offset + 8..end]);
+            json_chunk = Some(chunk_data);
+        } else if chunk_type == GLB_CHUNK_BIN {
+            if idx != 1 || bin_chunk.is_some() {
+                return Err(WorkerError::SanitizerRejected {
+                    code: "ERR_GLB_CORRUPT_CHUNK",
+                    message: "duplicate or out-of-order BIN chunk".into(),
+                });
+            }
+            bin_chunk = Some(chunk_data);
+        } else if chunk_type == GLB_CHUNK_JSON {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLB_CORRUPT_CHUNK",
+                message: "duplicate JSON chunk".into(),
+            });
         }
+        // Unknown chunk types are ignored for glTF forward compatibility.
         offset = end;
         idx += 1;
     }
@@ -322,6 +340,56 @@ fn decode_bounded_data_uri(uri: &str) -> Result<Vec<u8>, WorkerError> {
         })
 }
 
+fn validate_json_chunk_prelude(json_bytes: &[u8]) -> Result<(), WorkerError> {
+    let Some(first_non_whitespace) = json_bytes.iter().find(|b| !b.is_ascii_whitespace()) else {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_GLTF_JSON_INVALID",
+            message: "GLB JSON chunk is empty".into(),
+        });
+    };
+    // glTF JSON documents are always objects. This also prevents the gltf crate
+    // from treating a JSON chunk that starts with `glTF` as a nested binary GLB.
+    if *first_non_whitespace != b'{' {
+        return Err(WorkerError::SanitizerRejected {
+            code: "ERR_GLTF_JSON_INVALID",
+            message: "GLB JSON chunk must start with a JSON object".into(),
+        });
+    }
+
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &byte in json_bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > MAX_JSON_NESTING_DEPTH {
+                    return Err(WorkerError::SanitizerRejected {
+                        code: "ERR_GLTF_JSON_INVALID",
+                        message: format!(
+                            "GLTF JSON nesting depth exceeds limit of {MAX_JSON_NESTING_DEPTH}"
+                        ),
+                    });
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Validates GLB/glTF 2.0 bytes on the server, enforcing external URI blocking,
 /// bounded base64 `data:` URI image inspection, and decompression bomb protection
 /// (`dim <= max_texture_res` and `expansion_ratio <= 50.0`).
@@ -330,6 +398,7 @@ pub fn sanitize_glb_bytes(
     max_texture_res: u32,
 ) -> Result<SanitizedAssetMetrics, WorkerError> {
     let (json_bytes, bin_chunk) = extract_glb_chunks(bytes)?;
+    validate_json_chunk_prelude(json_bytes)?;
     let doc = gltf::Gltf::from_slice(json_bytes).map_err(|e| WorkerError::SanitizerRejected {
         code: "ERR_GLTF_JSON_INVALID",
         message: e.to_string(),
@@ -343,7 +412,9 @@ pub fn sanitize_glb_bytes(
     }
 
     // Block all external buffer URIs and enforce bounded data: buffer URIs
+    let mut buffer_lengths: Vec<usize> = Vec::with_capacity(doc.buffers().len());
     for buf in doc.buffers() {
+        let declared_len = buf.length();
         match buf.source() {
             gltf::buffer::Source::Uri(uri) => {
                 if !uri.trim().to_ascii_lowercase().starts_with("data:") {
@@ -364,13 +435,115 @@ pub fn sanitize_glb_bytes(
                 }
             }
             gltf::buffer::Source::Bin => {
-                if bin_chunk.is_none() {
+                let Some(bin) = bin_chunk else {
                     return Err(WorkerError::SanitizerRejected {
                         code: "ERR_GLB_MISSING_BIN_CHUNK",
                         message: "GLB declares a BIN buffer but contains no BIN chunk".into(),
                     });
+                };
+                if declared_len > bin.len() {
+                    return Err(WorkerError::SanitizerRejected {
+                        code: "ERR_GLTF_BUFFER_OUT_OF_BOUNDS",
+                        message: format!(
+                            "GLB buffer declares {declared_len} bytes but BIN chunk contains {} bytes",
+                            bin.len()
+                        ),
+                    });
                 }
             }
+        }
+        buffer_lengths.push(declared_len);
+    }
+
+    // Validate bufferView bounds/stride and accessor byte ranges before telemetry.
+    for view in doc.views() {
+        let buffer_index = view.buffer().index();
+        let Some(&declared_len) = buffer_lengths.get(buffer_index) else {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLTF_BUFFER_VIEW_OUT_OF_BOUNDS",
+                message: format!("bufferView references missing buffer {buffer_index}"),
+            });
+        };
+        let start = view.offset();
+        let Some(end) = start.checked_add(view.length()) else {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLTF_BUFFER_VIEW_OUT_OF_BOUNDS",
+                message: "bufferView offset+length overflows address space".into(),
+            });
+        };
+        if end > declared_len {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLTF_BUFFER_VIEW_OUT_OF_BOUNDS",
+                message: format!(
+                    "bufferView end offset {end} exceeds buffer {buffer_index} length {declared_len}"
+                ),
+            });
+        }
+        if let Some(stride) = view.stride() {
+            if !(4..=252).contains(&stride) || !stride.is_multiple_of(4) {
+                return Err(WorkerError::SanitizerRejected {
+                    code: "ERR_GLTF_BUFFER_VIEW_INVALID",
+                    message: format!("invalid bufferView byteStride {stride}"),
+                });
+            }
+        }
+    }
+    for accessor in doc.accessors() {
+        let Some(view) = accessor.view() else {
+            continue;
+        };
+        let count = accessor.count();
+        let element_size = accessor.size();
+        let stride = view.stride().unwrap_or(element_size);
+        if count == 0 || stride < element_size {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLTF_ACCESSOR_OUT_OF_BOUNDS",
+                message: format!(
+                    "accessor count {count}, stride {stride}, element size {element_size} is invalid"
+                ),
+            });
+        }
+        let needed = (count - 1)
+            .checked_mul(stride)
+            .and_then(|span| accessor.offset().checked_add(span))
+            .and_then(|end| end.checked_add(element_size))
+            .ok_or_else(|| WorkerError::SanitizerRejected {
+                code: "ERR_GLTF_ACCESSOR_OUT_OF_BOUNDS",
+                message: "accessor byte range overflows address space".into(),
+            })?;
+        if needed > view.length() {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLTF_ACCESSOR_OUT_OF_BOUNDS",
+                message: format!(
+                    "accessor byte range {needed} exceeds bufferView length {}",
+                    view.length()
+                ),
+            });
+        }
+    }
+
+    // Validate image descriptors structurally before `Image::source()` unwraps
+    // its optional mimeType/uri fields inside the gltf crate.
+    for (index, image) in doc.as_json().images.iter().enumerate() {
+        let has_view = image.buffer_view.is_some();
+        let has_uri = image.uri.is_some();
+        if has_view && has_uri {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLTF_IMAGE_INVALID",
+                message: format!("image[{index}] defines both bufferView and uri"),
+            });
+        }
+        if has_view && image.mime_type.is_none() {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLTF_IMAGE_INVALID",
+                message: format!("image[{index}] with bufferView is missing mimeType"),
+            });
+        }
+        if !has_view && !has_uri {
+            return Err(WorkerError::SanitizerRejected {
+                code: "ERR_GLTF_IMAGE_INVALID",
+                message: format!("image[{index}] defines neither bufferView nor uri"),
+            });
         }
     }
 
@@ -463,7 +636,7 @@ pub fn sanitize_glb_bytes(
                 }
                 if let Some(idx) = prim.indices() {
                     if let Some(v) = idx.view() {
-                        let blen = idx.count() * idx.size();
+                        let blen = idx.count().saturating_mul(idx.size());
                         if geo_regions.insert((v.index(), idx.offset(), blen)) {
                             geo_vram_bytes = geo_vram_bytes.saturating_add(blen as u64);
                         }
@@ -474,7 +647,7 @@ pub fn sanitize_glb_bytes(
                         has_skinning = true;
                     }
                     if let Some(v) = acc.view() {
-                        let blen = acc.count() * acc.size();
+                        let blen = acc.count().saturating_mul(acc.size());
                         if geo_regions.insert((v.index(), acc.offset(), blen)) {
                             geo_vram_bytes = geo_vram_bytes.saturating_add(blen as u64);
                         }

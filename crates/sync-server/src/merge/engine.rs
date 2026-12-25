@@ -696,14 +696,31 @@ pub fn apply_semantic_scene_to_doc(
     Ok((sv, payload, sha256))
 }
 
+fn decode_update_v1_strict(payload: &[u8]) -> Result<Update, AppError> {
+    use yrs::updates::decoder::{Decoder, DecoderV1};
+
+    let mut decoder = DecoderV1::from(payload);
+    let update = Update::decode(&mut decoder)
+        .map_err(|e| AppError::Internal(format!("decode Yrs snapshot: {e}")))?;
+    let trailing_len = decoder
+        .read_to_end()
+        .map_err(|e| AppError::Internal(format!("decode Yrs snapshot: {e}")))?
+        .len();
+    if trailing_len != 0 {
+        return Err(AppError::Internal(format!(
+            "trailing {trailing_len} byte(s) after Yrs snapshot update"
+        )));
+    }
+    Ok(update)
+}
+
 /// Decodes a granular `Yrs::Doc` scene snapshot into a [`SemanticScene`].
 ///
 /// Tolerant of legacy snapshots (whole scene JSON inside a single `Y.Text
 /// "semantic_scene"`): when the granular root map is absent, the legacy text
 /// blob is parsed instead, so pre-upgrade `crdt_snapshots` rows keep working.
 pub fn decode_scene_snapshot_yrs(payload: &[u8]) -> Result<SemanticScene, AppError> {
-    let update = Update::decode_v1(payload)
-        .map_err(|e| AppError::Internal(format!("decode Yrs snapshot: {e}")))?;
+    let update = decode_update_v1_strict(payload)?;
     let doc = Doc::new();
     {
         let mut txn = doc.transact_mut();
@@ -715,6 +732,11 @@ pub fn decode_scene_snapshot_yrs(payload: &[u8]) -> Result<SemanticScene, AppErr
         // A non-empty granular `"scene"` root MUST contain a `Y.Map("nodes")`.
         // Silently falling back to an empty scene on a corrupt snapshot would
         // discard every node during merge/release (`SA4-14`).
+        if root.len(&txn) == 0 && txn.get_text(LEGACY_TEXT_KEY).is_none() {
+            return Err(AppError::Internal(
+                "invalid granular scene snapshot: root 'scene' is not a Y.Map".into(),
+            ));
+        }
         if root.len(&txn) > 0 {
             let Some(Out::YMap(nodes)) = root.get(&txn, SCENE_NODES_KEY) else {
                 return Err(AppError::Internal(
@@ -743,7 +765,11 @@ pub fn decode_scene_snapshot_yrs(payload: &[u8]) -> Result<SemanticScene, AppErr
                 };
             }
             for (path, value) in nodes.iter(&txn) {
-                let Out::YMap(entry) = value else { continue };
+                let Out::YMap(entry) = value else {
+                    return Err(AppError::Internal(format!(
+                        "invalid granular scene snapshot: node '{path}' is not a Y.Map"
+                    )));
+                };
                 let get_any = |key: &str| -> Option<Any> {
                     match entry.get(&txn, key) {
                         Some(Out::Any(a)) => Some(a),

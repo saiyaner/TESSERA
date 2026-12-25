@@ -412,9 +412,10 @@ async function refreshPendingOpsFromDb(branchId: string, token: number): Promise
  */
 async function reloadAuthoritativeState(branchId: string, token: number): Promise<void> {
   const reloadId = ++reloadCounter;
+  const isStale = () => token !== connectToken || reloadId !== reloadCounter;
   try {
     const snapshot = await apiClient.getBranchSnapshot(branchId);
-    if (token !== connectToken || reloadId !== reloadCounter) return;
+    if (isStale()) return;
     const binding = sceneBinding;
     binding.setBranchId(branchId);
     const updateBytes = snapshot.state_update_b64
@@ -458,15 +459,19 @@ async function reloadAuthoritativeState(branchId: string, token: number): Promis
       }),
       db.saveStateVector(branchId, binding.encodeStateVectorV1()),
     ]);
+    // A newer reload or branch/binding switch may have happened while awaiting
+    // IndexedDB. A superseded reload must never re-apply its stale pending queue
+    // (which can still contain operations rejected by later ACKs).
+    if (isStale() || sceneBinding !== binding) return;
 
     const remaining = (await db.listPendingOps(branchId)).filter(
       (op) => op.status === "PENDING"
     );
-    if (token !== connectToken || sceneBinding !== binding) return;
+    if (isStale() || sceneBinding !== binding) return;
 
     const client = liveWsClientInstance;
     for (const op of remaining) {
-      if (token !== connectToken || sceneBinding !== binding) break;
+      if (isStale() || sceneBinding !== binding) break;
       // Re-apply surviving local pending edits on top of the authoritative snapshot.
       binding.applyRemoteUpdate(op.update_bytes);
       if (
@@ -482,9 +487,10 @@ async function reloadAuthoritativeState(branchId: string, token: number): Promis
         );
       }
     }
+    if (isStale() || sceneBinding !== binding) return;
     scheduleStateVectorPersist(branchId);
   } catch (err) {
-    if (token !== connectToken) return;
+    if (isStale()) return;
     useAuthStore
       .getState()
       .showToast(

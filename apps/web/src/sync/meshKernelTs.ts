@@ -758,7 +758,8 @@ export class EditableMeshTs {
 
     let avgN: Vec3Tuple = [0, 0, 0];
     const directed = new Set<string>();
-    const uniqueVertsSet = new Set<number>();
+    const cornerIds = new Map<string, number>();
+    const cornerVertex: number[] = [];
 
     for (const fi of selected) {
       const f = this.faces[fi];
@@ -769,15 +770,59 @@ export class EditableMeshTs {
         const a = f[i] ?? 0;
         const b = f[(i + 1) % k] ?? 0;
         directed.add(pairKey(a, b));
-        uniqueVertsSet.add(a);
+        const key = pairKey(fi, a);
+        if (!cornerIds.has(key)) {
+          cornerIds.set(key, cornerVertex.length);
+          cornerVertex.push(a);
+        }
       }
     }
 
-    const dir = normalize3(avgN, [0, 1, 0]);
-    const offset = scale3(dir, distance);
-    const uniqueVerts = Array.from(uniqueVertsSet).sort((a, b) => a - b);
+    // Group selected-face corners per vertex across shared selected edges.
+    // Faces that touch a vertex but not along a selected edge form separate
+    // runs (e.g. two non-adjacent extruded faces meeting at one corner) and
+    // must receive distinct new vertices so the extruded walls stay manifold.
+    const parent = cornerVertex.map((_, index) => index);
+    const find = (start: number): number => {
+      let x = start;
+      while ((parent[x] ?? x) !== x) {
+        const p = parent[x] ?? x;
+        parent[x] = parent[p] ?? p;
+        x = parent[x] ?? x;
+      }
+      return x;
+    };
+    const edgeFirstFace = new Map<string, number>();
+    for (const fi of selected) {
+      const f = this.faces[fi];
+      if (!f) continue;
+      const k = f.length;
+      for (let i = 0; i < k; i += 1) {
+        const a = f[i] ?? 0;
+        const b = f[(i + 1) % k] ?? 0;
+        const [ca, cb] = canonEdge(a, b);
+        const key = edgeKey(ca, cb);
+        const firstFi = edgeFirstFace.get(key);
+        if (firstFi === undefined) {
+          edgeFirstFace.set(key, fi);
+          continue;
+        }
+        if (firstFi === fi) continue;
+        for (const v of [a, b]) {
+          const idA = cornerIds.get(pairKey(firstFi, v));
+          const idB = cornerIds.get(pairKey(fi, v));
+          if (idA === undefined || idB === undefined) continue;
+          const ra = find(idA);
+          const rb = find(idB);
+          if (ra !== rb) {
+            if (ra < rb) parent[rb] = ra;
+            else parent[ra] = rb;
+          }
+        }
+      }
+    }
 
-    const boundaryEdges: Array<[number, number]> = [];
+    const boundaryEdges: Array<[number, number, number]> = [];
     for (const fi of selected) {
       const f = this.faces[fi];
       if (!f) continue;
@@ -786,37 +831,65 @@ export class EditableMeshTs {
         const a = f[i] ?? 0;
         const b = f[(i + 1) % k] ?? 0;
         if (!directed.has(pairKey(b, a))) {
-          boundaryEdges.push([a, b]);
+          boundaryEdges.push([a, b, fi]);
         }
       }
     }
 
+    const vertexRoots = new Map<number, Set<number>>();
+    for (let id = 0; id < cornerVertex.length; id += 1) {
+      const v = cornerVertex[id] ?? 0;
+      const root = find(id);
+      const set = vertexRoots.get(v);
+      if (set) set.add(root);
+      else vertexRoots.set(v, new Set([root]));
+    }
+    const sortedVerts = Array.from(vertexRoots.keys()).sort((a, b) => a - b);
+    let newVertexCount = 0;
+    for (const v of sortedVerts) {
+      newVertexCount += vertexRoots.get(v)?.size ?? 0;
+    }
     ensureRoom(
       this.vertices.length,
-      uniqueVerts.length,
+      newVertexCount,
       this.faces.length,
       boundaryEdges.length
     );
 
-    const vMap = new Map<number, number>();
-    for (const v of uniqueVerts) {
-      const newIdx = this.vertices.length;
-      this.vertices.push(add3(this.vertAt(v), offset));
-      vMap.set(v, newIdx);
+    const dir = normalize3(avgN, [0, 1, 0]);
+    const offset = scale3(dir, distance);
+    const rootToNew = new Map<number, number>();
+    for (const v of sortedVerts) {
+      const roots = Array.from(vertexRoots.get(v) ?? []).sort((a, b) => a - b);
+      for (const root of roots) {
+        const newIdx = this.vertices.length;
+        this.vertices.push(add3(this.vertAt(v), offset));
+        rootToNew.set(root, newIdx);
+      }
+    }
+
+    const cornerNew = new Array<number>(cornerVertex.length).fill(0);
+    for (let id = 0; id < cornerVertex.length; id += 1) {
+      const root = find(id);
+      cornerNew[id] = rootToNew.get(root) ?? 0;
     }
 
     for (const fi of selected) {
       const f = this.faces[fi];
       if (!f) continue;
       for (let i = 0; i < f.length; i += 1) {
-        const mapped = vMap.get(f[i] ?? 0);
-        if (mapped !== undefined) f[i] = mapped;
+        const vi = f[i] ?? 0;
+        const id = cornerIds.get(pairKey(fi, vi));
+        if (id !== undefined) f[i] = cornerNew[id] ?? vi;
       }
     }
 
-    for (const [a, b] of boundaryEdges) {
-      const ma = vMap.get(a);
-      const mb = vMap.get(b);
+    for (const [a, b, fi] of boundaryEdges) {
+      const idA = cornerIds.get(pairKey(fi, a));
+      const idB = cornerIds.get(pairKey(fi, b));
+      if (idA === undefined || idB === undefined) continue;
+      const ma = cornerNew[idA];
+      const mb = cornerNew[idB];
       if (ma !== undefined && mb !== undefined) {
         this.faces.push([a, b, mb, ma]);
       }
@@ -962,6 +1035,8 @@ export class EditableMeshTs {
 
     // Pass 2: build updated face corner lists and record cornerMap[(fi, v)].
     const cornerMap = new Map<string, number>();
+    const cornerFanSeq = new Map<string, [number, number | null]>();
+    const cornerNext = new Map<string, number>();
     const fanCorners = new Map<number, number[]>();
     const newFaces: number[][] = [];
     for (let fi = 0; fi < this.faces.length; fi += 1) {
@@ -980,6 +1055,8 @@ export class EditableMeshTs {
         const prevSel = selectedMap.has(edgeKey(prev, v));
         const nextSel = selectedMap.has(edgeKey(v, next));
 
+        let seqFirst: number;
+        let seqSecond: number | null = null;
         if (prevSel && nextSel) {
           const pv = this.vertAt(v);
           const pPrev = this.vertAt(prev);
@@ -991,14 +1068,17 @@ export class EditableMeshTs {
           if (list) list.push(idx);
           else fanCorners.set(v, [idx]);
           nextRing.push(idx);
+          seqFirst = idx;
         } else if (prevSel) {
           const idx = getOrCreateSlide(v, next);
           cornerMap.set(pairKey(fi, v), idx);
           nextRing.push(idx);
+          seqFirst = idx;
         } else if (nextSel) {
           const idx = getOrCreateSlide(v, prev);
           cornerMap.set(pairKey(fi, v), idx);
           nextRing.push(idx);
+          seqFirst = idx;
         } else {
           const sPrev = prev !== v ? getOrCreateSlide(v, prev) : undefined;
           const sNext = next !== v ? getOrCreateSlide(v, next) : undefined;
@@ -1006,17 +1086,24 @@ export class EditableMeshTs {
             nextRing.push(sPrev);
             if (sNext !== sPrev) nextRing.push(sNext);
             cornerMap.set(pairKey(fi, v), sPrev);
+            seqFirst = sPrev;
+            seqSecond = sNext !== sPrev ? sNext : null;
           } else if (sPrev !== undefined) {
             nextRing.push(sPrev);
             cornerMap.set(pairKey(fi, v), sPrev);
+            seqFirst = sPrev;
           } else if (sNext !== undefined) {
             nextRing.push(sNext);
             cornerMap.set(pairKey(fi, v), sNext);
+            seqFirst = sNext;
           } else {
             nextRing.push(v);
             cornerMap.set(pairKey(fi, v), v);
+            seqFirst = v;
           }
         }
+        cornerFanSeq.set(pairKey(fi, v), [seqFirst, seqSecond]);
+        cornerNext.set(pairKey(fi, v), next);
       }
       pushFaceChecked(newFaces, nextRing);
     }
@@ -1058,8 +1145,74 @@ export class EditableMeshTs {
       if (!fanSet) continue;
       const fan = Array.from(fanSet).sort((a, b) => a - b);
       if (fan.length < 3) continue;
-      let avgN: Vec3Tuple = [0, 0, 0];
+
+      // Prefer the topological cyclic order of incident faces around v so the
+      // fan stays watertight even when vertex edits fold local geometry
+      // (geometric angle sorting can disagree with face connectivity).
+      let topological: number[] | null = null;
       const incident = vertFaces.get(v);
+      if (incident) {
+        const incidentUnique = Array.from(new Set(incident)).sort((a, b) => a - b);
+        const startFi = incidentUnique[0];
+        if (startFi !== undefined) {
+          const visited = new Set<number>();
+          const sequence: number[] = [];
+          let fi = startFi;
+          let complete = true;
+          for (;;) {
+            if (visited.has(fi)) {
+              complete = false;
+              break;
+            }
+            visited.add(fi);
+            const seq = cornerFanSeq.get(pairKey(fi, v));
+            if (!seq) {
+              complete = false;
+              break;
+            }
+            sequence.push(seq[0]);
+            if (seq[1] !== null) sequence.push(seq[1]);
+            const nextV = cornerNext.get(pairKey(fi, v));
+            if (nextV === undefined) {
+              complete = false;
+              break;
+            }
+            const nextFace = directedToFace.get(pairKey(nextV, v));
+            if (nextFace === undefined) {
+              complete = false;
+              break;
+            }
+            if (nextFace === startFi) break;
+            fi = nextFace;
+          }
+          if (complete && visited.size === incidentUnique.length) {
+            const deduped: number[] = [];
+            for (const idx of sequence) {
+              if (deduped.length === 0 || deduped[deduped.length - 1] !== idx) {
+                deduped.push(idx);
+              }
+            }
+            if (deduped.length > 1 && deduped[0] === deduped[deduped.length - 1]) {
+              deduped.pop();
+            }
+            // Walk order follows outgoing half-edges; reverse for consistent
+            // winding against the adjacent faces/quads.
+            deduped.reverse();
+            if (deduped.length === fan.length) {
+              const set = new Set(deduped);
+              if (set.size === fan.length && fan.every((idx) => set.has(idx))) {
+                topological = deduped;
+              }
+            }
+          }
+        }
+      }
+      if (topological) {
+        pushFaceChecked(newFaces, topological);
+        continue;
+      }
+
+      let avgN: Vec3Tuple = [0, 0, 0];
       if (incident) {
         for (const fi of incident) {
           const fn = origFaceNormals[fi];

@@ -38,7 +38,7 @@ use tokio::sync::{broadcast, mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 use yrs::types::ToJson;
-use yrs::updates::decoder::Decode;
+use yrs::updates::decoder::{Decode, Decoder, DecoderV1};
 use yrs::updates::encoder::Encode;
 use yrs::{Any, Doc, Map, Out, ReadTxn, StateVector, Transact, Update};
 
@@ -218,38 +218,37 @@ fn doc_from_update_bytes(bytes: &[u8]) -> Result<Doc, AppError> {
     Ok(doc)
 }
 
-/// Canonical JSON conversion used to compare node values across a Yrs update.
+/// Canonical, injective JSON projection of a [`yrs::Any`] value used to compare
+/// `scene.nodes` snapshots before and after an update.
+///
+/// Every `Any` variant carries an explicit type tag (and raw numeric/Buffer
+/// payloads) so distinct values — including non-JSON `Buffer`, `Undefined`,
+/// non-finite `Number` bit patterns, and `BigInt` — can never collapse to the
+/// same JSON value and hide a locked-node mutation (`AC-01`).
 fn any_to_canonical_json(value: &Any) -> serde_json::Value {
     match value {
-        Any::Null | Any::Undefined => serde_json::Value::Null,
-        Any::Bool(b) => serde_json::Value::Bool(*b),
-        Any::Number(n) => {
-            if n.is_finite() {
-                serde_json::Number::from_f64(*n)
-                    .map(serde_json::Value::Number)
-                    .unwrap_or(serde_json::Value::Null)
-            } else {
-                serde_json::Value::Null
-            }
-        }
-        Any::BigInt(i) => serde_json::json!(i),
-        Any::String(s) => serde_json::Value::String(s.to_string()),
-        Any::Array(items) => {
-            serde_json::Value::Array(items.iter().map(any_to_canonical_json).collect())
-        }
-        Any::Map(map) => {
-            let mut entries: Vec<(String, serde_json::Value)> = map
+        Any::Null => serde_json::json!(["null"]),
+        Any::Undefined => serde_json::json!(["undefined"]),
+        Any::Bool(b) => serde_json::json!(["bool", b]),
+        Any::Number(n) => serde_json::json!(["number", n.to_bits()]),
+        Any::BigInt(i) => serde_json::json!(["bigint", i.to_string()]),
+        Any::String(s) => serde_json::json!(["string", s.as_ref()]),
+        Any::Buffer(buf) => serde_json::json!(["buffer", hex::encode(buf.as_ref())]),
+        Any::Array(items) => serde_json::json!([
+            "array",
+            items
                 .iter()
-                .map(|(k, v)| (k.to_string(), any_to_canonical_json(v)))
+                .map(any_to_canonical_json)
+                .collect::<Vec<serde_json::Value>>()
+        ]),
+        Any::Map(map) => {
+            let mut entries: Vec<(&str, serde_json::Value)> = map
+                .iter()
+                .map(|(k, v)| (k.as_ref(), any_to_canonical_json(v)))
                 .collect();
-            entries.sort_by(|a, b| a.0.cmp(&b.0));
-            let mut object = serde_json::Map::new();
-            for (k, v) in entries {
-                object.insert(k, v);
-            }
-            serde_json::Value::Object(object)
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            serde_json::json!(["map", entries])
         }
-        _ => serde_json::Value::Null,
     }
 }
 
@@ -269,6 +268,22 @@ fn snapshot_scene_nodes(doc: &Doc) -> BTreeMap<String, String> {
         out.insert(key.to_string(), canonical);
     }
     out
+}
+
+/// Strictly decodes a Yrs v1 update, rejecting malformed or trailing-garbage bytes (`AC-01`).
+fn decode_yrs_update_v1_strict(bytes: &[u8]) -> Result<Update, String> {
+    let mut decoder = DecoderV1::from(bytes);
+    let update = Update::decode(&mut decoder).map_err(|e| e.to_string())?;
+    let trailing_len = decoder
+        .read_to_end()
+        .map_err(|e| e.to_string())?
+        .len();
+    if trailing_len != 0 {
+        return Err(format!(
+            "{trailing_len} trailing byte(s) after Yrs v1 update"
+        ));
+    }
+    Ok(update)
 }
 
 /// Derives the exact set of `scene.nodes` keys added, removed, or modified by
@@ -294,7 +309,7 @@ pub fn extract_touched_node_paths(
 
     let before = snapshot_scene_nodes(&temp);
 
-    let update = Update::decode_v1(update_bytes).map_err(|e| AppError::BadRequest {
+    let update = decode_yrs_update_v1_strict(update_bytes).map_err(|e| AppError::BadRequest {
         code: "ERR_INVALID_YRS_UPDATE",
         message: format!("failed to decode Yrs v1 update: {e}"),
     })?;
@@ -1139,7 +1154,7 @@ impl WsHub {
         }
 
         // Validate Yrs v1 binary update synchronously and drop `!Send` Update before any `.await`
-        let _ = Update::decode_v1(update_bytes).map_err(|e| AppError::BadRequest {
+        decode_yrs_update_v1_strict(update_bytes).map_err(|e| AppError::BadRequest {
             code: "ERR_INVALID_YRS_UPDATE",
             message: format!("failed to decode Yrs v1 update: {e}"),
         })?;
