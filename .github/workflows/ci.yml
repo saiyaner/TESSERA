@@ -1,0 +1,171 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (tests + clippy)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Workspace library tests
+        run: cargo test --workspace --lib --locked
+
+      - name: shared-protocol integration tests
+        run: cargo test -p shared-protocol --test protocol_tests --locked
+
+      - name: wasm-inspector integration tests
+        run: cargo test -p wasm-inspector --test inspector_tests --locked
+
+      - name: shared-protocol WS protocol fuzz tests
+        run: cargo test -p shared-protocol --test ws_fuzz_tests --locked
+
+      - name: wasm-mesh-kernel property fuzz tests
+        run: cargo test -p wasm-mesh-kernel --test fuzz_property_tests --locked
+
+      - name: asset-worker sanitizer fuzz tests
+        run: cargo test -p asset-worker --test sanitizer_fuzz_tests --locked
+
+      - name: sync-server 3-way merge stress tests
+        run: cargo test -p sync-server --test merge_stress_tests --locked
+
+      - name: wasm-mesh-kernel benchmark tests
+        run: cargo test -p wasm-mesh-kernel --test mesh_bench_tests --locked
+
+      - name: wasm-mesh-kernel adversarial geometry tests
+        run: cargo test -p wasm-mesh-kernel --test adversarial_geometry_tests --locked
+
+      - name: asset-worker performance tests
+        run: cargo test -p asset-worker --test worker_perf_tests --locked
+
+      - name: asset-worker chaos tests
+        run: cargo test -p asset-worker --test worker_chaos_tests --locked
+
+      - name: sync-server collab merge benchmark
+        run: cargo test -p sync-server --test collab_merge_bench --locked
+
+      - name: sync-server upload performance tests
+        run: cargo test -p sync-server --test upload_perf_tests --locked
+
+      - name: sync-server security negative matrix
+        run: cargo test -p sync-server --test security_negative_matrix --locked
+
+      - name: sync-server collab chaos tests
+        run: cargo test -p sync-server --test collab_chaos_tests --locked
+
+      - name: sync-server OpenAPI contract tests
+        run: cargo test -p sync-server --test openapi_contract_tests --locked
+
+      - name: sync-server security headers tests
+        run: cargo test -p sync-server --test security_headers_tests --locked
+
+      - name: Clippy (all targets, deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  web:
+    name: Web (typecheck, unit tests, build)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Web unit tests
+        run: npm run test:web
+
+      - name: Production build
+        run: npm run build
+
+      - name: Check bundle budget and sandbox fixture exclusion
+        run: npm run check:bundle-budget
+
+      - name: Verify sandbox fixtures are excluded from the production entry bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          entry_path="$(grep -oE '/assets/index-[^"]+\.js' apps/web/dist/index.html | head -n 1)"
+          if [ -z "$entry_path" ]; then
+            echo "::error::Could not locate the production entry chunk in apps/web/dist/index.html"
+            exit 1
+          fi
+          entry_file="apps/web/dist${entry_path}"
+          echo "Checking production entry chunk: ${entry_file}"
+          if grep -qF 'org-0001-tessera-automotive' "$entry_file"; then
+            echo "::error::Sandbox fixtures leaked into the production entry chunk (${entry_file})"
+            exit 1
+          fi
+          echo "OK: sandbox fixtures are excluded from the production entry bundle."
+
+      - name: Verify checked-in WASM artifact checksums
+        run: npm run verify:wasm
+
+  playwright-sandbox-smoke:
+    name: Playwright E2E (sandbox smoke)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+
+      - name: Install root dependencies
+        run: npm ci
+
+      - name: Install web dependencies
+        working-directory: apps/web
+        run: npm ci
+
+      - name: Install Playwright Chromium
+        working-directory: apps/web
+        run: npx playwright install --with-deps chromium
+
+      - name: Run sandbox smoke E2E tests
+        run: npm --prefix apps/web run test:e2e:sandbox

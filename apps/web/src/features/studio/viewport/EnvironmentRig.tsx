@@ -1,5 +1,5 @@
 import { useThree } from "@react-three/fiber";
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import type { SceneEnvironmentData } from "../../../sync/yjsSceneBinding";
 import { FloorReflection } from "./FloorReflection";
@@ -396,9 +396,26 @@ export function releaseRoomEnvironmentPmrem(
   }
 }
 
-export function invalidateRoomEnvironmentPmrem(gl: THREE.WebGLRenderer): void {
+export function invalidateRoomEnvironmentPmrem(
+  gl: THREE.WebGLRenderer,
+  preset?: SceneEnvironmentData["preset"]
+): void {
   const byPreset = pmremCache.get(gl);
   if (!byPreset) return;
+
+  if (preset) {
+    const entry = byPreset.get(preset);
+    if (!entry) return;
+    if (entry.disposeTimer !== null) {
+      clearTimeout(entry.disposeTimer);
+      entry.disposeTimer = null;
+    }
+    byPreset.delete(preset);
+    entry.target.dispose();
+    if (byPreset.size === 0) pmremCache.delete(gl);
+    return;
+  }
+
   for (const entry of byPreset.values()) {
     if (entry.disposeTimer !== null) {
       clearTimeout(entry.disposeTimer);
@@ -484,30 +501,109 @@ const GRID_FRAG = /* glsl */ `
   }
 `;
 
+export const MAX_SHADOW_CASTING_LIGHTS = 2;
+
+/**
+ * Caps simultaneously active shadow-casting lights so scene edits cannot
+ * trigger unbounded shadow-map work (especially 6-face point lights). The
+ * studio key light always keeps its slot and expensive point lights are
+ * deprioritized behind directional/spot lights.
+ */
+export function capShadowCastingLights(
+  root: THREE.Object3D,
+  maxLights: number = MAX_SHADOW_CASTING_LIGHTS
+): number {
+  const candidates: THREE.Light[] = [];
+  root.traverse((obj) => {
+    if ((obj as THREE.Light).isLight !== true) return;
+    const light = obj as THREE.Light;
+    if (!light.castShadow) return;
+    if (light.userData?.isStudioProbeOnly === true) return;
+    candidates.push(light);
+  });
+  if (candidates.length <= maxLights) return 0;
+
+  const priority = (light: THREE.Light): number => {
+    if (light.userData?.isStudioKeyLight === true) return 0;
+    if ((light as THREE.PointLight).isPointLight === true) return 2;
+    return 1;
+  };
+  candidates.sort((a, b) => priority(a) - priority(b));
+
+  let disabled = 0;
+  for (let i = Math.max(0, maxLights); i < candidates.length; i += 1) {
+    const light = candidates[i];
+    if (light && light.castShadow) {
+      light.castShadow = false;
+      disabled += 1;
+    }
+  }
+  return disabled;
+}
+
 export function EnvironmentRig({
   environment,
+  contextEpoch = 0,
+  isOrbiting = false,
 }: {
   environment: SceneEnvironmentData;
+  /** Incremented on `webglcontextrestored` so PMREM/HDRI resources rebuild. */
+  contextEpoch?: number;
+  /** Forwarded to the planar reflection so it pauses its scene pass on orbit. */
+  isOrbiting?: boolean;
 }) {
-  const { gl, scene, invalidate } = useThree();
+  const gl = useThree((state) => state.gl);
+  const scene = useThree((state) => state.scene);
+  const invalidate = useThree((state) => state.invalidate);
   const cfg = ENV_PRESETS[environment.preset] ?? ENV_PRESETS.studio_softbox;
 
+  const presetRef = useRef(environment.preset);
+  presetRef.current = environment.preset;
+
+  // Declared BEFORE the acquire effect: on a contextEpoch change React runs all
+  // cleanups first (old PMREM released) and then setups in order, so this
+  // disposes the stale cached target before a fresh PMREM is acquired below.
   useEffect(() => {
-    const renderTarget = acquireRoomEnvironmentPmrem(gl, environment.preset);
+    invalidateRoomEnvironmentPmrem(gl, presetRef.current);
+  }, [gl, contextEpoch]);
+
+  useEffect(() => {
+    const preset = environment.preset;
+    const renderTarget = acquireRoomEnvironmentPmrem(gl, preset);
     const prevEnv = scene.environment;
     scene.environment = renderTarget.texture;
     // Rotate env so the key softbox sits camera-left like a real studio shot.
-    scene.environmentRotation = new THREE.Euler(0, 0.65, 0);
+    scene.environmentRotation.set(0, 0.65, 0);
     invalidate();
 
     return () => {
       if (scene.environment === renderTarget.texture) {
         scene.environment = prevEnv;
-        scene.environmentRotation = new THREE.Euler();
+        scene.environmentRotation.set(0, 0, 0);
       }
-      releaseRoomEnvironmentPmrem(gl, environment.preset);
+      releaseRoomEnvironmentPmrem(gl, preset);
     };
-  }, [gl, scene, environment.preset, invalidate]);
+  }, [gl, scene, environment.preset, contextEpoch, invalidate]);
+
+  // Shadow maps render on demand rather than every frame.
+  useEffect(() => {
+    const shadowMap = gl.shadowMap;
+    const prevAutoUpdate = shadowMap.autoUpdate;
+    shadowMap.autoUpdate = false;
+    shadowMap.needsUpdate = true;
+    return () => {
+      shadowMap.autoUpdate = prevAutoUpdate;
+    };
+  }, [gl]);
+
+  // Light rig / context changes invalidate the frozen shadow map; cap shadow
+  // casters so user point lights cannot blow past the shadow pass budget.
+  useEffect(() => {
+    capShadowCastingLights(scene);
+    gl.shadowMap.autoUpdate = false;
+    gl.shadowMap.needsUpdate = true;
+    invalidate();
+  }, [gl, scene, environment.preset, contextEpoch, invalidate]);
 
   useEffect(() => {
     gl.toneMappingExposure = environment.exposure;
@@ -583,6 +679,7 @@ export function EnvironmentRig({
         intensity={cfg.keyIntensity}
         color={cfg.keyColor}
         castShadow
+        userData={{ isStudioKeyLight: true }}
         shadow-mapSize={[2048, 2048]}
         shadow-camera-near={0.5}
         shadow-camera-far={28}
@@ -616,7 +713,11 @@ export function EnvironmentRig({
       </mesh>
 
       {/* Blurred planar floor reflection (polished studio floor, Blender-like contact reflection) */}
-      <FloorReflection opacity={Math.min(0.42, cfg.shadowOpacity * 0.65)} />
+      <FloorReflection
+        opacity={Math.min(0.42, cfg.shadowOpacity * 0.65)}
+        contextEpoch={contextEpoch}
+        isOrbiting={isOrbiting}
+      />
 
       {/* Real ground shadow catcher anchoring objects to the studio floor */}
       <mesh

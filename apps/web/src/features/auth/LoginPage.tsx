@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Box, KeyRound, ShieldCheck, Sparkles } from "lucide-react";
 import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
-import { getQueryParam, navigateTo } from "../../router/useAppRouter";
+import { getQueryParam, navigateTo, sanitizeNextPath } from "../../router/useAppRouter";
+import { isSandboxEnabled } from "../../sandbox/runtime";
 import { useAuthStore } from "../../store/useAuthStore";
 
 export function LoginPage() {
@@ -11,17 +12,16 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [totp, setTotp] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [sandboxLoading, setSandboxLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const sandboxAvailable = isSandboxEnabled();
 
-  const destination = () => {
-    const next = getQueryParam("next");
-    if (next && next.startsWith("/") && !next.startsWith("//")) return next;
-    return "/dashboard";
-  };
+  const destination = () => sanitizeNextPath(getQueryParam("next"));
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const submitLogin = async () => {
+    if (submitting) return;
     setSubmitting(true);
+    setErrorMsg(null);
     try {
       const err = await loginAccountAsync(email, password, totp);
       if (err) {
@@ -30,14 +30,34 @@ export function LoginPage() {
       }
       setErrorMsg(null);
       navigateTo(destination(), true);
+    } catch {
+      setErrorMsg("Gagal menghubungi server autentikasi. Coba lagi.");
     } finally {
       setSubmitting(false);
     }
   };
 
-  const handleSandboxPreview = () => {
-    enterDemoSandbox();
-    navigateTo(destination(), true);
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submitLogin();
+  };
+
+  const handleSandboxPreview = async () => {
+    if (sandboxLoading) return;
+    setSandboxLoading(true);
+    setErrorMsg(null);
+    try {
+      await enterDemoSandbox();
+      if (!useAuthStore.getState().isDemoSandbox) {
+        setErrorMsg("UI Sandbox Mode tidak tersedia pada build ini.");
+        return;
+      }
+      navigateTo(destination(), true);
+    } catch {
+      setErrorMsg("Gagal memuat UI Sandbox Mode. Coba lagi.");
+    } finally {
+      setSandboxLoading(false);
+    }
   };
 
   return (
@@ -87,13 +107,12 @@ export function LoginPage() {
           <div className="my-8 space-y-3 border border-[#242429] bg-[#111113] p-4 font-telemetry text-label">
             <div className="flex items-center justify-between border-b border-[#242429] pb-2">
               <span className="text-[#9898A0]">SESSION SECURITY</span>
-              <StatusDot tone="sage" label="ED25519 + TOTP MFA" />
+              <StatusDot tone="cyan" label="ED25519 + TOTP MFA" />
             </div>
             <div className="space-y-1 text-[#9898A0]">
               <div>auth_kdf = Argon2id (64 MiB, 3 iter)</div>
               <div>tenant_guard = PostgreSQL FORCE RLS</div>
               <div>credential_storage = Zero Client Secrets</div>
-              <div>sandbox_mode = UI Preview (Non-Production)</div>
             </div>
           </div>
 
@@ -111,19 +130,32 @@ export function LoginPage() {
 
         {/* Right Login Form */}
         <div className="flex items-center justify-center p-6 sm:p-12 lg:col-span-7">
-          <form onSubmit={handleSubmit} className="w-full max-w-md space-y-4">
+          <form onSubmit={handleSubmit} aria-busy={submitting} className="w-full max-w-md space-y-4">
             <div>
               <h2 className="text-heading font-semibold tracking-[-0.02em] text-[#EDEDEC]">
                 Sign In to TESSERA
               </h2>
               <p className="mt-1 text-label text-[#9898A0]">
-                Masuk menggunakan akun terverifikasi server Anda atau buka pratinjau UI Sandbox terisolasi.
+                {sandboxAvailable
+                  ? "Masuk menggunakan akun terverifikasi server Anda atau buka pratinjau UI Sandbox terisolasi."
+                  : "Masuk menggunakan akun yang terverifikasi oleh sync-server."}
               </p>
             </div>
 
             {errorMsg ? (
-              <div className="rounded-[4px] border border-[#F87171]/40 bg-[#161619] px-3 py-2 font-telemetry text-label text-[#F87171]">
-                {errorMsg}
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#F87171]/40 bg-[#161619] px-3 py-2 font-telemetry text-label text-[#F87171]"
+              >
+                <span className="min-w-0 flex-1 break-words">{errorMsg}</span>
+                <GhostButton
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void submitLogin()}
+                  className="h-[28px] px-2 text-label"
+                >
+                  Coba Lagi
+                </GhostButton>
               </div>
             ) : null}
 
@@ -140,7 +172,16 @@ export function LoginPage() {
             </label>
 
             <label className="grid gap-1 text-label text-[#9898A0]">
-              Password
+              <span className="flex items-center justify-between">
+                Password
+                <button
+                  type="button"
+                  onClick={() => navigateTo("/forgot-password")}
+                  className="font-medium text-[#9898A0] underline hover:text-[#F2542D]"
+                >
+                  Lupa password?
+                </button>
+              </span>
               <input
                 type="password"
                 required
@@ -172,14 +213,19 @@ export function LoginPage() {
                 <ArrowRight className="h-3.5 w-3.5" />
               </PrimaryButton>
 
-              <GhostButton
-                type="button"
-                onClick={handleSandboxPreview}
-                className="h-[38px] w-full justify-center"
-              >
-                <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
-                Enter UI Sandbox Mode (Offline Preview)
-              </GhostButton>
+              {sandboxAvailable ? (
+                <GhostButton
+                  type="button"
+                  disabled={sandboxLoading}
+                  onClick={() => void handleSandboxPreview()}
+                  className="h-[38px] w-full justify-center"
+                >
+                  <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
+                  {sandboxLoading
+                    ? "Memuat Sandbox..."
+                    : "Enter UI Sandbox Mode (Offline Preview)"}
+                </GhostButton>
+              ) : null}
             </div>
 
             <div className="border-t border-[#242429] pt-4 text-center text-label text-[#9898A0]">

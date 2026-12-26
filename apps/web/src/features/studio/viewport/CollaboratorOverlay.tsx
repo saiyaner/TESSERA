@@ -3,7 +3,12 @@ import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import type { RemoteCursor } from "../../../sandbox/fixtures";
 import type { SceneGraphNode } from "../../../store/useSceneDocStore";
-import { studioSceneRegistry } from "./SceneRegistry";
+import { useSceneRegistry } from "./SceneRegistry";
+
+// Hoisted scratch objects reused by outline rebuilds (never allocated in render loops).
+const OUTLINE_POS = new THREE.Vector3();
+const OUTLINE_QUAT = new THREE.Quaternion();
+const OUTLINE_SCL = new THREE.Vector3();
 
 const OUTLINE_VERT = /* glsl */ `
   uniform float uThickness;
@@ -115,6 +120,7 @@ function NodeSilhouetteOutline({
 }) {
   const containerRef = useRef<THREE.Group | null>(null);
   const { invalidate } = useThree();
+  const registry = useSceneRegistry();
 
   const outlineMaterial = useMemo(
     () =>
@@ -172,13 +178,13 @@ function NodeSilhouetteOutline({
       }
     };
 
-    const pos = new THREE.Vector3();
-    const quat = new THREE.Quaternion();
-    const scl = new THREE.Vector3();
+    const pos = OUTLINE_POS;
+    const quat = OUTLINE_QUAT;
+    const scl = OUTLINE_SCL;
 
     const rebuild = (allowRetry: boolean) => {
       clearContainer();
-      const targetObj = studioSceneRegistry.getObject(nodeId);
+      const targetObj = registry.getObject(nodeId);
       if (!targetObj) {
         if (allowRetry) {
           rafId = window.requestAnimationFrame(() => {
@@ -234,7 +240,7 @@ function NodeSilhouetteOutline({
       }
       clearContainer();
     };
-  }, [nodeId, transformKey, sceneVersion, color, opacity, outlineMaterial, invalidate]);
+  }, [nodeId, transformKey, sceneVersion, color, opacity, outlineMaterial, invalidate, registry]);
 
   return <group ref={containerRef} userData={{ isStudioHelper: true }} />;
 }
@@ -255,12 +261,27 @@ export function CollaboratorOverlay({
   selectedNodeIds: string[];
   sceneVersion?: number;
 }) {
-  const nodesById = useMemo(() => new Map(nodes.map((n) => [n.id, n])), [nodes]);
-  const lockedNodes = nodes.filter((n) => n.visible && n.lockedBy !== null);
-  const selectedVisibleIds = selectedNodeIds.filter((id) => {
-    const n = nodesById.get(id);
-    return Boolean(n && n.visible);
-  });
+  const nodesById = useMemo(() => {
+    const map = new Map<string, SceneGraphNode>();
+    for (const n of nodes) map.set(n.id, n);
+    return map;
+  }, [nodes]);
+
+  const transformKeysById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const n of nodes) map.set(n.id, buildNodeTransformKey(n));
+    return map;
+  }, [nodes]);
+
+  const lockedNodes = useMemo(
+    () => nodes.filter((n) => n.visible && n.lockedBy !== null),
+    [nodes]
+  );
+
+  const selectedVisibleIds = useMemo(
+    () => selectedNodeIds.filter((id) => Boolean(nodesById.get(id)?.visible)),
+    [selectedNodeIds, nodesById]
+  );
 
   return (
     <group userData={{ isStudioHelper: true }}>
@@ -275,7 +296,7 @@ export function CollaboratorOverlay({
           color={node.lockedBy?.color ?? "#22D3EE"}
           opacity={0.78}
           thickness={0.016}
-          transformKey={buildNodeTransformKey(node)}
+          transformKey={transformKeysById.get(node.id) ?? "missing"}
           sceneVersion={sceneVersion}
         />
       ))}
@@ -287,7 +308,7 @@ export function CollaboratorOverlay({
           color="#F2542D"
           opacity={0.95}
           thickness={0.022}
-          transformKey={buildNodeTransformKey(nodesById.get(id))}
+          transformKey={transformKeysById.get(id) ?? "missing"}
           sceneVersion={sceneVersion}
         />
       ))}

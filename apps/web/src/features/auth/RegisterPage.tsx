@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { ArrowLeft, ArrowRight, Box, Building2, ShieldCheck, Sparkles, UserPlus } from "lucide-react";
 import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
 import { navigateTo } from "../../router/useAppRouter";
+import { isSandboxEnabled } from "../../sandbox/runtime";
 import { useAuthStore } from "../../store/useAuthStore";
 
 export function RegisterPage() {
@@ -14,12 +15,35 @@ export function RegisterPage() {
   const [confirmPassword, setConfirmPassword] = useState("");
   const [enableMfa, setEnableMfa] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [sandboxLoading, setSandboxLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [retryable, setRetryable] = useState(false);
+  const sandboxAvailable = isSandboxEnabled();
 
-  const handleSubmit = async (e: FormEvent) => {
-    e.preventDefault();
+  const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+  const submitRegistration = async () => {
+    if (submitting) return;
+    setErrorMsg(null);
+    setRetryable(false);
+    if (password.length < 8) {
+      setErrorMsg("Password minimal 8 karakter.");
+      return;
+    }
     if (password !== confirmPassword) {
       setErrorMsg("Konfirmasi password tidak cocok.");
+      return;
+    }
+    if (!EMAIL_RE.test(email.trim())) {
+      setErrorMsg("Masukkan alamat email yang valid.");
+      return;
+    }
+    if (displayName.trim().length < 2) {
+      setErrorMsg("Nama lengkap minimal 2 karakter.");
+      return;
+    }
+    if (orgName.trim().length < 2) {
+      setErrorMsg("Nama organisasi minimal 2 karakter.");
       return;
     }
     setSubmitting(true);
@@ -33,12 +57,40 @@ export function RegisterPage() {
       });
       if (err) {
         setErrorMsg(err);
+        setRetryable(true);
         return;
       }
       setErrorMsg(null);
       navigateTo("/dashboard", true);
+    } catch {
+      setErrorMsg("Gagal mendaftarkan akun. Periksa koneksi lalu coba lagi.");
+      setRetryable(true);
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    void submitRegistration();
+  };
+
+  const handleSandboxPreview = async () => {
+    if (sandboxLoading) return;
+    setSandboxLoading(true);
+    setErrorMsg(null);
+    setRetryable(false);
+    try {
+      await enterDemoSandbox();
+      if (!useAuthStore.getState().isDemoSandbox) {
+        setErrorMsg("UI Sandbox Mode tidak tersedia pada build ini.");
+        return;
+      }
+      navigateTo("/dashboard", true);
+    } catch {
+      setErrorMsg("Gagal memuat UI Sandbox Mode. Coba lagi.");
+    } finally {
+      setSandboxLoading(false);
     }
   };
 
@@ -88,7 +140,7 @@ export function RegisterPage() {
           <div className="my-8 space-y-3 border border-[#242429] bg-[#111113] p-4">
             <div className="flex items-center justify-between border-b border-[#242429] pb-2 font-telemetry text-label">
               <span className="text-[#9898A0]">INCLUDED ON SIGN UP</span>
-              <StatusDot tone="sage" label="PRO WORKSPACE" />
+              <StatusDot tone="cyan" label="STARTER WORKSPACE" />
             </div>
             <ul className="space-y-2 text-label text-[#9898A0]">
               <li className="flex items-center gap-2">
@@ -96,7 +148,7 @@ export function RegisterPage() {
                 Isolated Multi-Tenant Organization &amp; 100 GB S3 Quota
               </li>
               <li className="flex items-center gap-2">
-                <ShieldCheck className="h-3.5 w-3.5 text-[#34D399]" />
+                <ShieldCheck className="h-3.5 w-3.5 text-[#F2542D]" />
                 ORG_OWNER role dengan izin 6-Gate Release Sign-Off
               </li>
               <li className="flex items-center gap-2">
@@ -120,7 +172,7 @@ export function RegisterPage() {
 
         {/* Right Registration Form */}
         <div className="flex items-center justify-center p-6 sm:p-12 lg:col-span-7">
-          <form onSubmit={handleSubmit} className="w-full max-w-md space-y-3.5">
+          <form onSubmit={handleSubmit} aria-busy={submitting} className="w-full max-w-md space-y-3.5">
             <div>
               <h2 className="text-heading font-semibold tracking-[-0.02em] text-[#EDEDEC]">
                 Register Studio Account
@@ -131,8 +183,21 @@ export function RegisterPage() {
             </div>
 
             {errorMsg ? (
-              <div className="rounded-[4px] border border-[#F87171]/40 bg-[#161619] px-3 py-2 font-telemetry text-label text-[#F87171]">
-                {errorMsg}
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-[4px] border border-[#F87171]/40 bg-[#161619] px-3 py-2 font-telemetry text-label text-[#F87171]"
+              >
+                <span className="min-w-0 flex-1 break-words">{errorMsg}</span>
+                {retryable ? (
+                  <GhostButton
+                    type="button"
+                    disabled={submitting}
+                    onClick={() => void submitRegistration()}
+                    className="h-[28px] px-2 text-label"
+                  >
+                    Coba Lagi
+                  </GhostButton>
+                ) : null}
               </div>
             ) : null}
 
@@ -172,7 +237,7 @@ export function RegisterPage() {
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="grid gap-1 text-label text-[#9898A0]">
-                Password (min 6 chars)
+                Password (min 8 chars)
                 <input
                   type="password"
                   required
@@ -211,17 +276,19 @@ export function RegisterPage() {
               <ArrowRight className="h-3.5 w-3.5" />
             </PrimaryButton>
 
-            <GhostButton
-              type="button"
-              onClick={() => {
-                enterDemoSandbox();
-                navigateTo("/dashboard", true);
-              }}
-              className="h-[38px] w-full justify-center"
-            >
-              <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
-              Enter UI Sandbox Mode (Offline Preview)
-            </GhostButton>
+            {sandboxAvailable ? (
+              <GhostButton
+                type="button"
+                disabled={sandboxLoading}
+                onClick={() => void handleSandboxPreview()}
+                className="h-[38px] w-full justify-center"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-[#F2542D]" />
+                {sandboxLoading
+                  ? "Memuat Sandbox..."
+                  : "Enter UI Sandbox Mode (Offline Preview)"}
+              </GhostButton>
+            ) : null}
 
             <div className="border-t border-[#242429] pt-4 text-center text-label text-[#9898A0]">
               Sudah punya akun?{" "}

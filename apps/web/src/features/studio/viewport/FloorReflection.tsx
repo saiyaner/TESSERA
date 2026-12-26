@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { useThree } from "@react-three/fiber";
 import * as THREE from "three";
 import { Reflector } from "three/examples/jsm/objects/Reflector.js";
@@ -72,49 +72,134 @@ const FloorReflectionShader = {
   `,
 };
 
+/** Stable default tint — module-scoped so default props never churn memo deps. */
+export const DEFAULT_TINT: [number, number, number] = [0.92, 0.94, 0.98];
+export const MAX_FLOOR_REFLECTION_RT_SIZE = 512;
+const MIN_FLOOR_REFLECTION_RT_SIZE = 256;
+const REFLECTION_PLANE_SIZE = 28;
+
+/**
+ * Planar reflection render target is capped at 512px (instead of the previous
+ * 2048² HalfFloat target) and bounded by device pixel ratio.
+ */
+export function resolveFloorReflectionRtSize(pixelRatio: number): number {
+  const dpr = Number.isFinite(pixelRatio) && pixelRatio > 0 ? pixelRatio : 1;
+  return Math.min(
+    MAX_FLOOR_REFLECTION_RT_SIZE,
+    Math.max(MIN_FLOOR_REFLECTION_RT_SIZE, Math.round(MAX_FLOOR_REFLECTION_RT_SIZE * dpr))
+  );
+}
+
+/**
+ * StrictMode-safe disposal: a cleanup schedules disposal on the next tick and
+ * a remount of the same reflector (React 18/19 StrictMode double-invoke)
+ * cancels it, so a live RT/geometry is never torn down between simulated
+ * unmount/remount.
+ */
+const pendingReflectorDisposals = new WeakMap<Reflector, ReturnType<typeof setTimeout>>();
+
+function cancelReflectorDisposal(reflector: Reflector): void {
+  const timer = pendingReflectorDisposals.get(reflector);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    pendingReflectorDisposals.delete(reflector);
+  }
+}
+
+function scheduleReflectorDisposal(reflector: Reflector): void {
+  if (pendingReflectorDisposals.has(reflector)) return;
+  const timer = setTimeout(() => {
+    pendingReflectorDisposals.delete(reflector);
+    reflector.dispose();
+    reflector.geometry.dispose();
+  }, 0);
+  pendingReflectorDisposals.set(reflector, timer);
+}
+
 export interface FloorReflectionProps {
   /** Reflection tint / brightness multiplier (default slightly cool studio floor). */
   tint?: [number, number, number];
   /** Max reflection opacity (0..1). */
   opacity?: number;
+  /** Incremented when the WebGL context is restored; rebuilds the reflector RT. */
+  contextEpoch?: number;
+  /** While orbiting, planar reflection rendering is paused to keep frames cheap. */
+  isOrbiting?: boolean;
 }
 
 export function FloorReflection({
-  tint = [0.92, 0.94, 0.98],
+  tint = DEFAULT_TINT,
   opacity = 0.34,
+  contextEpoch = 0,
+  isOrbiting = false,
 }: FloorReflectionProps) {
-  const { gl } = useThree();
+  const gl = useThree((state) => state.gl);
+  const invalidate = useThree((state) => state.invalidate);
 
+  const isOrbitingRef = useRef(isOrbiting);
+  isOrbitingRef.current = isOrbiting;
+
+  // Reflector (geometry + HalfFloat WebGLRenderTarget + shader material) is
+  // rebuilt ONLY when the renderer or context epoch changes.
   const reflector = useMemo(() => {
-    const geometry = new THREE.PlaneGeometry(28, 28);
-    const size = 1024;
+    const geometry = new THREE.PlaneGeometry(REFLECTION_PLANE_SIZE, REFLECTION_PLANE_SIZE);
+    const rtSize = resolveFloorReflectionRtSize(gl.getPixelRatio());
     const r = new Reflector(geometry, {
       clipBias: 0.003,
-      textureWidth: size * Math.max(1, gl.getPixelRatio()),
-      textureHeight: size * Math.max(1, gl.getPixelRatio()),
+      textureWidth: rtSize,
+      textureHeight: rtSize,
       color: 0xffffff,
       multisample: 0,
       shader: FloorReflectionShader,
     });
+    const mat = r.material as THREE.ShaderMaterial;
+    mat.transparent = true;
+    mat.depthWrite = false;
+
+    // Pause the extra planar scene pass while the user is orbiting; the last
+    // captured reflection remains on screen and refreshes once orbit settles.
+    const baseOnBeforeRender = r.onBeforeRender.bind(r);
+    r.onBeforeRender = (renderer, scene, camera, geom, material, group) => {
+      if (isOrbitingRef.current) return;
+      baseOnBeforeRender(renderer, scene, camera, geom, material, group);
+    };
+
     r.rotation.x = -Math.PI / 2;
     r.position.set(0, -0.7215, 0);
     r.userData = { isStudioHelper: true };
     r.name = "tessera_floor_reflection";
     return r;
-  }, [gl]);
+  }, [gl, contextEpoch]);
 
+  // Uniform-only updates: never touches RT lifecycle, and depends on tint
+  // primitives so fresh-but-equal tint arrays from parents are a no-op.
+  const tintR = tint[0];
+  const tintG = tint[1];
+  const tintB = tint[2];
   useEffect(() => {
     const mat = reflector.material as THREE.ShaderMaterial;
-    mat.transparent = true;
-    mat.depthWrite = false;
-    mat.uniforms.uOpacity!.value = opacity;
-    const c = mat.uniforms.color!.value as THREE.Color | null;
-    if (c) c.setRGB(tint[0], tint[1], tint[2]);
+    const opacityUniform = mat.uniforms.uOpacity;
+    if (opacityUniform) opacityUniform.value = opacity;
+    const colorUniform = mat.uniforms.color;
+    const color = colorUniform?.value;
+    if (color && typeof color === "object" && "setRGB" in color) {
+      (color as THREE.Color).setRGB(tintR, tintG, tintB);
+    }
+    invalidate();
+  }, [reflector, opacity, tintR, tintG, tintB, invalidate]);
+
+  // Unmount/rebuild-only disposal, keyed strictly on the reflector instance.
+  useEffect(() => {
+    cancelReflectorDisposal(reflector);
     return () => {
-      reflector.dispose();
-      reflector.geometry.dispose();
+      scheduleReflectorDisposal(reflector);
     };
-  }, [reflector, opacity, tint]);
+  }, [reflector]);
+
+  // Refresh the frozen reflection once orbiting ends (demand render loop).
+  useEffect(() => {
+    if (!isOrbiting) invalidate();
+  }, [isOrbiting, invalidate]);
 
   return <primitive object={reflector} />;
 }

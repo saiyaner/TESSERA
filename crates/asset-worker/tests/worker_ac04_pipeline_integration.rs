@@ -53,11 +53,11 @@ fn make_png_header(w: u32, h: u32, pad_bytes: usize) -> Vec<u8> {
 
 fn pack_glb(json_str: &str, bin_data: &[u8]) -> Vec<u8> {
     let mut json_bytes = json_str.as_bytes().to_vec();
-    while json_bytes.len() % 4 != 0 {
+    while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(0x20);
     }
     let mut bin_bytes = bin_data.to_vec();
-    while bin_bytes.len() % 4 != 0 {
+    while !bin_bytes.len().is_multiple_of(4) {
         bin_bytes.push(0x00);
     }
     let total_len = 12 + 8 + json_bytes.len() + if bin_bytes.is_empty() { 0 } else { 8 + bin_bytes.len() };

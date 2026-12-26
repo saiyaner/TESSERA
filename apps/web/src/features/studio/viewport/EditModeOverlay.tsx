@@ -3,13 +3,23 @@ import { useEffect, useMemo, useRef } from "react";
 import * as THREE from "three";
 import type { EditSubMode } from "../../../store/useViewportStore";
 import type { EvaluatedMeshData } from "../../../sync/meshKernelTs";
-import { studioSceneRegistry } from "./SceneRegistry";
+import { useSceneRegistry } from "./SceneRegistry";
 
 export const EDIT_SUB_ANCHOR_ID = "__edit_sub_anchor__";
 
 const COLOR_NORMAL = new THREE.Color("#22D3EE");
 const COLOR_SELECTED = new THREE.Color("#F2542D");
 const UP_VEC = new THREE.Vector3(0, 1, 0);
+
+// Hoisted scratch objects reused across effect runs (never allocated inside render loops).
+const VERTEX_DUMMY = new THREE.Object3D();
+const EDGE_A = new THREE.Vector3();
+const EDGE_B = new THREE.Vector3();
+const EDGE_DIR = new THREE.Vector3();
+const EDGE_MID = new THREE.Vector3();
+const EDGE_QUAT = new THREE.Quaternion();
+const EDGE_SCALE = new THREE.Vector3();
+const EDGE_MATRIX = new THREE.Matrix4();
 
 export interface EditModeOverlayProps {
   meshData: EvaluatedMeshData;
@@ -31,6 +41,7 @@ export function EditModeOverlay({
   onSelectElement,
 }: EditModeOverlayProps) {
   const { invalidate } = useThree();
+  const registry = useSceneRegistry();
   const vertexMeshRef = useRef<THREE.InstancedMesh | null>(null);
   const edgeMeshRef = useRef<THREE.InstancedMesh | null>(null);
   const anchorRef = useRef<THREE.Group | null>(null);
@@ -38,19 +49,20 @@ export function EditModeOverlay({
   // Register/unregister transient sub-object TransformControls anchor
   useEffect(() => {
     const grp = anchorRef.current;
-    if (selectionCentroid && grp) {
+    if (!grp) return undefined;
+    if (selectionCentroid) {
       grp.position.set(selectionCentroid[0], selectionCentroid[1], selectionCentroid[2]);
       grp.updateMatrixWorld();
-      studioSceneRegistry.registerObject(EDIT_SUB_ANCHOR_ID, grp);
+      registry.registerObject(EDIT_SUB_ANCHOR_ID, grp);
       invalidate();
       return () => {
-        studioSceneRegistry.unregisterObject(EDIT_SUB_ANCHOR_ID, grp);
+        registry.unregisterObject(EDIT_SUB_ANCHOR_ID, grp);
       };
     }
-    studioSceneRegistry.unregisterObject(EDIT_SUB_ANCHOR_ID);
+    registry.unregisterObject(EDIT_SUB_ANCHOR_ID, grp);
     invalidate();
     return undefined;
-  }, [selectionCentroid, invalidate]);
+  }, [selectionCentroid, invalidate, registry]);
 
   // Base wireframe edge lines
   const baseEdgeGeom = useMemo(() => {
@@ -131,7 +143,7 @@ export function EditModeOverlay({
     const mesh = vertexMeshRef.current;
     if (!mesh) return;
     const selectedSet = new Set(selectedVertexIds);
-    const dummy = new THREE.Object3D();
+    const dummy = VERTEX_DUMMY;
 
     for (let i = 0; i < meshData.vertexCount; i += 1) {
       const x = meshData.controlVertices[i * 3] ?? 0;
@@ -156,13 +168,13 @@ export function EditModeOverlay({
     const mesh = edgeMeshRef.current;
     if (!mesh) return;
     const selectedSet = new Set(selectedEdgeIds);
-    const a = new THREE.Vector3();
-    const b = new THREE.Vector3();
-    const dir = new THREE.Vector3();
-    const mid = new THREE.Vector3();
-    const quat = new THREE.Quaternion();
-    const scale = new THREE.Vector3();
-    const mat = new THREE.Matrix4();
+    const a = EDGE_A;
+    const b = EDGE_B;
+    const dir = EDGE_DIR;
+    const mid = EDGE_MID;
+    const quat = EDGE_QUAT;
+    const scale = EDGE_SCALE;
+    const mat = EDGE_MATRIX;
 
     for (let i = 0; i < meshData.edgeCount; i += 1) {
       a.set(

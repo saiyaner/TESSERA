@@ -9,14 +9,17 @@ import {
   LayoutGrid,
   List,
   Plus,
+  RefreshCw,
   Search,
   ShieldCheck,
   Trash2,
   Upload,
 } from "lucide-react";
+import { apiClient } from "../../api/client";
 import { GhostButton, PrimaryButton, SectionHeader, StatusDot } from "../../components/ui";
 import { navigateTo } from "../../router/useAppRouter";
 import { useStudioStore, type SceneStageStatus } from "../../store/useStudioStore";
+import type { SceneDto } from "../../types/protocol";
 
 /** Figma-Style Account Dashboard & 3D Scene Catalog Browser. */
 export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | "scenes" }) {
@@ -24,27 +27,131 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
     currentUser,
     organizations,
     activeOrgId,
+    activeWorkspaceId,
     scenes,
     sceneStatuses,
     branches,
     openSceneInStudio,
     duplicateScene,
+    createSceneAsync,
     deleteScene,
     releaseGates,
+    serverReleaseGates,
+    isDemoSandbox,
+    connectionMode,
+    hydrateLiveWorkspace,
+    hydrateSandboxWorkspace,
   } = useStudioStore();
 
   const [filter, setFilter] = useState<"ALL" | SceneStageStatus>("ALL");
   const [searchQuery, setSearchQuery] = useState("");
   const [viewMode, setViewMode] = useState<"grid" | "list">("grid");
+  const [reloading, setReloading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [duplicatingId, setDuplicatingId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [failedDuplicateId, setFailedDuplicateId] = useState<string | null>(null);
+  const [failedDeleteId, setFailedDeleteId] = useState<string | null>(null);
 
   const activeOrg = organizations.find((o) => o.id === activeOrgId) ?? organizations[0];
   const usedGb = ((activeOrg?.storage_used_bytes ?? 0) / 1024 ** 3).toFixed(1);
-  const quotaGb = ((activeOrg?.storage_quota_bytes ?? 1) / 1024 ** 3).toFixed(0);
-  const quotaPct = Math.min(
-    100,
-    Math.round(((activeOrg?.storage_used_bytes ?? 0) / (activeOrg?.storage_quota_bytes ?? 1)) * 100)
-  );
-  const passedGates = releaseGates().filter((g) => g.passed).length;
+  const quotaGb = ((activeOrg?.storage_quota_bytes ?? 0) / 1024 ** 3).toFixed(0);
+  const quotaPct =
+    activeOrg && activeOrg.storage_quota_bytes > 0
+      ? Math.min(
+          100,
+          Math.round((activeOrg.storage_used_bytes / activeOrg.storage_quota_bytes) * 100)
+        )
+      : 0;
+  const gatesVerified =
+    isDemoSandbox || Boolean(serverReleaseGates && serverReleaseGates.length > 0);
+  const passedGates = gatesVerified ? releaseGates().filter((g) => g.passed).length : 0;
+  const liveMode = !isDemoSandbox && connectionMode === "LIVE_BACKEND";
+
+  const handleReload = async () => {
+    if (reloading) return;
+    setReloading(true);
+    setLoadError(null);
+    try {
+      if (isDemoSandbox) {
+        hydrateSandboxWorkspace(activeOrgId);
+        return;
+      }
+      if (connectionMode !== "LIVE_BACKEND") {
+        setLoadError("Tidak terhubung ke sync-server. Masuk kembali untuk memuat katalog.");
+        return;
+      }
+      const ok = await hydrateLiveWorkspace(activeOrgId);
+      if (!ok) {
+        setLoadError("Gagal memuat ulang katalog dari sync-server. Periksa koneksi Anda.");
+      }
+    } catch (err) {
+      setLoadError(err instanceof Error ? err.message : "Gagal memuat ulang katalog.");
+    } finally {
+      setReloading(false);
+    }
+  };
+
+  const handleDuplicateScene = async (scene: SceneDto) => {
+    if (duplicatingId) return;
+    setActionError(null);
+    setFailedDuplicateId(null);
+    setFailedDeleteId(null);
+    if (!liveMode) {
+      duplicateScene(scene.id);
+      return;
+    }
+    setDuplicatingId(scene.id);
+    try {
+      let copySlug = `${scene.slug}-copy`;
+      let suffix = 2;
+      while (scenes.some((s) => s.slug === copySlug)) {
+        copySlug = `${scene.slug}-copy-${suffix}`;
+        suffix += 1;
+      }
+      await createSceneAsync({
+        workspace_id: scene.workspace_id || activeWorkspaceId,
+        name: `${scene.name} (Copy)`,
+        slug: copySlug,
+        description: scene.description ?? "",
+        budget: scene.budget,
+      });
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Gagal menduplikasi scene di server.");
+      setFailedDuplicateId(scene.id);
+    } finally {
+      setDuplicatingId(null);
+    }
+  };
+
+  const handleDeleteScene = async (scene: SceneDto) => {
+    if (deletingId) return;
+    setActionError(null);
+    setFailedDuplicateId(null);
+    setFailedDeleteId(null);
+    if (!liveMode) {
+      deleteScene(scene.id);
+      return;
+    }
+    if (scenes.length <= 1) {
+      setActionError("Minimal satu scene harus tetap ada di workspace.");
+      return;
+    }
+    setDeletingId(scene.id);
+    try {
+      await apiClient.deleteScene(scene.id);
+      const ok = await hydrateLiveWorkspace(activeOrgId);
+      if (!ok) {
+        setLoadError("Scene terhapus di server, tetapi katalog gagal dimuat ulang. Muat ulang untuk menyinkronkan.");
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : "Gagal menghapus scene di server.");
+      setFailedDeleteId(scene.id);
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const filteredScenes = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -114,7 +221,9 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
         >
           <div className="font-telemetry text-caption text-[#9898A0] uppercase">Release Readiness</div>
           <div className="mt-1 flex items-center gap-2 font-telemetry text-[16px] font-semibold text-[#EDEDEC]">
-            <span>{passedGates}/6 Gates</span>
+            <span className={gatesVerified ? "" : "text-[#9898A0]"}>
+              {gatesVerified ? `${passedGates}/6 Gates` : "Unverified"}
+            </span>
             <ArrowUpRight className="h-3.5 w-3.5 text-[#F2542D]" />
           </div>
         </button>
@@ -124,13 +233,72 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
               <HardDrive className="h-3 w-3" />
               S3 Quota
             </span>
-            <span>{quotaPct}%</span>
+            <span>{activeOrg ? `${quotaPct}%` : "—"}</span>
           </div>
           <div className="mt-1 font-telemetry text-body font-semibold text-[#EDEDEC]">
-            {usedGb} / {quotaGb} GB
+            {activeOrg ? `${usedGb} / ${quotaGb} GB` : "—"}
           </div>
         </div>
       </div>
+
+      {reloading ? (
+        <div
+          role="status"
+          className="flex items-center gap-2 border-b border-[#242429] bg-[#161619] px-5 py-2 font-telemetry text-label text-[#FBBF24]"
+        >
+          <RefreshCw className="h-3.5 w-3.5" />
+          Memuat ulang katalog workspace dari server...
+        </div>
+      ) : null}
+      {loadError ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F87171]/40 bg-[#161619] px-5 py-2 font-telemetry text-label text-[#F87171]"
+        >
+          <span className="min-w-0 flex-1 break-words">{loadError}</span>
+          <GhostButton
+            type="button"
+            disabled={reloading}
+            onClick={() => void handleReload()}
+            className="h-[28px] px-2 text-label"
+          >
+            Coba Lagi
+          </GhostButton>
+        </div>
+      ) : null}
+      {actionError ? (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-[#F87171]/40 bg-[#161619] px-5 py-2 font-telemetry text-label text-[#F87171]"
+        >
+          <span className="min-w-0 flex-1 break-words">{actionError}</span>
+          {failedDuplicateId ? (
+            <GhostButton
+              type="button"
+              disabled={duplicatingId !== null || deletingId !== null}
+              onClick={() => {
+                const target = scenes.find((s) => s.id === failedDuplicateId);
+                if (target) void handleDuplicateScene(target);
+              }}
+              className="h-[28px] px-2 text-label"
+            >
+              Coba Lagi
+            </GhostButton>
+          ) : failedDeleteId ? (
+            <GhostButton
+              type="button"
+              disabled={deletingId !== null || duplicatingId !== null}
+              onClick={() => {
+                const target = scenes.find((s) => s.id === failedDeleteId);
+                if (target) void handleDeleteScene(target);
+              }}
+              className="h-[28px] px-2 text-label"
+            >
+              Coba Lagi
+            </GhostButton>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* Search, Filter & View Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#242429] bg-[#161619] px-5 py-2.5">
@@ -184,7 +352,38 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
           }
         />
 
-        {filteredScenes.length === 0 ? (
+        {scenes.length === 0 ? (
+          <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
+            <Box className="h-8 w-8 text-[#9898A0]" />
+            <div className="mt-3 text-[14px] font-medium text-[#EDEDEC]">
+              {isDemoSandbox
+                ? "Belum ada scene 3D pada organisasi sandbox ini"
+                : "Belum ada scene 3D di workspace ini"}
+            </div>
+            <p className="mt-1 max-w-md text-label text-[#9898A0]">
+              {isDemoSandbox
+                ? "Buat scene baru untuk mengisi katalog sandbox, atau ganti organisasi di sidebar."
+                : "Buat scene pertama Anda, atau muat ulang data dari sync-server jika katalog seharusnya sudah berisi scene."}
+            </p>
+            <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
+              {!isDemoSandbox ? (
+                <GhostButton disabled={reloading} onClick={() => void handleReload()}>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {reloading ? "Memuat..." : "Muat Ulang dari Server"}
+                </GhostButton>
+              ) : null}
+              <PrimaryButton onClick={() => navigateTo("/dashboard/new-scene")}>
+                <Plus className="h-3.5 w-3.5" />
+                New 3D Scene
+              </PrimaryButton>
+            </div>
+            {!isDemoSandbox && connectionMode !== "LIVE_BACKEND" ? (
+              <p className="mt-3 font-telemetry text-label text-[#FBBF24]">
+                Sesi live tidak aktif — katalog belum dapat dimuat dari server.
+              </p>
+            ) : null}
+          </div>
+        ) : filteredScenes.length === 0 ? (
           <div className="flex flex-col items-center justify-center px-6 py-16 text-center">
             <Box className="h-8 w-8 text-[#9898A0]" />
             <div className="mt-3 text-[14px] font-medium text-[#EDEDEC]">
@@ -271,17 +470,23 @@ export function CatalogDashboardPage({ mode = "recents" }: { mode?: "recents" | 
                         <div className="flex shrink-0 items-center gap-1">
                           <button
                             type="button"
-                            onClick={() => duplicateScene(scene.id)}
-                            title="Duplicate Scene"
-                            className="rounded-[4px] p-1 text-[#9898A0] hover:bg-[#111113] hover:text-[#EDEDEC]"
+                            disabled={duplicatingId !== null || deletingId !== null}
+                            onClick={() => void handleDuplicateScene(scene)}
+                            title={
+                              duplicatingId === scene.id
+                                ? "Menduplikasi di server..."
+                                : "Duplicate Scene"
+                            }
+                            className="rounded-[4px] p-1 text-[#9898A0] hover:bg-[#111113] hover:text-[#EDEDEC] disabled:cursor-not-allowed disabled:opacity-40"
                           >
                             <Copy className="h-3.5 w-3.5" />
                           </button>
                           <button
                             type="button"
-                            onClick={() => deleteScene(scene.id)}
-                            title="Delete Scene"
-                            className="rounded-[4px] p-1 text-[#9898A0] hover:bg-[#111113] hover:text-[#F87171]"
+                            disabled={deletingId !== null || duplicatingId !== null}
+                            onClick={() => void handleDeleteScene(scene)}
+                            title={deletingId === scene.id ? "Menghapus di server..." : "Delete Scene"}
+                            className="rounded-[4px] p-1 text-[#9898A0] hover:bg-[#111113] hover:text-[#F87171] disabled:cursor-not-allowed disabled:opacity-40"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>

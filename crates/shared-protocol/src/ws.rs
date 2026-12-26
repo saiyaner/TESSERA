@@ -52,6 +52,79 @@ pub const FRAME_HEADER_BYTES: usize = 34;
 /// Hard maximum total frame size (header + payload) = 256 KiB.
 pub const MAX_FRAME_BYTES: usize = 256 * 1024;
 
+/// Largest integer that can be represented exactly by a JavaScript `number`
+/// (`2^53 - 1 = 9_007_199_254_740_991`).
+///
+/// JSON payload fields typed as `u64` are decoded by JavaScript engines as IEEE-754
+/// doubles, so values above this bound silently lose precision. Wire header fields
+/// remain full `u64` Big-Endian integers; callers should validate any JSON-encoded
+/// sequence/token fields with [`is_js_safe_u64`] before crossing into JS.
+pub const MAX_SAFE_JS_INTEGER: u64 = (1u64 << 53) - 1;
+
+/// Returns `true` if `v` is within JavaScript's safe integer range
+/// (`0..=MAX_SAFE_JS_INTEGER`).
+pub const fn is_js_safe_u64(v: u64) -> bool {
+    v <= MAX_SAFE_JS_INTEGER
+}
+
+fn ensure_js_safe_u64(v: u64) -> Result<u64, ProtocolError> {
+    if is_js_safe_u64(v) {
+        Ok(v)
+    } else {
+        Err(ProtocolError::UnsafeJsInteger {
+            field: "json_u64",
+            value: v,
+        })
+    }
+}
+
+/// Serde helper enforcing JavaScript's `Number.MAX_SAFE_INTEGER` boundary on every
+/// `u64` field that crosses the JSON/REST/WS contract into TypeScript (`SA3-19`).
+pub mod js_safe_u64 {
+    use super::ensure_js_safe_u64;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        let safe = ensure_js_safe_u64(*value).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_u64(safe)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
+        let value = u64::deserialize(deserializer)?;
+        ensure_js_safe_u64(value).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Optional counterpart of [`js_safe_u64`] for nullable `u64` protocol fields.
+pub mod js_safe_u64_opt {
+    use super::ensure_js_safe_u64;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(
+        value: &Option<u64>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(v) => {
+                let safe = ensure_js_safe_u64(*v).map_err(serde::ser::Error::custom)?;
+                serializer.serialize_some(&safe)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<u64>, D::Error> {
+        match Option::<u64>::deserialize(deserializer)? {
+            Some(value) => ensure_js_safe_u64(value)
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+            None => Ok(None),
+        }
+    }
+}
+
 /// Bit flags controlling delivery semantics for each WebSocket frame.
 pub mod frame_flags {
     pub const RELIABLE: u8 = 1 << 0;
@@ -83,6 +156,9 @@ pub enum ProtocolError {
 
     #[error("payload length mismatch: header declared {declared} bytes, actual buffer has {actual}")]
     PayloadLengthMismatch { declared: usize, actual: usize },
+
+    #[error("header field {field}={value} exceeds JavaScript safe integer boundary")]
+    UnsafeJsInteger { field: &'static str, value: u64 },
 }
 
 /// Discriminant table for binary WebSocket messages (`u16` Big-Endian).
@@ -140,8 +216,23 @@ impl TryFrom<u16> for WsMessageType {
     }
 }
 
+/// Delivery semantics of a message type (`SA3-20`):
+/// `CursorMovement` is best-effort ephemeral, every other protocol event is durable
+/// and must travel on a `RELIABLE` frame.
+impl WsMessageType {
+    /// Returns `true` for best-effort ephemeral-only events (`CursorMovement`).
+    pub const fn is_ephemeral_only(self) -> bool {
+        matches!(self, Self::CursorMovement)
+    }
+
+    /// Returns `true` when the event is durable and requires `RELIABLE` delivery.
+    pub const fn is_durable(self) -> bool {
+        !self.is_ephemeral_only()
+    }
+}
+
 /// Fixed Big-Endian header prefixing every binary WebSocket frame.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Tsify)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Tsify)]
 pub struct WsFrameHeader {
     pub magic: u16,
     pub protocol_version: u8,
@@ -151,6 +242,107 @@ pub struct WsFrameHeader {
     pub message_id: u64,
     pub correlation_id: u64,
     pub branch_sequence: u64,
+}
+
+#[derive(Serialize, Deserialize)]
+struct WsFrameHeaderSerde {
+    magic: u16,
+    protocol_version: u8,
+    flags: u8,
+    message_type: WsMessageType,
+    payload_len: u32,
+    message_id: u64,
+    correlation_id: u64,
+    branch_sequence: u64,
+}
+
+impl Serialize for WsFrameHeader {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.validate_js_safe_u64_fields()
+            .map_err(serde::ser::Error::custom)?;
+        WsFrameHeaderSerde {
+            magic: self.magic,
+            protocol_version: self.protocol_version,
+            flags: self.flags,
+            message_type: self.message_type,
+            payload_len: self.payload_len,
+            message_id: self.message_id,
+            correlation_id: self.correlation_id,
+            branch_sequence: self.branch_sequence,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for WsFrameHeader {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let helper = WsFrameHeaderSerde::deserialize(deserializer)?;
+        let header = Self {
+            magic: helper.magic,
+            protocol_version: helper.protocol_version,
+            flags: helper.flags,
+            message_type: helper.message_type,
+            payload_len: helper.payload_len,
+            message_id: helper.message_id,
+            correlation_id: helper.correlation_id,
+            branch_sequence: helper.branch_sequence,
+        };
+        header
+            .validate_js_safe_u64_fields()
+            .map_err(serde::de::Error::custom)?;
+        Ok(header)
+    }
+}
+
+// On the wire `message_type` is encoded as its numeric `u16` discriminant and the
+// three `u64` fields are full Big-Endian integers. The Tsify contract exposes the
+// discriminant as the string literal union [`WsMessageType`] and the `u64` fields as
+// JS `number`s, so the serde JSON boundary validates them with
+// [`WsFrameHeader::validate_js_safe_u64_fields`] (wire framing itself keeps full u64).
+impl WsFrameHeader {
+    /// Returns the numeric Big-Endian `u16` wire discriminant for `message_type`.
+    pub const fn message_type_u16(&self) -> u16 {
+        self.message_type as u16
+    }
+
+    /// Returns `true` when all JSON-bridged `u64` header fields fit in JavaScript's
+    /// safe integer range (`0..=MAX_SAFE_JS_INTEGER`).
+    pub const fn has_js_safe_u64_fields(&self) -> bool {
+        is_js_safe_u64(self.message_id)
+            && is_js_safe_u64(self.correlation_id)
+            && is_js_safe_u64(self.branch_sequence)
+    }
+
+    /// Rejects any `u64` header field that would lose precision when represented
+    /// as a JavaScript `number` across a JSON bridge.
+    pub fn validate_js_safe_u64_fields(&self) -> Result<(), ProtocolError> {
+        for (field, value) in [
+            ("message_id", self.message_id),
+            ("correlation_id", self.correlation_id),
+            ("branch_sequence", self.branch_sequence),
+        ] {
+            if !is_js_safe_u64(value) {
+                return Err(ProtocolError::UnsafeJsInteger { field, value });
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforces delivery semantics between the frame flags and the message type:
+    /// durable events (everything except `CursorMovement`) MUST carry `RELIABLE`
+    /// while `CursorMovement` MUST carry `EPHEMERAL` (`SA3-20`).
+    pub fn validate_delivery_semantics(&self) -> Result<(), ProtocolError> {
+        let is_reliable = (self.flags & frame_flags::RELIABLE) != 0;
+        let is_ephemeral = (self.flags & frame_flags::EPHEMERAL) != 0;
+        if self.message_type.is_ephemeral_only() {
+            if !is_ephemeral || is_reliable || (self.flags & frame_flags::ACK_REQUIRED) != 0 {
+                return Err(ProtocolError::InvalidFlags(self.flags));
+            }
+        } else if !is_reliable || is_ephemeral {
+            return Err(ProtocolError::InvalidFlags(self.flags));
+        }
+        Ok(())
+    }
 }
 
 /// Complete binary WebSocket frame (`header` + `payload`).
@@ -227,12 +419,23 @@ impl WsFrame {
 }
 
 fn validate_flags(flags: u8) -> Result<(), ProtocolError> {
+    // Reject any unknown flag bits.
     if (flags & !frame_flags::KNOWN_MASK) != 0 {
+        return Err(ProtocolError::InvalidFlags(flags));
+    }
+    // Reject empty flags: every frame must declare a delivery mode.
+    if flags == 0 {
         return Err(ProtocolError::InvalidFlags(flags));
     }
     let is_reliable = (flags & frame_flags::RELIABLE) != 0;
     let is_ephemeral = (flags & frame_flags::EPHEMERAL) != 0;
-    if is_reliable && is_ephemeral {
+    let ack_required = (flags & frame_flags::ACK_REQUIRED) != 0;
+    // Must set exactly one of RELIABLE or EPHEMERAL (rejects both-set and neither-set).
+    if is_reliable == is_ephemeral {
+        return Err(ProtocolError::InvalidFlags(flags));
+    }
+    // Ephemeral frames are best-effort and cannot demand durable ACK tracking.
+    if is_ephemeral && ack_required {
         return Err(ProtocolError::InvalidFlags(flags));
     }
     Ok(())
@@ -270,7 +473,7 @@ pub fn encode_frame(frame: &WsFrame) -> Result<Vec<u8>, ProtocolError> {
     buf.extend_from_slice(&h.magic.to_be_bytes());
     buf.push(h.protocol_version);
     buf.push(h.flags);
-    buf.extend_from_slice(&(h.message_type as u16).to_be_bytes());
+    buf.extend_from_slice(&h.message_type_u16().to_be_bytes());
     buf.extend_from_slice(&h.payload_len.to_be_bytes());
     buf.extend_from_slice(&h.message_id.to_be_bytes());
     buf.extend_from_slice(&h.correlation_id.to_be_bytes());
@@ -311,9 +514,24 @@ pub fn decode_frame(bytes: &[u8]) -> Result<WsFrame, ProtocolError> {
     let message_type = WsMessageType::try_from(raw_type)?;
 
     let payload_len = u32::from_be_bytes([bytes[6], bytes[7], bytes[8], bytes[9]]);
-    let message_id = u64::from_be_bytes(bytes[10..18].try_into().expect("8 bytes"));
-    let correlation_id = u64::from_be_bytes(bytes[18..26].try_into().expect("8 bytes"));
-    let branch_sequence = u64::from_be_bytes(bytes[26..34].try_into().expect("8 bytes"));
+    let message_id = u64::from_be_bytes(bytes[10..18].try_into().map_err(|_| {
+        ProtocolError::FrameTooShort {
+            expected: FRAME_HEADER_BYTES,
+            actual: bytes.len(),
+        }
+    })?);
+    let correlation_id = u64::from_be_bytes(bytes[18..26].try_into().map_err(|_| {
+        ProtocolError::FrameTooShort {
+            expected: FRAME_HEADER_BYTES,
+            actual: bytes.len(),
+        }
+    })?);
+    let branch_sequence = u64::from_be_bytes(bytes[26..34].try_into().map_err(|_| {
+        ProtocolError::FrameTooShort {
+            expected: FRAME_HEADER_BYTES,
+            actual: bytes.len(),
+        }
+    })?);
 
     let actual_payload = &bytes[FRAME_HEADER_BYTES..];
     if actual_payload.len() != payload_len as usize {
@@ -346,6 +564,7 @@ pub fn decode_frame(bytes: &[u8]) -> Result<WsFrame, ProtocolError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct NodeLockProof {
     pub node_uuid_path: String,
+    #[serde(with = "js_safe_u64")]
     pub fencing_token: u64,
 }
 
@@ -357,6 +576,7 @@ pub struct ReplayFromSequence {
     #[serde(with = "serde_b64")]
     #[tsify(type = "string")]
     pub local_state_vector: Vec<u8>,
+    #[serde(with = "js_safe_u64")]
     pub last_acked_branch_sequence: u64,
 }
 
@@ -376,6 +596,7 @@ pub struct RenewNodeLockRequest {
     #[tsify(type = "string")]
     pub branch_id: Uuid,
     pub node_uuid_path: String,
+    #[serde(with = "js_safe_u64")]
     pub fencing_token: u64,
 }
 
@@ -385,16 +606,26 @@ pub struct ReleaseNodeLockRequest {
     #[tsify(type = "string")]
     pub branch_id: Uuid,
     pub node_uuid_path: String,
+    #[serde(with = "js_safe_u64")]
     pub fencing_token: u64,
 }
 
 /// Server acknowledgement for durable `RELIABLE | ACK_REQUIRED` frames.
+/// For lock operations, `branch_sequence` MUST be `0` and `fencing_token` holds the assigned/renewed/released token.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Tsify)]
 pub struct FrameAck {
+    #[serde(with = "js_safe_u64")]
     pub acked_message_id: u64,
     #[tsify(type = "string | null")]
     pub client_op_id: Option<Uuid>,
+    #[serde(with = "js_safe_u64")]
     pub branch_sequence: u64,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "js_safe_u64_opt"
+    )]
+    pub fencing_token: Option<u64>,
     pub accepted: bool,
     pub error_code: Option<String>,
 }
@@ -451,26 +682,32 @@ pub enum WsEvent {
         holder_session_id: Uuid,
         #[tsify(type = "string")]
         acquire_request_id: Uuid,
+        #[serde(with = "js_safe_u64")]
         fencing_token: u64,
+        #[serde(with = "js_safe_u64")]
         expires_at_epoch_ms: u64,
     },
     NodeLockRenewed {
         #[tsify(type = "string")]
         branch_id: Uuid,
         node_uuid_path: String,
+        #[serde(with = "js_safe_u64")]
         fencing_token: u64,
+        #[serde(with = "js_safe_u64")]
         expires_at_epoch_ms: u64,
     },
     NodeLockReleased {
         #[tsify(type = "string")]
         branch_id: Uuid,
         node_uuid_path: String,
+        #[serde(with = "js_safe_u64")]
         fencing_token: u64,
     },
     NodeLockExpired {
         #[tsify(type = "string")]
         branch_id: Uuid,
         node_uuid_path: String,
+        #[serde(with = "js_safe_u64")]
         fencing_token: u64,
     },
     AssetProcessingCompleted {
@@ -489,6 +726,10 @@ pub enum WsEvent {
         branch_id: Uuid,
         #[tsify(type = "string | null")]
         head_snapshot_id: Option<Uuid>,
+        #[serde(default, with = "js_safe_u64")]
+        branch_sequence: u64,
+        #[serde(default)]
+        requires_full_reload: bool,
         review_status: ReviewStatus,
         is_release_locked: bool,
     },
@@ -508,4 +749,131 @@ pub enum WsEvent {
         severity: AnnotationSeverity,
         summary: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn header_with_ids(message_id: u64, correlation_id: u64, branch_sequence: u64) -> WsFrameHeader {
+        WsFrameHeader {
+            magic: PROTOCOL_MAGIC,
+            protocol_version: PROTOCOL_VERSION,
+            flags: frame_flags::RELIABLE,
+            message_type: WsMessageType::CrdtUpdate,
+            payload_len: 0,
+            message_id,
+            correlation_id,
+            branch_sequence,
+        }
+    }
+
+    #[test]
+    fn frame_header_exposes_numeric_wire_u16_and_js_safe_boundary_validation() {
+        let safe = header_with_ids(1, MAX_SAFE_JS_INTEGER, MAX_SAFE_JS_INTEGER);
+        assert_eq!(safe.message_type_u16(), 4);
+        assert_eq!(safe.message_type_u16(), WsMessageType::CrdtUpdate as u16);
+        assert!(safe.has_js_safe_u64_fields());
+        assert_eq!(safe.validate_js_safe_u64_fields(), Ok(()));
+        let json = serde_json::to_value(safe).expect("safe header serializes");
+        assert_eq!(json["message_type"], serde_json::json!("CrdtUpdate"));
+        assert_eq!(json["message_id"], serde_json::json!(1));
+        let decoded: WsFrameHeader =
+            serde_json::from_value(json).expect("safe header deserializes");
+        assert_eq!(decoded, safe);
+
+        let unsafe_boundary = MAX_SAFE_JS_INTEGER + 1;
+        for bad in [
+            (header_with_ids(unsafe_boundary, 0, 0), "message_id", unsafe_boundary),
+            (header_with_ids(0, unsafe_boundary, 0), "correlation_id", unsafe_boundary),
+            (header_with_ids(0, 0, u64::MAX), "branch_sequence", u64::MAX),
+        ] {
+            assert!(!bad.0.has_js_safe_u64_fields());
+            assert_eq!(
+                bad.0.validate_js_safe_u64_fields(),
+                Err(ProtocolError::UnsafeJsInteger {
+                    field: bad.1,
+                    value: bad.2
+                })
+            );
+            assert!(serde_json::to_value(bad.0).is_err());
+        }
+    }
+
+    #[test]
+    fn payload_u64_fields_reject_values_above_js_safe_boundary() {
+        let unsafe_value = MAX_SAFE_JS_INTEGER + 1;
+        let safe_ack = FrameAck {
+            acked_message_id: MAX_SAFE_JS_INTEGER,
+            client_op_id: None,
+            branch_sequence: 0,
+            fencing_token: Some(MAX_SAFE_JS_INTEGER),
+            accepted: true,
+            error_code: None,
+        };
+        let json = serde_json::to_value(&safe_ack).expect("safe ack serializes");
+        assert_eq!(json["fencing_token"], serde_json::json!(MAX_SAFE_JS_INTEGER));
+        assert!(serde_json::from_value::<FrameAck>(json).is_ok());
+
+        let mut bad_ack = safe_ack;
+        bad_ack.fencing_token = Some(unsafe_value);
+        assert!(serde_json::to_value(&bad_ack).is_err());
+        bad_ack.fencing_token = None;
+        bad_ack.acked_message_id = unsafe_value;
+        assert!(serde_json::to_value(&bad_ack).is_err());
+
+        let bad_proof = NodeLockProof {
+            node_uuid_path: "root/node".into(),
+            fencing_token: unsafe_value,
+        };
+        assert!(serde_json::to_value(&bad_proof).is_err());
+        assert!(serde_json::from_value::<NodeLockProof>(serde_json::json!({
+            "node_uuid_path": "root/node",
+            "fencing_token": unsafe_value
+        }))
+        .is_err());
+
+        let bad_replay = ReplayFromSequence {
+            branch_id: Uuid::new_v4(),
+            local_state_vector: vec![],
+            last_acked_branch_sequence: unsafe_value,
+        };
+        assert!(serde_json::to_value(&bad_replay).is_err());
+
+        let bad_dto = crate::rest::BranchSnapshotResponse {
+            branch_id: Uuid::new_v4(),
+            head_snapshot_id: None,
+            branch_sequence: unsafe_value,
+            state_update_b64: String::new(),
+            active_locks: vec![],
+        };
+        assert!(serde_json::to_value(&bad_dto).is_err());
+    }
+
+    #[test]
+    fn delivery_semantics_require_reliable_for_durable_and_ephemeral_for_cursor() {
+        let durable = header_with_ids(1, 0, 1);
+        assert!(durable.validate_delivery_semantics().is_ok());
+
+        let mut ephemeral_durable = durable;
+        ephemeral_durable.flags = frame_flags::EPHEMERAL;
+        assert_eq!(
+            ephemeral_durable.validate_delivery_semantics(),
+            Err(ProtocolError::InvalidFlags(frame_flags::EPHEMERAL))
+        );
+
+        let mut cursor = durable;
+        cursor.message_type = WsMessageType::CursorMovement;
+        cursor.branch_sequence = 0;
+        cursor.flags = frame_flags::EPHEMERAL;
+        assert!(cursor.validate_delivery_semantics().is_ok());
+
+        cursor.flags = frame_flags::RELIABLE;
+        assert_eq!(
+            cursor.validate_delivery_semantics(),
+            Err(ProtocolError::InvalidFlags(frame_flags::RELIABLE))
+        );
+        cursor.flags = frame_flags::EPHEMERAL | frame_flags::ACK_REQUIRED;
+        assert!(cursor.validate_delivery_semantics().is_err());
+    }
 }

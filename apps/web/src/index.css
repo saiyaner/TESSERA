@@ -36,7 +36,9 @@
   body,
   #root {
     height: 100%;
+    max-width: 100%;
     margin: 0;
+    overflow-x: hidden;
     color-scheme: dark;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
@@ -81,4 +83,34 @@
 .font-telemetry {
   font-family: "Geist Mono", "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
   font-variant-numeric: tabular-nums;
+}
+
+/* Contained horizontal scroll for compact sub-bars without chaining page scroll. */
+.studio-scroll-x {
+  overscroll-behavior-x: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* Keep native select labels ellipsized inside fixed-width Studio header chips. */
+.studio-select-truncate {
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  html:focus-within {
+    scroll-behavior: auto !important;
+  }
 }

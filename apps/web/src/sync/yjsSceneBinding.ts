@@ -10,6 +10,9 @@ export const LOCAL_ORIGIN = "local";
 export const REMOTE_ORIGIN = "remote";
 export const SEED_ORIGIN = "seed";
 
+/** Hard cap on retained per-user undo/redo entries to bound memory (`SA7-21`). */
+export const MAX_UNDO_STACK = 100;
+
 /** Position (3), Rotation Euler radians (3), Scale (3). */
 export type Transform9 = [
   number,
@@ -123,10 +126,15 @@ export interface SceneNodeData {
 export interface LocalYjsUpdateEvent {
   update: Uint8Array;
   touchedNodeIds: string[];
+  /** Root-level CRDT keys changed directly (`environment`, `active_asset_version_id`, `nodes`). */
+  touchedRootKeys: string[];
   isUndoRedo: boolean;
+  /** Branch this update was authored against, captured at emit time. */
+  branchId: string;
 }
 
 export interface YjsSceneBindingOptions {
+  branchId?: string;
   onLocalUpdate?: (evt: LocalYjsUpdateEvent) => void;
   onChange?: (nodes: SceneNodeData[], env: SceneEnvironmentData) => void;
 }
@@ -275,13 +283,15 @@ function writeNodeEntry(entry: Y.Map<unknown>, node: Omit<SceneNodeData, "id">):
  * so calling `undo()` never reverts edits made by remote collaborators.
  */
 export class YjsSceneBinding {
-  readonly doc: Y.Doc;
-  readonly rootMap: Y.Map<unknown>;
-  readonly undoManager: Y.UndoManager;
+  doc: Y.Doc;
+  rootMap: Y.Map<unknown>;
+  undoManager: Y.UndoManager;
 
   private readonly onLocalUpdate?: (evt: LocalYjsUpdateEvent) => void;
   private readonly onChange?: (nodes: SceneNodeData[], env: SceneEnvironmentData) => void;
   private currentTouchedIds = new Set<string>();
+  /** Branch this binding is currently attached to; captured on emitted local updates. */
+  branchId: string;
   private readonly nodeIdByMap = new WeakMap<object, string>();
   private readonly updateListener: (
     update: Uint8Array,
@@ -289,20 +299,20 @@ export class YjsSceneBinding {
     doc: Y.Doc,
     tr: Y.Transaction
   ) => void;
+  private readonly stackItemAddedListener: (event: { type: "undo" | "redo" }) => void;
+
+  // Gesture coalescing (`SA7-21`): drag loops can wrap mutations in
+  // beginGesture()/endGesture() so SHA-256 + WS emission happens once per gesture.
+  private gestureDepth = 0;
+  private pendingGestureUpdates: Uint8Array[] = [];
+  private pendingGestureNodeIds = new Set<string>();
+  private pendingGestureRootKeys = new Set<string>();
+  private pendingGestureUndoRedo = false;
 
   constructor(options: YjsSceneBindingOptions = {}) {
-    this.doc = new Y.Doc();
-    this.rootMap = this.doc.getMap<unknown>(SCENE_ROOT_KEY);
-
-    // Track `rootMap` so UndoManager remains valid even if a remote/server INITIAL
-    // snapshot supplies the canonical nested `Y.Map("nodes")` instance.
-    this.undoManager = new Y.UndoManager(this.rootMap, {
-      trackedOrigins: new Set([LOCAL_ORIGIN]),
-      captureTimeout: 300,
-    });
-
     this.onLocalUpdate = options.onLocalUpdate;
     this.onChange = options.onChange;
+    this.branchId = options.branchId ?? "";
 
     this.updateListener = (update, origin, _doc, tr) => {
       const nodesMap = this.peekNodesMap();
@@ -318,13 +328,19 @@ export class YjsSceneBinding {
       const isLocal = origin === LOCAL_ORIGIN || isUndoRedo;
 
       let touchedNodeIds: string[] = [];
+      let touchedRootKeys: string[] = [];
       if (isLocal) {
         const ids = new Set<string>(this.currentTouchedIds);
         this.currentTouchedIds.clear();
+        const rootKeys = new Set<string>();
         tr.changed.forEach((keys, target) => {
           if (nodesMap && (target as unknown) === nodesMap) {
             keys.forEach((k) => {
               if (typeof k === "string") ids.add(k);
+            });
+          } else if ((target as unknown) === this.rootMap) {
+            keys.forEach((k) => {
+              if (typeof k === "string") rootKeys.add(k);
             });
           } else {
             const mappedId = this.nodeIdByMap.get(target);
@@ -332,20 +348,119 @@ export class YjsSceneBinding {
           }
         });
         touchedNodeIds = Array.from(ids);
+        touchedRootKeys = Array.from(rootKeys);
       }
 
       this.onChange?.(this.getNodesSnapshot(), this.getEnvironment());
 
       if (isLocal) {
-        this.onLocalUpdate?.({
-          update,
-          touchedNodeIds,
-          isUndoRedo,
-        });
+        this.emitLocalUpdate(update, touchedNodeIds, touchedRootKeys, isUndoRedo);
       }
     };
 
+    this.stackItemAddedListener = (event) => {
+      const stack =
+        event.type === "undo" ? this.undoManager.undoStack : this.undoManager.redoStack;
+      while (stack.length > MAX_UNDO_STACK) {
+        stack.shift();
+      }
+    };
+
+    this.doc = new Y.Doc();
+    this.rootMap = this.doc.getMap<unknown>(SCENE_ROOT_KEY);
+
+    // Track `rootMap` so UndoManager remains valid even if a remote/server INITIAL
+    // snapshot supplies the canonical nested `Y.Map("nodes")` instance.
+    this.undoManager = new Y.UndoManager(this.rootMap, {
+      trackedOrigins: new Set([LOCAL_ORIGIN]),
+      captureTimeout: 300,
+    });
+
+    this.attachDocListeners();
+  }
+
+  private attachDocListeners(): void {
     this.doc.on("update", this.updateListener);
+    this.undoManager.on("stack-item-added", this.stackItemAddedListener);
+  }
+
+  private detachDocListeners(): void {
+    this.doc.off("update", this.updateListener);
+    this.undoManager.off("stack-item-added", this.stackItemAddedListener);
+  }
+
+  private emitLocalUpdate(
+    update: Uint8Array,
+    touchedNodeIds: string[],
+    touchedRootKeys: string[],
+    isUndoRedo: boolean
+  ): void {
+    if (this.gestureDepth > 0) {
+      this.pendingGestureUpdates.push(update);
+      for (const id of touchedNodeIds) this.pendingGestureNodeIds.add(id);
+      for (const k of touchedRootKeys) this.pendingGestureRootKeys.add(k);
+      if (isUndoRedo) this.pendingGestureUndoRedo = true;
+      return;
+    }
+    this.onLocalUpdate?.({
+      update,
+      touchedNodeIds,
+      touchedRootKeys,
+      isUndoRedo,
+      branchId: this.branchId,
+    });
+  }
+
+  private clearPendingGesture(): void {
+    this.pendingGestureUpdates = [];
+    this.pendingGestureNodeIds.clear();
+    this.pendingGestureRootKeys.clear();
+    this.pendingGestureUndoRedo = false;
+  }
+
+  getBranchId(): string {
+    return this.branchId;
+  }
+
+  setBranchId(branchId: string): void {
+    this.branchId = branchId;
+  }
+
+  /** Starts buffering local updates (e.g., during a pointer drag loop). */
+  beginGesture(): void {
+    if (this.gestureDepth === 0) {
+      this.clearPendingGesture();
+    }
+    this.gestureDepth += 1;
+  }
+
+  /** Ends the gesture and flushes one coalesced update when the outermost ends. */
+  endGesture(): void {
+    if (this.gestureDepth === 0) return;
+    this.gestureDepth -= 1;
+    if (this.gestureDepth === 0) {
+      this.flush();
+    }
+  }
+
+  /** Flushes any buffered gesture updates as a single merged Yrs update. */
+  flush(): boolean {
+    if (this.pendingGestureUpdates.length === 0) return false;
+    const updates = this.pendingGestureUpdates;
+    const touchedNodeIds = Array.from(this.pendingGestureNodeIds);
+    const touchedRootKeys = Array.from(this.pendingGestureRootKeys);
+    const isUndoRedo = this.pendingGestureUndoRedo;
+    this.clearPendingGesture();
+
+    const merged = updates.length === 1 ? updates[0]! : Y.mergeUpdates(updates);
+    this.onLocalUpdate?.({
+      update: merged,
+      touchedNodeIds,
+      touchedRootKeys,
+      isUndoRedo,
+      branchId: this.branchId,
+    });
+    return true;
   }
 
   /** Returns the current nested `Y.Map("nodes")` if already initialized (read-only). */
@@ -874,6 +989,48 @@ export class YjsSceneBinding {
     Y.applyUpdate(this.doc, update, REMOTE_ORIGIN);
   }
 
+  /**
+   * Replaces the entire document with an authoritative server snapshot
+   * (`AUDIT-P0-06` epoch reload / selective rollback). Creates a fresh internal
+   * `Y.Doc`, re-attaches observers + `Y.UndoManager`, applies under `REMOTE_ORIGIN`,
+   * resets undo/redo history, and emits `onChange`.
+   */
+  replaceWithRemoteState(stateUpdateV1: Uint8Array): void {
+    this.detachDocListeners();
+    this.undoManager.destroy();
+    this.doc.destroy();
+
+    this.clearPendingGesture();
+    this.currentTouchedIds.clear();
+
+    const nextDoc = new Y.Doc();
+    if (stateUpdateV1.byteLength > 0) {
+      Y.applyUpdate(nextDoc, stateUpdateV1, REMOTE_ORIGIN);
+    }
+    const nextRootMap = nextDoc.getMap<unknown>(SCENE_ROOT_KEY);
+    const nextUndoManager = new Y.UndoManager(nextRootMap, {
+      trackedOrigins: new Set([LOCAL_ORIGIN]),
+      captureTimeout: 300,
+    });
+
+    this.doc = nextDoc;
+    this.rootMap = nextRootMap;
+    this.undoManager = nextUndoManager;
+
+    const nodesMap = this.peekNodesMap();
+    if (nodesMap) {
+      nodesMap.forEach((entry, key) => {
+        if (entry instanceof Y.Map) {
+          this.nodeIdByMap.set(entry, key);
+        }
+      });
+    }
+
+    this.attachDocListeners();
+    this.undoManager.clear();
+    this.onChange?.(this.getNodesSnapshot(), this.getEnvironment());
+  }
+
   encodeFullStateV1(): Uint8Array {
     return Y.encodeStateAsUpdate(this.doc);
   }
@@ -935,7 +1092,8 @@ export class YjsSceneBinding {
   }
 
   destroy(): void {
-    this.doc.off("update", this.updateListener);
+    this.detachDocListeners();
+    this.clearPendingGesture();
     this.undoManager.destroy();
     this.doc.destroy();
   }

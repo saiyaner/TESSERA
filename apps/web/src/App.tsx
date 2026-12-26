@@ -2,8 +2,10 @@ import { Suspense, lazy, useEffect } from "react";
 import { X } from "lucide-react";
 import { DesignSystemSheet } from "./components/DesignSystemSheet";
 import { AuthTenantPage } from "./features/auth/AuthTenantPage";
+import { ForgotPasswordPage } from "./features/auth/ForgotPasswordPage";
 import { LoginPage } from "./features/auth/LoginPage";
 import { RegisterPage } from "./features/auth/RegisterPage";
+import { ResetPasswordPage } from "./features/auth/ResetPasswordPage";
 import { SecurityOfflinePage } from "./features/auth/SecurityOfflinePage";
 import { CatalogDashboardPage } from "./features/dashboard/CatalogDashboardPage";
 import { DashboardShell } from "./features/dashboard/DashboardShell";
@@ -99,16 +101,21 @@ export default function App() {
 
   const renderToast = () =>
     toastMessage ? (
-      <div className="fixed right-4 bottom-4 z-50 flex max-w-md items-center gap-3 rounded-[6px] border border-[#323238] bg-[#161619] px-3.5 py-2.5 font-telemetry text-label text-[#EDEDEC] shadow-2xl">
-        <span className="h-2 w-2 shrink-0 rounded-full bg-[#34D399]" />
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className="fixed right-4 bottom-4 z-50 flex max-w-md items-center gap-3 rounded-[6px] border border-[#323238] bg-[#161619] px-3.5 py-2.5 font-telemetry text-label text-[#EDEDEC] shadow-2xl"
+      >
+        <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-[#34D399]" />
         <span>{toastMessage}</span>
         <button
           type="button"
           onClick={clearToast}
           aria-label="Dismiss Notification"
-          className="text-[#9898A0] hover:text-[#EDEDEC]"
+          className="rounded text-[#9898A0] hover:text-[#EDEDEC] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F2542D]"
         >
-          <X className="h-3.5 w-3.5" />
+          <X aria-hidden="true" className="h-3.5 w-3.5" />
         </button>
       </div>
     ) : null;
@@ -142,13 +149,31 @@ export default function App() {
     );
   }
 
+  if (route.kind === "forgot-password") {
+    return (
+      <>
+        <ForgotPasswordPage />
+        {renderToast()}
+      </>
+    );
+  }
+
+  if (route.kind === "reset-password") {
+    return (
+      <>
+        <ResetPasswordPage token={route.token} />
+        {renderToast()}
+      </>
+    );
+  }
+
   if (route.kind === "guest-preview") {
     return (
       <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#111113] text-[#EDEDEC]">
         {renderSandboxBanner()}
         <div className="min-h-0 flex-1 overflow-hidden">
           <Suspense fallback={studioLoaderFallback}>
-            <GuestReviewPage />
+            <GuestReviewPage token={route.token} />
           </Suspense>
         </div>
         {renderToast()}

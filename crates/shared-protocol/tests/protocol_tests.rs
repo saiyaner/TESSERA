@@ -4,9 +4,9 @@ use shared_protocol::rest::{
     PreFlightAuditReport, ReviewStatus, TechnicalBudgetSpec, Vec3,
 };
 use shared_protocol::ws::{
-    decode_frame, encode_frame, frame_flags, NodeLockProof, ProtocolError, ReplayFromSequence,
-    WsEvent, WsFrame, WsFrameHeader, WsMessageType, FRAME_HEADER_BYTES, MAX_FRAME_BYTES,
-    PROTOCOL_MAGIC, PROTOCOL_VERSION,
+    decode_frame, encode_frame, frame_flags, is_js_safe_u64, FrameAck, NodeLockProof, ProtocolError,
+    ReplayFromSequence, WsEvent, WsFrame, WsFrameHeader, WsMessageType, FRAME_HEADER_BYTES,
+    MAX_FRAME_BYTES, MAX_SAFE_JS_INTEGER, PROTOCOL_MAGIC, PROTOCOL_VERSION,
 };
 use uuid::Uuid;
 
@@ -186,6 +186,8 @@ fn all_12_ws_events_and_replay_serialize_round_trip() {
         WsEvent::BranchUpdated {
             branch_id,
             head_snapshot_id: Some(Uuid::new_v4()),
+            branch_sequence: 1_428,
+            requires_full_reload: true,
             review_status: ReviewStatus::QaGate,
             is_release_locked: false,
         },
@@ -295,13 +297,39 @@ fn rest_contracts_and_tsify_typescript_export_are_non_empty() {
     assert!(ts_bundle.contains("export interface SetActiveAssetVersionRequest"));
     assert!(ts_bundle.contains("export interface UpdateAnnotationRequest"));
 
+    // All 10 Session & Password Reset DTOs must be exported.
+    for dto in [
+        "SessionDto",
+        "SessionListResponse",
+        "SessionRevokeRequest",
+        "SessionRevokeResponse",
+        "PasswordResetRequest",
+        "PasswordResetResponse",
+        "PasswordResetVerifyRequest",
+        "PasswordResetTokenValidatedResponse",
+        "PasswordResetCompleteRequest",
+        "PasswordResetCompleteResponse",
+    ] {
+        assert!(
+            ts_bundle.contains(&format!("export interface {dto}")),
+            "generated TypeScript must export {dto}"
+        );
+    }
+    assert!(ts_bundle.contains("fencing_token"));
+    assert!(ts_bundle.contains("requires_full_reload"));
+    assert!(ts_bundle.contains("branch_sequence"));
+    assert!(ts_bundle.contains("export const MAX_SAFE_JS_INTEGER = 9007199254740991 as const;"));
+
     // Drift guard: apps/web/src/types/protocol.ts must match Tsify output exactly
+    // (normalize CRLF/LF so Windows checkouts pass cleanly).
     let ts_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../apps/web/src/types/protocol.ts");
     let on_disk = std::fs::read_to_string(&ts_path)
         .expect("apps/web/src/types/protocol.ts should exist");
+    let on_disk_normalized = on_disk.replace("\r\n", "\n");
+    let expected_normalized = ts_bundle.replace("\r\n", "\n");
     assert_eq!(
-        on_disk, ts_bundle,
+        on_disk_normalized, expected_normalized,
         "apps/web/src/types/protocol.ts is out of sync; run `cargo run -p shared-protocol --bin export_ts`"
     );
 }
@@ -341,4 +369,154 @@ fn decode_rejects_contradictory_flags_truncated_header_and_length_mismatch() {
         decode_frame(&raw),
         Err(ProtocolError::PayloadLengthMismatch { declared: 3, actual: 2 })
     ));
+}
+
+#[test]
+fn hardened_flag_validation_rejects_empty_unknown_and_contradictory_flags() {
+    let make_frame = |flags: u8| WsFrame {
+        header: WsFrameHeader {
+            magic: PROTOCOL_MAGIC,
+            protocol_version: PROTOCOL_VERSION,
+            flags,
+            message_type: WsMessageType::CrdtUpdate,
+            payload_len: 0,
+            message_id: 1,
+            correlation_id: 0,
+            branch_sequence: 1,
+        },
+        payload: vec![],
+    };
+
+    for bad in [
+        0u8,
+        frame_flags::RELIABLE | frame_flags::EPHEMERAL,
+        frame_flags::EPHEMERAL | frame_flags::ACK_REQUIRED,
+        frame_flags::ACK_REQUIRED,
+        0x80,
+        frame_flags::RELIABLE | 0x08,
+    ] {
+        assert_eq!(
+            encode_frame(&make_frame(bad)).unwrap_err(),
+            ProtocolError::InvalidFlags(bad),
+            "flags 0x{bad:02X} must be rejected on encode"
+        );
+    }
+
+    // Decode path must apply the same hardening to raw wire flags.
+    let valid = encode_frame(&make_frame(frame_flags::RELIABLE)).unwrap();
+    let mut raw_zero = valid.clone();
+    raw_zero[3] = 0;
+    assert_eq!(
+        decode_frame(&raw_zero).unwrap_err(),
+        ProtocolError::InvalidFlags(0)
+    );
+    let mut raw_ephemeral_ack = valid;
+    raw_ephemeral_ack[3] = frame_flags::EPHEMERAL | frame_flags::ACK_REQUIRED;
+    assert_eq!(
+        decode_frame(&raw_ephemeral_ack).unwrap_err(),
+        ProtocolError::InvalidFlags(frame_flags::EPHEMERAL | frame_flags::ACK_REQUIRED)
+    );
+
+    for good in [
+        frame_flags::RELIABLE,
+        frame_flags::RELIABLE | frame_flags::ACK_REQUIRED,
+        frame_flags::EPHEMERAL,
+    ] {
+        assert!(
+            encode_frame(&make_frame(good)).is_ok(),
+            "flags 0x{good:02X} must be accepted"
+        );
+    }
+}
+
+#[test]
+fn frame_ack_lock_operation_carries_fencing_token_with_zero_branch_sequence() {
+    let client_op_id = Uuid::new_v4();
+    let ack = FrameAck {
+        acked_message_id: 77,
+        client_op_id: Some(client_op_id),
+        branch_sequence: 0,
+        fencing_token: Some(9001),
+        accepted: true,
+        error_code: None,
+    };
+
+    let json = serde_json::to_value(&ack).unwrap();
+    assert_eq!(json["acked_message_id"], serde_json::json!(77));
+    assert_eq!(json["client_op_id"], serde_json::json!(client_op_id.to_string()));
+    assert_eq!(json["branch_sequence"], serde_json::json!(0));
+    assert_eq!(json["fencing_token"], serde_json::json!(9001));
+    assert_eq!(json["accepted"], serde_json::json!(true));
+    let parsed: FrameAck = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, ack);
+
+    // Non-lock acknowledgements omit fencing_token when absent and remain backwards-compatible.
+    let without_token = FrameAck {
+        fencing_token: None,
+        ..ack
+    };
+    let json = serde_json::to_value(&without_token).unwrap();
+    assert!(json.get("fencing_token").is_none());
+    let parsed: FrameAck = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, without_token);
+}
+
+#[test]
+fn branch_updated_event_carries_sequence_and_requires_full_reload() {
+    let branch_id = Uuid::new_v4();
+    let event = WsEvent::BranchUpdated {
+        branch_id,
+        head_snapshot_id: None,
+        branch_sequence: 1_428,
+        requires_full_reload: true,
+        review_status: ReviewStatus::QaGate,
+        is_release_locked: false,
+    };
+
+    let json = serde_json::to_value(&event).unwrap();
+    assert_eq!(json["event"], serde_json::json!("BranchUpdated"));
+    assert_eq!(json["data"]["branch_sequence"], serde_json::json!(1_428));
+    assert_eq!(json["data"]["requires_full_reload"], serde_json::json!(true));
+    let parsed: WsEvent = serde_json::from_value(json).unwrap();
+    assert_eq!(parsed, event);
+
+    // Backwards-compatible deserialization: older payloads omit the new fields.
+    let legacy = serde_json::json!({
+        "event": "BranchUpdated",
+        "data": {
+            "branch_id": branch_id.to_string(),
+            "head_snapshot_id": null,
+            "review_status": "QA_GATE",
+            "is_release_locked": false
+        }
+    });
+    let parsed: WsEvent = serde_json::from_value(legacy).unwrap();
+    assert_eq!(
+        parsed,
+        WsEvent::BranchUpdated {
+            branch_id,
+            head_snapshot_id: None,
+            branch_sequence: 0,
+            requires_full_reload: false,
+            review_status: ReviewStatus::QaGate,
+            is_release_locked: false,
+        }
+    );
+}
+
+#[test]
+fn max_safe_js_integer_boundary_is_enforced() {
+    assert_eq!(MAX_SAFE_JS_INTEGER, 9_007_199_254_740_991);
+    assert_eq!(MAX_SAFE_JS_INTEGER, (1u64 << 53) - 1);
+    assert!(is_js_safe_u64(0));
+    assert!(is_js_safe_u64(MAX_SAFE_JS_INTEGER));
+    assert!(!is_js_safe_u64(MAX_SAFE_JS_INTEGER + 1));
+    assert!(!is_js_safe_u64(1u64 << 53));
+    assert!(!is_js_safe_u64(u64::MAX));
+    assert_eq!(MAX_SAFE_JS_INTEGER as f64 as u64, MAX_SAFE_JS_INTEGER);
+    assert_eq!(
+        (MAX_SAFE_JS_INTEGER + 2) as f64 as u64,
+        MAX_SAFE_JS_INTEGER + 1,
+        "first unsafe integer must lose precision as f64"
+    );
 }

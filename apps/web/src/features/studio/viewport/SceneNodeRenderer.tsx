@@ -1,5 +1,5 @@
 import { useThree } from "@react-three/fiber";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as THREE from "three";
 import { GLTFLoader, type GLTF } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type { SceneGraphNode } from "../../../store/useSceneDocStore";
@@ -13,18 +13,72 @@ import {
 } from "../../../sync/yjsSceneBinding";
 import { EditModeOverlay } from "./EditModeOverlay";
 import {
-  getMaterialTextures,
   getStudioMatcapTexture,
+  releaseMaterialTextures,
+  releaseStudioMatcapTexture,
+  retainMaterialTextures,
+  retainStudioMatcapTexture,
+  type ProceduralMaterialMaps,
 } from "./ProceduralTextures";
 import {
+  activateSceneRegistry,
   evaluateCsgGeometry,
   geometryCacheKey,
   installBvhAcceleration,
-  studioSceneRegistry,
+  useSceneRegistry,
   type CsgOperand,
 } from "./SceneRegistry";
 
-function applyShadingToObject(root: THREE.Object3D, shadingMode: ShadingMode): void {
+const EMPTY_NODES: SceneGraphNode[] = [];
+const EMPTY_MESH_OPS: NonNullable<SceneGraphNode["meshOps"]> = [];
+const CSG_DEBOUNCE_MS = 120;
+const GLB_FETCH_CACHE_TTL_MS = 2_000;
+
+/**
+ * In-flight/short-lived URL fetch cache for GLB assets. Guest share tickets are
+ * single-use (`GETDEL` on Redis), so React StrictMode's mount/unmount/remount
+ * cycle must never issue a second GET for the same URL within the same mount.
+ */
+const glbFetchCache = new Map<string, Promise<ArrayBuffer>>();
+
+function fetchGlbArrayBuffer(url: string): Promise<ArrayBuffer> {
+  const cached = glbFetchCache.get(url);
+  if (cached) return cached;
+
+  const promise = fetch(url).then(async (response) => {
+    if (!response.ok) {
+      throw new Error(`Failed to fetch GLB asset (${response.status})`);
+    }
+    return response.arrayBuffer();
+  });
+  glbFetchCache.set(url, promise);
+
+  const evict = () => {
+    if (glbFetchCache.get(url) === promise) {
+      glbFetchCache.delete(url);
+    }
+  };
+  promise.then(
+    () => {
+      // Retain resolved bytes briefly for StrictMode remounts, then evict.
+      setTimeout(evict, GLB_FETCH_CACHE_TTL_MS);
+    },
+    () => {
+      evict();
+    }
+  );
+  return promise;
+}
+
+function disposeMaterialValue(mat: THREE.Material | THREE.Material[] | undefined): void {
+  if (!mat) return;
+  const list = Array.isArray(mat) ? mat : [mat];
+  for (const entry of list) {
+    if (entry) entry.dispose();
+  }
+}
+
+export function applyShadingToObject(root: THREE.Object3D, shadingMode: ShadingMode): void {
   const isWire = shadingMode === "Wireframe";
   const isNormals = shadingMode === "Normals";
   const isClay = shadingMode === "Clay";
@@ -34,8 +88,8 @@ function applyShadingToObject(root: THREE.Object3D, shadingMode: ShadingMode): v
     if (!(obj instanceof THREE.Mesh)) return;
     if (obj.userData.origMaterial && (isNormals || isClay || isMatCap)) {
       const prevTemp = obj.material;
-      if (prevTemp instanceof THREE.Material && prevTemp !== obj.userData.origMaterial) {
-        prevTemp.dispose();
+      if (prevTemp !== obj.userData.origMaterial) {
+        disposeMaterialValue(prevTemp as THREE.Material | THREE.Material[]);
       }
     }
     if (isNormals) {
@@ -62,8 +116,8 @@ function applyShadingToObject(root: THREE.Object3D, shadingMode: ShadingMode): v
       if (obj.userData.origMaterial) {
         const currentMat = obj.material;
         obj.material = obj.userData.origMaterial as THREE.Material | THREE.Material[];
-        if (currentMat instanceof THREE.Material && currentMat !== obj.userData.origMaterial) {
-          currentMat.dispose();
+        if (currentMat !== obj.userData.origMaterial) {
+          disposeMaterialValue(currentMat as THREE.Material | THREE.Material[]);
         }
       }
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
@@ -85,79 +139,139 @@ export function LoadedGlbModel({
   shadingMode: ShadingMode;
   onLoaded?: () => void;
 }) {
+  const registry = useSceneRegistry();
   const [loadedScene, setLoadedScene] = useState<THREE.Group | null>(null);
   const { invalidate } = useThree();
   const onLoadedRef = useRef(onLoaded);
   onLoadedRef.current = onLoaded;
+  const committedRootRef = useRef<THREE.Group | null>(null);
+  const disposedRootsRef = useRef<WeakSet<THREE.Object3D>>(new WeakSet());
+
+  const releaseLoadedRoot = useCallback(
+    (root: THREE.Group) => {
+      if (disposedRootsRef.current.has(root)) return;
+      disposedRootsRef.current.add(root);
+      registry.clearLoadedGlbRoot(root);
+      registry.disposeObjectSubtree(root);
+    },
+    [registry]
+  );
+
+  // Dispose only after React has detached/cleared the primitive from the scene.
+  useEffect(() => {
+    committedRootRef.current = loadedScene;
+    if (!loadedScene) return;
+    registry.setLoadedGlbRoot(loadedScene);
+    return () => {
+      if (committedRootRef.current === loadedScene) {
+        committedRootRef.current = null;
+      }
+      releaseLoadedRoot(loadedScene);
+    };
+  }, [loadedScene, registry, releaseLoadedRoot]);
 
   useEffect(() => {
     installBvhAcceleration();
     let cancelled = false;
-    let ownedRoot: THREE.Group | null = null;
-    const loader = new GLTFLoader();
+    let localRoot: THREE.Group | null = null;
+    let handedOff = false;
+    // Detach the previous model first; its disposal effect runs once state commits.
+    setLoadedScene(null);
 
-    loader.load(
-      url,
-      (gltf: GLTF) => {
-        if (cancelled) {
-          studioSceneRegistry.disposeObjectSubtree(gltf.scene);
-          return;
-        }
-        const root = gltf.scene;
-        ownedRoot = root;
+    void fetchGlbArrayBuffer(url)
+      .then((buffer) => {
+        if (cancelled) return;
+        const loader = new GLTFLoader();
+        try {
+          // Parse a fresh copy of the bytes per mount so GPU disposal on unmount
+          // stays isolated while the network fetch is deduplicated per URL.
+          loader.parse(
+            buffer.slice(0),
+            "",
+            (gltf: GLTF) => {
+              if (cancelled) {
+                releaseLoadedRoot(gltf.scene);
+                return;
+              }
+              const root = gltf.scene;
+              localRoot = root;
 
-        root.traverse((obj) => {
-          if (obj instanceof THREE.Mesh) {
-            obj.castShadow = true;
-            obj.receiveShadow = true;
-            if (obj.geometry && !obj.geometry.boundsTree) {
-              obj.geometry.computeBoundsTree();
+              root.traverse((obj) => {
+                if (obj instanceof THREE.Mesh) {
+                  obj.castShadow = true;
+                  obj.receiveShadow = true;
+                  if (obj.geometry && !obj.geometry.boundsTree) {
+                    obj.geometry.computeBoundsTree();
+                  }
+                }
+              });
+
+              const box = new THREE.Box3().setFromObject(root);
+              if (!box.isEmpty()) {
+                const size = new THREE.Vector3();
+                const center = new THREE.Vector3();
+                box.getSize(size);
+                box.getCenter(center);
+                const maxDim = Math.max(size.x, size.y, size.z, 0.001);
+                const scale = 2.6 / maxDim;
+                root.scale.setScalar(scale);
+                root.position.set(
+                  -center.x * scale,
+                  -box.min.y * scale - 0.72,
+                  -center.z * scale
+                );
+              }
+
+              handedOff = true;
+              setLoadedScene(root);
+              onLoadedRef.current?.();
+              invalidate();
+            },
+            () => {
+              if (!cancelled) {
+                setLoadedScene(null);
+                invalidate();
+              }
             }
-          }
-        });
-
-        const box = new THREE.Box3().setFromObject(root);
-        if (!box.isEmpty()) {
-          const size = new THREE.Vector3();
-          const center = new THREE.Vector3();
-          box.getSize(size);
-          box.getCenter(center);
-          const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-          const scale = 2.6 / maxDim;
-          root.scale.setScalar(scale);
-          root.position.set(
-            -center.x * scale,
-            -box.min.y * scale - 0.72,
-            -center.z * scale
           );
+        } catch {
+          if (!cancelled) {
+            setLoadedScene(null);
+            invalidate();
+          }
         }
-
-        setLoadedScene(root);
-        onLoadedRef.current?.();
-        invalidate();
-      },
-      undefined,
-      () => {
+      })
+      .catch(() => {
         if (!cancelled) {
           setLoadedScene(null);
           invalidate();
         }
-      }
-    );
+      });
 
     return () => {
       cancelled = true;
-      if (ownedRoot) {
-        studioSceneRegistry.disposeObjectSubtree(ownedRoot);
+      // If the root was created but never committed to state/effect, release it here.
+      if (localRoot && (committedRootRef.current !== localRoot || !handedOff)) {
+        releaseLoadedRoot(localRoot);
       }
     };
-  }, [url, invalidate]);
+  }, [url, registry, invalidate, releaseLoadedRoot]);
 
   useEffect(() => {
     if (!loadedScene) return;
     applyShadingToObject(loadedScene, shadingMode);
     invalidate();
   }, [loadedScene, shadingMode, invalidate]);
+
+  // Keep the shared MatCap texture alive while this GLB model renders in MatCap mode.
+  useEffect(() => {
+    if (!loadedScene || shadingMode !== "MatCap") return;
+    const retained = retainStudioMatcapTexture();
+    if (!retained) return;
+    return () => {
+      releaseStudioMatcapTexture();
+    };
+  }, [loadedScene, shadingMode]);
 
   if (!loadedScene) return null;
   return <primitive object={loadedScene} />;
@@ -186,6 +300,45 @@ function NodeMaterial({
   shadingMode: ShadingMode;
   isGhost?: boolean;
 }) {
+  const preset = material?.preset;
+  const usesPbrMaps =
+    !isGhost &&
+    shadingMode !== "Normals" &&
+    shadingMode !== "MatCap" &&
+    shadingMode !== "Clay";
+  const [texMaps, setTexMaps] = useState<ProceduralMaterialMaps | null>(null);
+  const [matcapTex, setMatcapTex] = useState<THREE.CanvasTexture | null>(null);
+
+  useEffect(() => {
+    if (!usesPbrMaps || !preset) {
+      setTexMaps(null);
+      return;
+    }
+    const maps = retainMaterialTextures(preset);
+    setTexMaps(maps);
+    return () => {
+      releaseMaterialTextures(preset);
+    };
+  }, [usesPbrMaps, preset]);
+
+  useEffect(() => {
+    if (isGhost || shadingMode !== "MatCap") {
+      setMatcapTex(null);
+      return;
+    }
+    const tex = retainStudioMatcapTexture();
+    setMatcapTex(tex);
+    return () => {
+      releaseStudioMatcapTexture();
+    };
+  }, [isGhost, shadingMode]);
+
+  const normalScale = useMemo(
+    () =>
+      texMaps ? new THREE.Vector2(texMaps.normalScale, texMaps.normalScale) : undefined,
+    [texMaps]
+  );
+
   if (isGhost) {
     return (
       <meshBasicMaterial
@@ -203,7 +356,6 @@ function NodeMaterial({
   }
 
   if (shadingMode === "MatCap") {
-    const matcapTex = getStudioMatcapTexture();
     return matcapTex ? (
       <meshMatcapMaterial matcap={matcapTex} color="#ECEAE6" />
     ) : (
@@ -228,7 +380,6 @@ function NodeMaterial({
   const isWire = shadingMode === "Wireframe";
   const opacity = material?.opacity ?? 1;
   const transparent = opacity < 0.99;
-  const texMaps = getMaterialTextures(material?.preset);
 
   const transmission = material?.transmission ?? 0;
   const physicalTransparent = transparent || transmission > 0;
@@ -240,9 +391,7 @@ function NodeMaterial({
       roughness={material?.roughness ?? 0.55}
       roughnessMap={texMaps?.roughnessMap ?? null}
       normalMap={texMaps?.normalMap ?? null}
-      normalScale={
-        texMaps ? new THREE.Vector2(texMaps.normalScale, texMaps.normalScale) : undefined
-      }
+      normalScale={normalScale}
       envMapIntensity={material?.envMapIntensity ?? 1.15}
       clearcoat={material?.clearcoat ?? 0}
       clearcoatRoughness={material?.clearcoatRoughness ?? 0.08}
@@ -282,6 +431,7 @@ function PrimitiveMesh({
   onGeometryReady?: () => void;
 }) {
   const { invalidate } = useThree();
+  const registry = useSceneRegistry();
   const effectiveSpec = useMemo(
     () => getEffectivePrimitiveSpec(spec, shadingMode),
     [spec, shadingMode]
@@ -292,22 +442,21 @@ function PrimitiveMesh({
   onGeometryReadyRef.current = onGeometryReady;
 
   useEffect(() => {
-    const acquired = studioSceneRegistry.acquireGeometry(effectiveSpec);
+    const acquired = registry.acquireGeometry(effectiveSpec);
     setGeometry(acquired);
     onGeometryReadyRef.current?.();
     invalidate();
     return () => {
-      studioSceneRegistry.releaseGeometry(effectiveSpec);
+      registry.releaseGeometry(effectiveSpec);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [specKey, invalidate]);
+  }, [specKey, registry, invalidate]);
 
   if (!geometry) return null;
 
   return (
     <mesh
       geometry={geometry}
-      dispose={null}
       castShadow={!isGhost}
       receiveShadow={!isGhost}
       userData={isGhost ? { isStudioHelper: true } : undefined}
@@ -326,14 +475,19 @@ function CsgResultMesh({
   childrenNodes,
   shadingMode,
   onClick,
+  onGeometryReady,
 }: {
   node: SceneGraphNode;
   childrenNodes: SceneGraphNode[];
   shadingMode: ShadingMode;
   onClick: (shiftKey: boolean) => void;
+  onGeometryReady?: () => void;
 }) {
   const { invalidate } = useThree();
+  const registry = useSceneRegistry();
   const [geometry, setGeometry] = useState<THREE.BufferGeometry | null>(null);
+  const onGeometryReadyRef = useRef(onGeometryReady);
+  onGeometryReadyRef.current = onGeometryReady;
 
   const op = node.csg?.op ?? "union";
   const orderedOperands = useMemo<CsgOperand[]>(() => {
@@ -357,30 +511,56 @@ function CsgResultMesh({
 
   const csgKey = useMemo(() => JSON.stringify({ op, orderedOperands }), [op, orderedOperands]);
 
+  // Debounced CSG recomputation; old geometry stays alive until the new one commits.
   useEffect(() => {
-    let nextGeom: THREE.BufferGeometry | null = null;
-    try {
-      nextGeom = evaluateCsgGeometry(op, orderedOperands);
-      setGeometry(nextGeom);
-    } catch {
-      setGeometry(null);
-    }
-    invalidate();
-    return () => {
-      if (nextGeom) {
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const compute = () => {
+      timer = null;
+      if (cancelled) return;
+      let nextGeom: THREE.BufferGeometry | null = null;
+      try {
+        nextGeom = evaluateCsgGeometry(op, orderedOperands);
+      } catch {
+        setGeometry(null);
+        invalidate();
+        return;
+      }
+      if (cancelled) {
         nextGeom.disposeBoundsTree?.();
         nextGeom.dispose();
+        return;
       }
+      setGeometry(nextGeom);
+      onGeometryReadyRef.current?.();
+      invalidate();
+    };
+
+    timer = setTimeout(compute, CSG_DEBOUNCE_MS);
+    return () => {
+      cancelled = true;
+      if (timer !== null) clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [csgKey, invalidate]);
+
+  // Dispose the previous geometry only after the new geometry prop has committed.
+  useEffect(() => {
+    if (!geometry) return;
+    registry.setEvaluatedGeometry(node.id, geometry);
+    return () => {
+      registry.clearEvaluatedGeometry(node.id, geometry);
+      geometry.disposeBoundsTree?.();
+      geometry.dispose();
+    };
+  }, [geometry, node.id, registry]);
 
   if (!geometry) return null;
 
   return (
     <mesh
       geometry={geometry}
-      dispose={null}
       castShadow
       receiveShadow
       onClick={(e) => {
@@ -417,6 +597,7 @@ function EditableMeshView({
   onGeometryReady?: () => void;
 }) {
   const { invalidate } = useThree();
+  const registry = useSceneRegistry();
   const [meshData, setMeshData] = useState<EvaluatedMeshData | null>(null);
   const [geometry, setGeometry] = useState<THREE.BufferGeometry | null>(null);
   const onGeometryReadyRef = useRef(onGeometryReady);
@@ -431,40 +612,53 @@ function EditableMeshView({
     [node.primitive]
   );
   const opsKey = useMemo(
-    () => JSON.stringify({ baseSpec, ops: node.meshOps ?? [] }),
+    () => JSON.stringify({ baseSpec, ops: node.meshOps ?? EMPTY_MESH_OPS }),
     [baseSpec, node.meshOps]
   );
 
   useEffect(() => {
     installBvhAcceleration();
     let cancelled = false;
-    let builtGeom: THREE.BufferGeometry | null = null;
 
-    void meshKernelClient.evaluate(baseSpec, node.meshOps ?? []).then((data) => {
-      if (cancelled) return;
-      const g = new THREE.BufferGeometry();
-      g.setAttribute("position", new THREE.BufferAttribute(data.positions.slice(), 3));
-      g.setAttribute("normal", new THREE.BufferAttribute(data.normals.slice(), 3));
-      g.setAttribute("uv", new THREE.BufferAttribute(data.uvs.slice(), 2));
-      g.setIndex(new THREE.BufferAttribute(data.indices.slice(), 1));
-      g.computeBoundingSphere();
-      g.computeBoundsTree();
-      builtGeom = g;
-      setMeshData(data);
-      setGeometry(g);
-      onGeometryReadyRef.current?.();
-      invalidate();
-    });
+    void meshKernelClient
+      .evaluate(baseSpec, node.meshOps ?? EMPTY_MESH_OPS)
+      .then((data) => {
+        if (cancelled) return;
+        const g = new THREE.BufferGeometry();
+        g.setAttribute("position", new THREE.BufferAttribute(data.positions.slice(), 3));
+        g.setAttribute("normal", new THREE.BufferAttribute(data.normals.slice(), 3));
+        g.setAttribute("uv", new THREE.BufferAttribute(data.uvs.slice(), 2));
+        g.setIndex(new THREE.BufferAttribute(data.indices.slice(), 1));
+        g.computeBoundingSphere();
+        g.computeBoundsTree();
+        setMeshData(data);
+        setGeometry(g);
+        onGeometryReadyRef.current?.();
+        invalidate();
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setMeshData(null);
+        setGeometry(null);
+        invalidate();
+      });
 
     return () => {
       cancelled = true;
-      if (builtGeom) {
-        builtGeom.disposeBoundsTree?.();
-        builtGeom.dispose();
-      }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opsKey, invalidate]);
+
+  // Swap-then-dispose: previous geometry is released only after the new one commits.
+  useEffect(() => {
+    if (!geometry) return;
+    registry.setEvaluatedGeometry(node.id, geometry);
+    return () => {
+      registry.clearEvaluatedGeometry(node.id, geometry);
+      geometry.disposeBoundsTree?.();
+      geometry.dispose();
+    };
+  }, [geometry, node.id, registry]);
 
   const selectionCentroid = useMemo<[number, number, number] | null>(() => {
     if (!isEditTarget || !meshData) return null;
@@ -495,7 +689,6 @@ function EditableMeshView({
     <>
       <mesh
         geometry={geometry}
-        dispose={null}
         castShadow
         receiveShadow
         onClick={(e) => {
@@ -567,20 +760,22 @@ function SceneNodeItem({
   hideSandboxChassis,
   isCsgGhost = false,
 }: NodeItemProps) {
+  const registry = useSceneRegistry();
   const groupRef = useRef<THREE.Group | null>(null);
-  const children = childrenByParent.get(node.id) ?? [];
-
-  useEffect(() => {
-    const grp = groupRef.current;
-    if (!grp) return;
-    studioSceneRegistry.registerObject(node.id, grp);
-    return () => {
-      studioSceneRegistry.unregisterObject(node.id, grp);
-    };
-  }, [node.id]);
+  const children = childrenByParent.get(node.id) ?? EMPTY_NODES;
 
   const isSandboxChassisNode =
     hideSandboxChassis && (node.id === "root/chassis" || node.id.startsWith("root/chassis/"));
+
+  useEffect(() => {
+    if (isSandboxChassisNode) return;
+    const grp = groupRef.current;
+    if (!grp) return;
+    registry.registerObject(node.id, grp);
+    return () => {
+      registry.unregisterObject(node.id, grp);
+    };
+  }, [node.id, registry, isSandboxChassisNode]);
 
   if (isSandboxChassisNode) {
     return null;
@@ -638,6 +833,7 @@ function SceneNodeItem({
           childrenNodes={children}
           shadingMode={shadingMode}
           onClick={handleSelect}
+          onGeometryReady={onGeometryReady}
         />
       ) : null}
 
@@ -759,6 +955,17 @@ export function SceneNodeRenderer({
   onGeometryReady?: () => void;
   hideSandboxChassis?: boolean;
 }) {
+  const registry = useSceneRegistry();
+
+  useEffect(() => {
+    registry.setSceneNodes(nodes);
+    return () => {
+      registry.clearSceneNodes(nodes);
+    };
+  }, [nodes, registry]);
+
+  useEffect(() => activateSceneRegistry(registry), [registry]);
+
   const { rootNodes, childrenByParent } = useMemo(() => {
     const idSet = new Set(nodes.map((n) => n.id));
     const map = new Map<string | null, SceneGraphNode[]>();

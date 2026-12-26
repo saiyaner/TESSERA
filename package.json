@@ -8,10 +8,20 @@
     "dev:web": "npm --prefix apps/web run dev",
     "build": "npm --prefix apps/web run build",
     "build:web": "npm --prefix apps/web run build",
+    "check:bundle-budget": "tsx scripts/check-bundle-budget.ts",
+    "build:wasm:inspector": "wasm-pack build crates/wasm-inspector --target web --out-dir ../../apps/web/src/wasm",
     "build:wasm:mesh": "wasm-pack build crates/wasm-mesh-kernel --target web --out-dir ../../apps/web/src/wasm/mesh-kernel",
+    "build:wasm": "npm run build:wasm:inspector && npm run build:wasm:mesh",
     "typecheck": "tsc -p scripts/tsconfig.json --noEmit && npm --prefix apps/web run typecheck",
     "test:web": "npm --prefix apps/web run test",
-    "test:e2e": "npm --prefix apps/web run test:e2e"
+    "verify:wasm": "node infra/verify-wasm.mjs",
+    "test:e2e": "npm --prefix apps/web run test:e2e",
+    "test:e2e:sandbox": "npm --prefix apps/web run test:e2e:sandbox",
+    "test:e2e:live": "npm --prefix apps/web run test:e2e:live"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "npm": ">=10.0.0"
   },
   "devDependencies": {
     "@types/node": "^22.15.3",

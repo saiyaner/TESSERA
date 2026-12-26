@@ -1,21 +1,47 @@
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use std::time::Duration;
-use tokio::sync::watch;
-use tracing::info;
-use sync_server::auth::AuthService;
+use sync_server::auth::{is_production_env, AuthService};
 use sync_server::collab::ws_hub::WsHub;
 use sync_server::db::build_app_pool;
 use sync_server::s3::S3Client;
 use sync_server::telemetry::init_json_tracing;
 use sync_server::uploads::clean_expired_upload_sessions_once;
-use sync_server::{build_router, AppState};
+use sync_server::{build_cors_layer, build_router, AppState};
+use tokio::sync::watch;
+use tracing::{info, warn};
 
-/// Graceful shutdown handler for the sync-server.
+/// Cross-platform shutdown signal: SIGTERM or SIGINT on Unix, Ctrl+C elsewhere.
+async fn shutdown_signal() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+        tokio::select! {
+            _ = sigterm.recv() => info!("received SIGTERM"),
+            _ = sigint.recv() => info!("received SIGINT"),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        info!("received Ctrl+C");
+    }
+
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     init_json_tracing();
 
+    let _ = build_cors_layer()
+        .map_err(|message| format!("invalid CORS configuration: {message}"))?;
     let app_db_url = std::env::var("APP_DATABASE_URL")
-        .expect("APP_DATABASE_URL (non-superuser tessera_app_role) must be set");
+        .map_err(|_| "APP_DATABASE_URL (non-superuser tessera_app_role) must be set".to_string())?;
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379/0".to_string());
     let bind_addr =
@@ -26,10 +52,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let redis_conn = redis::aio::ConnectionManager::new(redis_client).await?;
     let s3 = S3Client::from_env()?;
 
-    // Ensure MinIO buckets exist on startup (non-fatal if already present)
-    let _ = s3.ensure_bucket(&s3.buckets.raw, false).await;
-    let _ = s3.ensure_bucket(&s3.buckets.artifacts, false).await;
-    let _ = s3.ensure_bucket(&s3.buckets.worm, true).await;
+    // Ensure MinIO buckets exist on startup. In production a failure is fatal;
+    // in local development we warn and continue so a missing MinIO does not block boot.
+    let bucket_specs = [
+        (&s3.buckets.raw, false),
+        (&s3.buckets.artifacts, false),
+        (&s3.buckets.worm, true),
+    ];
+    for (bucket, object_lock) in bucket_specs {
+        match s3.ensure_bucket(bucket, object_lock).await {
+            Ok(()) => {}
+            Err(err) if is_production_env() => return Err(err.into()),
+            Err(err) => {
+                warn!(bucket = %bucket, error = %err, "ensure_bucket failed (non-production); continuing");
+            }
+        }
+    }
 
     let auth = AuthService::from_env(redis_conn.clone())?;
     let ws_hub = WsHub::new_with_pubsub(redis_conn, redis_url);
@@ -43,81 +81,68 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         s3: s3.clone(),
     });
 
-    // Shared shutdown channel — when closed, spawned tasks know to stop.
+    // Shared shutdown channel — when signalled, spawned tasks know to stop.
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     // 15-minute background cleaner aborting expired multipart upload sessions in MinIO.
-    let cleaner_handle = tokio::spawn({
-        let mut rx = shutdown_rx.clone();
-        async move {
-            let mut ticker = tokio::time::interval(Duration::from_secs(15 * 60));
-            loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        match clean_expired_upload_sessions_once(&db, &s3).await {
-                            Ok(n) if n > 0 => info!(cleaned_sessions = n, "aborted expired multipart uploads"),
-                            Ok(_) => {}
-                            Err(err) => tracing::warn!(error = %err, "expired upload session cleaner tick failed"),
+    // `fn_claim_expired_upload_sessions` is cross-tenant and only granted to
+    // `tessera_worker_role`; only spawn the cleaner when `WORKER_DATABASE_URL` is
+    // configured, otherwise delegate to `asset-worker` to avoid permission-denied noise.
+    let cleaner_handle = if let Some(worker_db_url) = std::env::var("WORKER_DATABASE_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        let worker_db = build_app_pool(&worker_db_url, 2).await?;
+        let cleaner_s3 = s3.clone();
+        Some(tokio::spawn({
+            let mut rx = shutdown_rx.clone();
+            async move {
+                let mut ticker = tokio::time::interval(Duration::from_secs(15 * 60));
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            match clean_expired_upload_sessions_once(&worker_db, &cleaner_s3).await {
+                                Ok(n) if n > 0 => info!(cleaned_sessions = n, "aborted expired multipart uploads"),
+                                Ok(_) => {}
+                                Err(err) => warn!(error = %err, "expired upload session cleaner tick failed"),
+                            }
                         }
-                    }
-                    _ = rx.changed() => {
-                        info!("upload cleaner shutting down");
-                        return;
+                        _ = rx.changed() => {
+                            info!("upload cleaner shutting down");
+                            return;
+                        }
                     }
                 }
             }
-        }
-    });
+        }))
+    } else {
+        info!("expired upload cleaner delegated to asset-worker");
+        None
+    };
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
-    let server = axum::serve(listener, app);
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        if let Err(err) = shutdown_signal().await {
+            tracing::error!(error = %err, "failed to listen for shutdown signal");
+        }
+        let _ = shutdown_tx.send(true);
+        info!("draining WebSocket connections...");
+        ws_hub_clone.shutdown().await;
+    });
 
     info!(bind_addr = %bind_addr, "tessera-sync-server listening");
 
-    // Wait for SIGTERM or SIGINT, then gracefully shut down
-    let (signal_tx, mut signal_rx) = watch::channel(false);
-
-    // Spawn signal handlers
-    let tx1 = signal_tx.clone();
-    let sig_term_handle = tokio::spawn(async move {
-        let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to listen for SIGTERM");
-        sig.recv().await;
-        info!("received SIGTERM");
-        let _ = tx1.send(true);
-    });
-    
-    let tx2 = signal_tx.clone();
-    let sig_int_handle = tokio::spawn(async move {
-        let mut sig = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-            .expect("failed to listen for SIGINT");
-        sig.recv().await;
-        info!("received SIGINT");
-        let _ = tx2.send(true);
-    });
-
-    // Signal handler finished, shutdown requested
-    let _ = signal_rx.changed();
-    info!("shutdown signal received");
-
-    // Abort signal tasks since we've been notified
-    sig_term_handle.abort();
-    sig_int_handle.abort();
-
-    // Signal the background cleaner to stop
-    let _ = shutdown_tx.send(true);
-
-    // Drain WebSocket connections from the hub
-    info!("draining WebSocket connections...");
-    ws_hub_clone.shutdown().await;
-
-    // Gracefully shut down HTTP server
-    info!("shutting down HTTP server...");
-    server.await.expect("HTTP server error during graceful shutdown");
+    server.await?;
     info!("HTTP server shut down");
 
-    // Wait for background tasks
-    cleaner_handle.await.ok();
+    // Wait for the background cleaner (if spawned) with a bounded timeout.
+    if let Some(handle) = cleaner_handle {
+        match tokio::time::timeout(Duration::from_secs(10), handle).await {
+            Ok(Ok(())) => info!("upload cleaner stopped cleanly"),
+            Ok(Err(err)) => warn!(error = %err, "upload cleaner task join error"),
+            Err(_) => warn!("upload cleaner did not stop within 10s; detaching"),
+        }
+    }
 
     info!("tessera-sync-server exited cleanly");
     Ok(())

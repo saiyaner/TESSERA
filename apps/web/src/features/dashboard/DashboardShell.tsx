@@ -20,7 +20,7 @@ import {
   Users,
   X,
 } from "lucide-react";
-import { GhostButton, PrimaryButton, StatusDot } from "../../components/ui";
+import { GhostButton, PrimaryButton, StatusDot, useFocusTrap } from "../../components/ui";
 import { navigateTo, type DashboardSection } from "../../router/useAppRouter";
 import { useStudioStore } from "../../store/useStudioStore";
 
@@ -81,17 +81,84 @@ export function DashboardShell({
     activeSceneId,
     openSceneInStudio,
     releaseGates,
+    serverReleaseGates,
+    isDemoSandbox,
+    connectionMode,
+    hydrateLiveWorkspace,
+    hydrateSandboxWorkspace,
+    showToast,
   } = useStudioStore();
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [switchingOrg, setSwitchingOrg] = useState(false);
+  const [orgSwitchError, setOrgSwitchError] = useState<string | null>(null);
+  const sidebarRef = useFocusTrap<HTMLElement>(sidebarOpen, () => setSidebarOpen(false));
+
+  const handleOrgChange = async (orgId: string) => {
+    if (switchingOrg || orgId === activeOrgId) return;
+    setOrgSwitchError(null);
+    setSwitchingOrg(true);
+    try {
+      const err = await setActiveOrg(orgId);
+      if (err) setOrgSwitchError(err);
+    } finally {
+      setSwitchingOrg(false);
+    }
+  };
+
+  const handleRetryOrg = async () => {
+    if (switchingOrg) return;
+    setOrgSwitchError(null);
+    setSwitchingOrg(true);
+    try {
+      if (isDemoSandbox) {
+        hydrateSandboxWorkspace(activeOrgId);
+        return;
+      }
+      if (connectionMode !== "LIVE_BACKEND") {
+        setOrgSwitchError("Tidak terhubung ke sync-server. Masuk kembali untuk memuat ulang workspace.");
+        return;
+      }
+      const ok = await hydrateLiveWorkspace(activeOrgId);
+      if (!ok) {
+        setOrgSwitchError("Gagal memuat ulang data organisasi dari server.");
+      } else {
+        showToast("Data workspace dimuat ulang dari server.");
+      }
+    } catch (err) {
+      setOrgSwitchError(err instanceof Error ? err.message : "Gagal memuat ulang data organisasi.");
+    } finally {
+      setSwitchingOrg(false);
+    }
+  };
 
   const activeOrg = organizations.find((o) => o.id === activeOrgId) ?? organizations[0];
+  const hasActiveOrg = Boolean(activeOrg);
   const usedGb = ((activeOrg?.storage_used_bytes ?? 0) / 1024 ** 3).toFixed(0);
-  const quotaGb = ((activeOrg?.storage_quota_bytes ?? 1) / 1024 ** 3).toFixed(0);
-  const quotaPct = Math.min(
-    100,
-    Math.round(((activeOrg?.storage_used_bytes ?? 0) / (activeOrg?.storage_quota_bytes ?? 1)) * 100)
-  );
-  const passedGates = releaseGates().filter((g) => g.passed).length;
+  const quotaGb = ((activeOrg?.storage_quota_bytes ?? 0) / 1024 ** 3).toFixed(0);
+  const quotaPct =
+    activeOrg && activeOrg.storage_quota_bytes > 0
+      ? Math.min(
+          100,
+          Math.round((activeOrg.storage_used_bytes / activeOrg.storage_quota_bytes) * 100)
+        )
+      : 0;
+  const gatesVerified =
+    isDemoSandbox || Boolean(serverReleaseGates && serverReleaseGates.length > 0);
+  const passedGates = gatesVerified ? releaseGates().filter((g) => g.passed).length : 0;
+  const gatesTone = !gatesVerified ? "muted" : passedGates === 6 ? "sage" : "ochre";
+  const gatesLabel = gatesVerified
+    ? `Gates ${passedGates}/6${isDemoSandbox ? " • Sandbox" : ""}`
+    : "Gates unverified";
+  const modeTone = isDemoSandbox
+    ? "ochre"
+    : connectionMode === "LIVE_BACKEND"
+      ? "sage"
+      : "ochre";
+  const modeLabel = isDemoSandbox
+    ? "Sandbox Preview"
+    : connectionMode === "LIVE_BACKEND"
+      ? "Live Server"
+      : "Offline";
 
   const renderNavGroup = (title: string, items: NavItem[]) => (
     <div className="border-b border-[#242429] py-2">
@@ -135,6 +202,8 @@ export function DashboardShell({
 
       {/* Figma-Style Left Workspace Sidebar */}
       <aside
+        ref={sidebarRef}
+        aria-label="Workspace Navigation"
         className={`fixed inset-y-0 left-0 z-40 flex w-[268px] shrink-0 flex-col border-r border-[#242429] bg-[#161619] transition-transform md:static md:translate-x-0 ${
           sidebarOpen ? "translate-x-0" : "-translate-x-full"
         }`}
@@ -153,7 +222,7 @@ export function DashboardShell({
                 {currentUser?.displayName ?? "Studio User"}
               </div>
               <div className="truncate font-telemetry text-caption text-[#9898A0]">
-                {currentUser?.email ?? "user@tessera.studio"}
+                {currentUser?.email ?? "—"}
               </div>
             </div>
           </div>
@@ -175,15 +244,52 @@ export function DashboardShell({
           <select
             aria-label="Active Organization"
             value={activeOrgId}
-            onChange={(e) => setActiveOrg(e.target.value)}
-            className="mt-1.5 w-full rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-2 text-label text-[#EDEDEC] outline-none focus:border-[#F2542D]"
+            disabled={switchingOrg || organizations.length === 0}
+            onChange={(e) => void handleOrgChange(e.target.value)}
+            className="mt-1.5 w-full rounded-[4px] border border-[#242429] bg-[#111113] px-2.5 py-2 text-label text-[#EDEDEC] outline-none focus:border-[#F2542D] disabled:cursor-not-allowed disabled:opacity-60"
           >
+            {organizations.length === 0 ? (
+              <option value="">No organization loaded</option>
+            ) : null}
             {organizations.map((org) => (
               <option key={org.id} value={org.id}>
                 {org.name} ({org.tier})
               </option>
             ))}
           </select>
+          {switchingOrg ? (
+            <div role="status" className="mt-1.5 font-telemetry text-caption text-[#FBBF24]">
+              Switching organization &amp; refreshing tenant state...
+            </div>
+          ) : null}
+          {orgSwitchError ? (
+            <div
+              role="alert"
+              className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 font-telemetry text-caption text-[#F87171]"
+            >
+              <span className="min-w-0 flex-1 break-words">{orgSwitchError}</span>
+              <GhostButton
+                type="button"
+                disabled={switchingOrg}
+                onClick={() => void handleRetryOrg()}
+                className="h-[24px] px-1.5 text-caption"
+              >
+                {switchingOrg ? "Memuat..." : "Coba Lagi"}
+              </GhostButton>
+            </div>
+          ) : null}
+          {organizations.length === 0 && !switchingOrg ? (
+            <div className="mt-1.5 flex flex-wrap items-center justify-between gap-1.5 font-telemetry text-caption text-[#9898A0]">
+              <span>No organization loaded.</span>
+              <GhostButton
+                type="button"
+                onClick={() => void handleRetryOrg()}
+                className="h-[24px] px-1.5 text-caption"
+              >
+                Muat Ulang
+              </GhostButton>
+            </div>
+          ) : null}
         </div>
 
         {/* Scrollable Navigation Groups */}
@@ -201,11 +307,14 @@ export function DashboardShell({
               S3 Quota
             </span>
             <span className="text-[#EDEDEC]">
-              {usedGb}/{quotaGb} GB ({quotaPct}%)
+              {hasActiveOrg ? `${usedGb}/${quotaGb} GB (${quotaPct}%)` : "—"}
             </span>
           </div>
           <div className="mt-2 h-[3px] w-full rounded-full bg-[#242429]">
-            <div className="h-full rounded-full bg-[#34D399]" style={{ width: `${quotaPct}%` }} />
+            <div
+              className={`h-full rounded-full ${quotaPct >= 90 ? "bg-[#F87171]" : quotaPct >= 75 ? "bg-[#FBBF24]" : "bg-[#34D399]"}`}
+              style={{ width: `${quotaPct}%` }}
+            />
           </div>
 
           <div className="mt-3 flex items-center gap-1.5">
@@ -257,15 +366,24 @@ export function DashboardShell({
           </div>
 
           <div className="flex items-center gap-2">
-            <div className="hidden items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-1.5 font-telemetry text-caption text-[#9898A0] lg:flex">
-              <Activity className="h-4 w-4 text-[#34D399]" />
-              <StatusDot tone="sage" label={`Gates ${passedGates}/6`} />
+            <div className="hidden items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-1.5 font-telemetry text-caption text-[#9898A0] xl:flex">
+              <StatusDot tone={modeTone} label={modeLabel} />
             </div>
-            <GhostButton onClick={() => navigateTo("/guest-preview")} className="hidden sm:inline-flex">
+            <div className="hidden items-center gap-2 rounded-[4px] border border-[#242429] bg-[#111113] px-3 py-1.5 font-telemetry text-caption text-[#9898A0] lg:flex">
+              <Activity
+                className={`h-4 w-4 ${gatesVerified ? "text-[#34D399]" : "text-[#5C5C64]"}`}
+              />
+              <StatusDot tone={gatesTone} label={gatesLabel} />
+            </div>
+            <GhostButton onClick={() => navigateTo("/dashboard/team")} className="hidden sm:inline-flex">
               <ExternalLink className="h-3.5 w-3.5" />
-              Guest Preview
+              Guest Share Links
             </GhostButton>
-            <GhostButton onClick={() => openSceneInStudio(activeSceneId)}>
+            <GhostButton
+              disabled={!activeSceneId}
+              title={activeSceneId ? "Open active scene in 3D Studio" : "Belum ada scene aktif"}
+              onClick={() => openSceneInStudio(activeSceneId)}
+            >
               <Box className="h-3.5 w-3.5 text-[#F2542D]" />
               Open 3D Studio
             </GhostButton>

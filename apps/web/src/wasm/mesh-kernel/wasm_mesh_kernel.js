@@ -24,6 +24,33 @@ export function evaluate_mesh_ops_wasm(primitive_json, ops_json) {
     }
     return takeFromExternrefTable0(ret[0]);
 }
+
+/**
+ * Low-overhead packed-binary WASM entrypoint returning a single `Uint8Array`.
+ * @param {string} primitive_json
+ * @param {string} ops_json
+ * @returns {Uint8Array}
+ */
+export function evaluate_mesh_ops_wasm_packed(primitive_json, ops_json) {
+    let ptr0, len0, ptr1, len1;
+    try {
+        ptr0 = passStringToWasm0(primitive_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len0 = WASM_VECTOR_LEN;
+        ptr1 = passStringToWasm0(ops_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        len1 = WASM_VECTOR_LEN;
+    } catch (e) {
+        if (ptr1) { wasm.__wbindgen_free(ptr1, len1 * 1, 1); }
+        if (ptr0) { wasm.__wbindgen_free(ptr0, len0 * 1, 1); }
+        throw e;
+    }
+    const ret = wasm.evaluate_mesh_ops_wasm_packed(ptr0, len0, ptr1, len1);
+    if (ret[3]) {
+        throw takeFromExternrefTable0(ret[2]);
+    }
+    var v3 = getArrayU8FromWasm0(ret[0], ret[1]).slice();
+    wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+    return v3;
+}
 function __wbg_get_imports() {
     const import0 = {
         __proto__: null,
@@ -74,6 +101,11 @@ function __wbg_get_imports() {
         __proto__: null,
         "./wasm_mesh_kernel_bg.js": import0,
     };
+}
+
+function getArrayU8FromWasm0(ptr, len) {
+    ptr = ptr >>> 0;
+    return getUint8ArrayMemory0().subarray(ptr / 1, ptr / 1 + len);
 }
 
 let cachedDataViewMemory0 = null;

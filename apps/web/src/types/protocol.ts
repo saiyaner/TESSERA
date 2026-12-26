@@ -7,6 +7,7 @@ export const PROTOCOL_MAGIC = 0x5453 as const;
 export const PROTOCOL_VERSION = 1 as const;
 export const FRAME_HEADER_BYTES = 34 as const;
 export const MAX_FRAME_BYTES = 262144 as const;
+export const MAX_SAFE_JS_INTEGER = 9007199254740991 as const;
 
 export const FRAME_FLAGS = {
   RELIABLE: 1,
@@ -87,6 +88,73 @@ export interface IssueWsTicketRequest {
 export interface IssueWsTicketResponse {
     ticket: string;
     expires_in_seconds: number;
+}
+
+export interface SessionDto {
+    session_id: string;
+    user_id: string;
+    org_id: string;
+    org_role: OrgRole;
+    issued_at: string;
+    expires_at: string;
+    mfa_verified: boolean;
+}
+
+export interface SessionListResponse {
+    sessions: SessionDto[];
+    count: number;
+}
+
+export interface SessionRevokeRequest {
+    /**
+     * SHA-256 hex hash of the refresh token to revoke (or "all" to revoke all).
+     */
+    token_hash: string;
+}
+
+export interface SessionRevokeResponse {
+    revoked: boolean;
+    message: string;
+}
+
+export interface PasswordResetRequest {
+    email: string;
+}
+
+export interface PasswordResetResponse {
+    /**
+     * Always returns success to prevent email enumeration
+     */
+    message: string;
+}
+
+export interface PasswordResetVerifyRequest {
+    /**
+     * The single-use token returned by the reset request endpoint
+     */
+    token: string;
+}
+
+export interface PasswordResetTokenValidatedResponse {
+    /**
+     * Valid until the token TTL expires
+     */
+    valid_for_seconds: number;
+}
+
+export interface PasswordResetCompleteRequest {
+    /**
+     * The single-use token from reset request
+     */
+    token: string;
+    /**
+     * New plaintext password (min 8 chars, complexity enforced)
+     */
+    new_password: string;
+}
+
+export interface PasswordResetCompleteResponse {
+    success: boolean;
 }
 
 export type OrgTier = "FREE" | "PRO" | "ENTERPRISE";
@@ -624,11 +692,13 @@ export interface ReleaseNodeLockRequest {
 
 /**
  * Server acknowledgement for durable `RELIABLE | ACK_REQUIRED` frames.
+ * For lock operations, `branch_sequence` MUST be `0` and `fencing_token` holds the assigned/renewed/released token.
  */
 export interface FrameAck {
     acked_message_id: number;
     client_op_id: string | null;
     branch_sequence: number;
+    fencing_token?: number;
     accepted: boolean;
     error_code: string | null;
 }
@@ -636,5 +706,5 @@ export interface FrameAck {
 /**
  * All 12 canonical TESSERA v3.1 WebSocket events.
  */
-export type WsEvent = { event: "UserJoined"; data: { branch_id: string; user_id: string; session_id: string; display_name: string } } | { event: "UserLeft"; data: { branch_id: string; user_id: string; session_id: string } } | { event: "CursorMovement"; data: { branch_id: string; user_id: string; session_id: string; position: Vec3; target: Vec3 } } | { event: "CrdtUpdate"; data: { branch_id: string; client_op_id: string; payload_hash: string; update_bytes: string; lock_proofs: NodeLockProof[] } } | { event: "NodeLockAcquired"; data: { branch_id: string; node_uuid_path: string; holder_user_id: string; holder_session_id: string; acquire_request_id: string; fencing_token: number; expires_at_epoch_ms: number } } | { event: "NodeLockRenewed"; data: { branch_id: string; node_uuid_path: string; fencing_token: number; expires_at_epoch_ms: number } } | { event: "NodeLockReleased"; data: { branch_id: string; node_uuid_path: string; fencing_token: number } } | { event: "NodeLockExpired"; data: { branch_id: string; node_uuid_path: string; fencing_token: number } } | { event: "AssetProcessingCompleted"; data: { org_id: string; branch_id: string; asset_version_id: string; artifact_type: ArtifactType; storage_key: string; sha256_hash: string } } | { event: "BranchUpdated"; data: { branch_id: string; head_snapshot_id: string | null; review_status: ReviewStatus; is_release_locked: boolean } } | { event: "MergeStatusChanged"; data: { branch_id: string; merge_request_id: string; status: MergeStatus; conflict_count: number } } | { event: "ReviewNotification"; data: { branch_id: string; annotation_id: string; severity: AnnotationSeverity; summary: string } };
+export type WsEvent = { event: "UserJoined"; data: { branch_id: string; user_id: string; session_id: string; display_name: string } } | { event: "UserLeft"; data: { branch_id: string; user_id: string; session_id: string } } | { event: "CursorMovement"; data: { branch_id: string; user_id: string; session_id: string; position: Vec3; target: Vec3 } } | { event: "CrdtUpdate"; data: { branch_id: string; client_op_id: string; payload_hash: string; update_bytes: string; lock_proofs: NodeLockProof[] } } | { event: "NodeLockAcquired"; data: { branch_id: string; node_uuid_path: string; holder_user_id: string; holder_session_id: string; acquire_request_id: string; fencing_token: number; expires_at_epoch_ms: number } } | { event: "NodeLockRenewed"; data: { branch_id: string; node_uuid_path: string; fencing_token: number; expires_at_epoch_ms: number } } | { event: "NodeLockReleased"; data: { branch_id: string; node_uuid_path: string; fencing_token: number } } | { event: "NodeLockExpired"; data: { branch_id: string; node_uuid_path: string; fencing_token: number } } | { event: "AssetProcessingCompleted"; data: { org_id: string; branch_id: string; asset_version_id: string; artifact_type: ArtifactType; storage_key: string; sha256_hash: string } } | { event: "BranchUpdated"; data: { branch_id: string; head_snapshot_id: string | null; branch_sequence?: number; requires_full_reload?: boolean; review_status: ReviewStatus; is_release_locked: boolean } } | { event: "MergeStatusChanged"; data: { branch_id: string; merge_request_id: string; status: MergeStatus; conflict_count: number } } | { event: "ReviewNotification"; data: { branch_id: string; annotation_id: string; severity: AnnotationSeverity; summary: string } };
 
