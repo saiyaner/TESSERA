@@ -589,12 +589,33 @@ function maxAbsDiff(a: ArrayLike<number>, b: ArrayLike<number>): number {
   return max;
 }
 
+const UV_TIE_TORUS: PrimitiveSpec = {
+  type: "torus",
+  params: {
+    radius: 0.6488776521058753,
+    tube: 0.12369169379584491,
+    radialSegments: 8,
+    tubularSegments: 12,
+  },
+};
+const UV_TIE_OPS: MeshEditOp[] = [
+  { op: "extrude_faces", face_ids: [40], distance: 0.5336480502039194 },
+  {
+    op: "move_vertices",
+    vertex_ids: [37, 52],
+    delta: [0.2836239088326693, -0.19988834373652936, 0.20238273032009602],
+  },
+  { op: "extrude_faces", face_ids: [16], distance: -0.29020784199237826 },
+];
+
 const wasmUvParity = (() => {
   if (!wasmReady) return false;
   try {
     const probes: PrimitiveSpec[] = [
       { type: "box", params: { width: 1, height: 1, depth: 1 } },
+      { type: "sphere", params: {} },
       { type: "sphere", params: { radius: 0.6, widthSegments: 12, heightSegments: 8 } },
+      { type: "torus", params: {} },
       {
         type: "torus",
         params: { radius: 0.55, tube: 0.18, radialSegments: 10, tubularSegments: 16 },
@@ -615,6 +636,9 @@ const wasmUvParity = (() => {
       const wasm = rawToData(callWasm(probe, []));
       if (maxAbsDiff(ts.uvs, wasm.uvs) > 1e-3) return false;
     }
+    const tieTs = evaluateEditableMesh(UV_TIE_TORUS, UV_TIE_OPS);
+    const tieWasm = rawToData(callWasm(UV_TIE_TORUS, UV_TIE_OPS));
+    if (maxAbsDiff(tieTs.uvs, tieWasm.uvs) > 1e-3) return false;
     return true;
   } catch {
     return false;
@@ -643,9 +667,7 @@ function expectParity(raw: RawWasmMeshOutput, ts: EvaluatedMeshData, label: stri
     tolerance
   );
   expect(maxAbsDiff(wasm.normals, ts.normals), `${label} normals`).toBeLessThanOrEqual(tolerance);
-  if (wasmUvParity) {
-    expect(maxAbsDiff(wasm.uvs, ts.uvs), `${label} uvs`).toBeLessThanOrEqual(tolerance);
-  }
+  expect(maxAbsDiff(wasm.uvs, ts.uvs), `${label} uvs`).toBeLessThanOrEqual(tolerance);
   expect(
     maxAbsDiff(wasm.controlVertices, ts.controlVertices),
     `${label} controlVertices`
@@ -661,7 +683,7 @@ function expectParity(raw: RawWasmMeshOutput, ts: EvaluatedMeshData, label: stri
   );
 }
 
-const wasmIt = wasmReady ? it : it.skip;
+const wasmIt = it;
 
 describe("meshKernelTs seeded property fuzzing", () => {
   it("covers primitives and adversarial parameters without uncaught errors", () => {
@@ -935,11 +957,17 @@ describe("meshKernelTs vs bundled WASM seeded differential", () => {
   wasmIt("loads the bundled wasm kernel in Node", () => {
     expect(wasmLoadError).toBeNull();
     expect(wasmReady).toBe(true);
+    expect(
+      wasmUvParity,
+      "bundled WASM must expose rebuilt default-segment/tie-break UV parity"
+    ).toBe(true);
   });
 
   wasmIt("matches 120 seeded explicit-param primitive + matching-op chains", () => {
+    expect(wasmUvParity, "bundled WASM UV parity probe must be active").toBe(true);
     const rng = createRng(FUZZ_SEED ^ 0xabcdef01);
     const chainCount = 120;
+    let comparedChains = 0;
     for (let chain = 0; chain < chainCount; chain += 1) {
       const type = pick(rng, KNOWN_PRIMITIVES);
       const spec = explicitDifferentialPrimitive(type, rng);
@@ -963,6 +991,8 @@ describe("meshKernelTs vs bundled WASM seeded differential", () => {
       if (isClosedPrimitive(type)) assertManifold(ts, label);
       const raw = callWasm(spec, ops);
       expectParity(raw, ts, label);
+      comparedChains += 1;
     }
+    expect(comparedChains).toBe(chainCount);
   });
 });

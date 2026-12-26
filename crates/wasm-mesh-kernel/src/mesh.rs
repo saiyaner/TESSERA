@@ -14,6 +14,10 @@ use std::f64::consts::PI;
 pub const AUTO_SMOOTH_COS: f32 = 0.743_144_8;
 const AUTO_SMOOTH_COS_F64: f64 = 0.743_144_8;
 
+/// Tolerance for dominant box-projection axis selection in UV output,
+/// matching `UV_AXIS_EPS` in `apps/web/src/sync/meshKernelTs.ts`.
+const UV_AXIS_EPS: f64 = 1e-9;
+
 /// Shared safety bounds enforced by both the Rust WASM kernel and TS fallback.
 pub const MAX_SEGMENTS: u32 = 256;
 pub const MAX_OPS: usize = 64;
@@ -1910,6 +1914,7 @@ impl EditableMesh {
             let ax = fn_vec[0].abs();
             let ay = fn_vec[1].abs();
             let az = fn_vec[2].abs();
+            let max_axis = ax.max(ay).max(az);
 
             let base_vert = (positions.len() / 3) as u32;
             for &vi in face {
@@ -1937,10 +1942,10 @@ impl EditableMesh {
                 normals.extend(final_n.iter().map(|&v| v as f32));
 
                 // Box-projected planar UV
-                if ay >= ax && ay >= az {
+                if ay >= max_axis - UV_AXIS_EPS {
                     uvs.push(p[0] as f32);
                     uvs.push(p[2] as f32);
-                } else if ax >= ay && ax >= az {
+                } else if ax >= max_axis - UV_AXIS_EPS {
                     uvs.push(p[2] as f32);
                     uvs.push(p[1] as f32);
                 } else {

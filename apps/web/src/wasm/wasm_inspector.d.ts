@@ -1,5 +1,101 @@
 /* tslint:disable */
 /* eslint-disable */
+/**
+ * All 12 canonical TESSERA v3.1 WebSocket events.
+ */
+export type WsEvent = { event: "UserJoined"; data: { branch_id: string; user_id: string; session_id: string; display_name: string } } | { event: "UserLeft"; data: { branch_id: string; user_id: string; session_id: string } } | { event: "CursorMovement"; data: { branch_id: string; user_id: string; session_id: string; position: Vec3; target: Vec3 } } | { event: "CrdtUpdate"; data: { branch_id: string; client_op_id: string; payload_hash: string; update_bytes: string; lock_proofs: NodeLockProof[] } } | { event: "NodeLockAcquired"; data: { branch_id: string; node_uuid_path: string; holder_user_id: string; holder_session_id: string; acquire_request_id: string; fencing_token: number; expires_at_epoch_ms: number } } | { event: "NodeLockRenewed"; data: { branch_id: string; node_uuid_path: string; fencing_token: number; expires_at_epoch_ms: number } } | { event: "NodeLockReleased"; data: { branch_id: string; node_uuid_path: string; fencing_token: number } } | { event: "NodeLockExpired"; data: { branch_id: string; node_uuid_path: string; fencing_token: number } } | { event: "AssetProcessingCompleted"; data: { org_id: string; branch_id: string; asset_version_id: string; artifact_type: ArtifactType; storage_key: string; sha256_hash: string } } | { event: "BranchUpdated"; data: { branch_id: string; head_snapshot_id: string | null; branch_sequence?: number; requires_full_reload?: boolean; review_status: ReviewStatus; is_release_locked: boolean } } | { event: "MergeStatusChanged"; data: { branch_id: string; merge_request_id: string; status: MergeStatus; conflict_count: number } } | { event: "ReviewNotification"; data: { branch_id: string; annotation_id: string; severity: AnnotationSeverity; summary: string } };
+
+/**
+ * Client lock acquisition request with idempotency key `acquire_request_id`.
+ */
+export interface AcquireNodeLockRequest {
+    branch_id: string;
+    node_uuid_path: string;
+    acquire_request_id: string;
+}
+
+/**
+ * Client lock lease renewal request (sent every 5s while holding a gizmo).
+ */
+export interface RenewNodeLockRequest {
+    branch_id: string;
+    node_uuid_path: string;
+    fencing_token: number;
+}
+
+/**
+ * Completes a multipart upload session (all part etags submitted).
+ */
+export interface CompleteUploadRequest {
+    parts: CompletedPartEtag[];
+}
+
+/**
+ * Discriminant table for binary WebSocket messages (`u16` Big-Endian).
+ */
+export type WsMessageType = "UserJoined" | "UserLeft" | "CursorMovement" | "CrdtUpdate" | "NodeLockAcquired" | "NodeLockRenewed" | "NodeLockReleased" | "NodeLockExpired" | "AssetProcessingCompleted" | "BranchUpdated" | "MergeStatusChanged" | "ReviewNotification" | "ReplayFromSequence" | "AcquireNodeLock" | "RenewNodeLock" | "ReleaseNodeLock" | "FrameAck" | "ProtocolErrorNotice";
+
+/**
+ * Exact-match proof attached to durable CRDT mutations on locked scene nodes (`AC-01`).
+ */
+export interface NodeLockProof {
+    node_uuid_path: string;
+    fencing_token: number;
+}
+
+/**
+ * Explicit client lock release request.
+ */
+export interface ReleaseNodeLockRequest {
+    branch_id: string;
+    node_uuid_path: string;
+    fencing_token: number;
+}
+
+/**
+ * Fixed Big-Endian header prefixing every binary WebSocket frame.
+ */
+export interface WsFrameHeader {
+    magic: number;
+    protocol_version: number;
+    flags: number;
+    message_type: WsMessageType;
+    payload_len: number;
+    message_id: number;
+    correlation_id: number;
+    branch_sequence: number;
+}
+
+/**
+ * Handshake catch-up request sent upon WebSocket reconnection (`FR-05` / `AC-08`).
+ */
+export interface ReplayFromSequence {
+    branch_id: string;
+    local_state_vector: string;
+    last_acked_branch_sequence: number;
+}
+
+/**
+ * Server acknowledgement for durable `RELIABLE | ACK_REQUIRED` frames.
+ * For lock operations, `branch_sequence` MUST be `0` and `fencing_token` holds the assigned/renewed/released token.
+ */
+export interface FrameAck {
+    acked_message_id: number;
+    client_op_id: string | null;
+    branch_sequence: number;
+    fencing_token?: number;
+    accepted: boolean;
+    error_code: string | null;
+}
+
+export interface ActiveNodeLockDto {
+    node_uuid_path: string;
+    holder_user_id: string;
+    holder_session_id: string;
+    fencing_token: number;
+    expires_at: string;
+}
+
 export interface AnnotationCommentDto {
     id: string;
     annotation_id: string;
@@ -121,8 +217,12 @@ export interface BranchDto {
     release_locked_at: string | null;
 }
 
-export interface CompleteUploadRequest {
-    parts: CompletedPartEtag[];
+export interface BranchSnapshotResponse {
+    branch_id: string;
+    head_snapshot_id: string | null;
+    branch_sequence: number;
+    state_update_b64: string;
+    active_locks: ActiveNodeLockDto[];
 }
 
 export interface CompletedPartEtag {
@@ -233,6 +333,15 @@ export interface InviteMemberRequest {
     can_approve_release: boolean;
 }
 
+export interface IssueWsTicketRequest {
+    branch_id: string;
+}
+
+export interface IssueWsTicketResponse {
+    ticket: string;
+    expires_in_seconds: number;
+}
+
 export interface LoginRequest {
     email: string;
     password: string;
@@ -299,6 +408,46 @@ export interface OrganizationDto {
     created_at: string;
 }
 
+export interface PasswordResetCompleteRequest {
+    /**
+     * The single-use token from reset request
+     */
+    token: string;
+    /**
+     * New plaintext password (min 8 chars, complexity enforced)
+     */
+    new_password: string;
+}
+
+export interface PasswordResetCompleteResponse {
+    success: boolean;
+}
+
+export interface PasswordResetRequest {
+    email: string;
+}
+
+export interface PasswordResetResponse {
+    /**
+     * Always returns success to prevent email enumeration
+     */
+    message: string;
+}
+
+export interface PasswordResetTokenValidatedResponse {
+    /**
+     * Valid until the token TTL expires
+     */
+    valid_for_seconds: number;
+}
+
+export interface PasswordResetVerifyRequest {
+    /**
+     * The single-use token returned by the reset request endpoint
+     */
+    token: string;
+}
+
 export interface PreFlightAuditReport {
     byte_length: number;
     triangle_count: number;
@@ -338,6 +487,14 @@ export interface ProcessingJobDto {
 export interface RefreshTokenResponse {
     access_token: string;
     expires_in_seconds: number;
+}
+
+export interface RegisterRequest {
+    display_name: string;
+    email: string;
+    password: string;
+    org_name: string;
+    enable_mfa: boolean;
 }
 
 export interface ReleaseApprovalDto {
@@ -383,6 +540,37 @@ export interface SceneDto {
     created_at: string;
 }
 
+export interface SessionDto {
+    session_id: string;
+    user_id: string;
+    org_id: string;
+    org_role: OrgRole;
+    issued_at: string;
+    expires_at: string;
+    mfa_verified: boolean;
+}
+
+export interface SessionListResponse {
+    sessions: SessionDto[];
+    count: number;
+}
+
+export interface SessionRevokeRequest {
+    /**
+     * SHA-256 hex hash of the refresh token to revoke (or "all" to revoke all).
+     */
+    token_hash: string;
+}
+
+export interface SessionRevokeResponse {
+    revoked: boolean;
+    message: string;
+}
+
+export interface SetActiveAssetVersionRequest {
+    asset_version_id: string;
+}
+
 export interface SpatialAnnotationDto {
     id: string;
     branch_id: string;
@@ -407,6 +595,19 @@ export interface TechnicalBudgetSpec {
     max_vram_mb: number;
     max_draw_calls: number;
     max_texture_res: number;
+}
+
+export interface UpdateAnnotationRequest {
+    title: string | null;
+    body: string | null;
+    severity: AnnotationSeverity | null;
+    status: AnnotationStatus | null;
+}
+
+export interface UpdateSceneRequest {
+    name: string | null;
+    description: string | null;
+    budget: TechnicalBudgetSpec | null;
 }
 
 export interface UpdateWorkspaceRoleRequest {
@@ -484,7 +685,7 @@ export type ProcessingStatus = "PENDING" | "PROCESSING" | "COMPLETED" | "FAILED"
 
 export type ReviewStatus = "WIP" | "QA_GATE" | "CLIENT_REVIEW" | "APPROVED" | "REJECTED";
 
-export type UploadStatus = "INITIATED" | "UPLOADING" | "COMPLETED" | "EXPIRED" | "ABORTED" | "FAILED";
+export type UploadStatus = "INITIATED" | "UPLOADING" | "COMPLETING" | "COMPLETED" | "EXPIRED" | "ABORTED" | "FAILED";
 
 export type UserStatus = "ACTIVE" | "SUSPENDED" | "DEACTIVATED";
 

@@ -3,6 +3,15 @@ import type { MeshEditOp, PrimitiveSpec } from "./yjsSceneBinding";
 /** Cosine of 42° matching `crates/wasm-mesh-kernel/src/mesh.rs`. */
 export const AUTO_SMOOTH_COS = 0.7431448;
 
+/**
+ * Tolerance for selecting the dominant box-projection axis in UV output.
+ * Rust and JS trig/normal math can differ by a few ULPs on symmetric faces
+ * (e.g. a torus face with |nx| == |nz|); treating near-equal dominant axes as
+ * ties with a fixed priority (Y, then X, then Z) keeps UV projection identical
+ * across engines. Mirrors `UV_AXIS_EPS` in `crates/wasm-mesh-kernel/src/mesh.rs`.
+ */
+const UV_AXIS_EPS = 1e-9;
+
 /** Shared safety bounds matching `crates/wasm-mesh-kernel/src/mesh.rs`. */
 export const MAX_SEGMENTS = 256;
 export const MAX_OPS = 64;
@@ -1688,6 +1697,7 @@ export class EditableMeshTs {
       const ax = Math.abs(fnx);
       const ay = Math.abs(fny);
       const az = Math.abs(fnz);
+      const maxAxis = Math.max(ax, ay, az);
       const baseVert = cornerIdx;
 
       for (let ci = 0; ci < face.length; ci += 1) {
@@ -1736,10 +1746,10 @@ export class EditableMeshTs {
         normals[p3 + 2] = nz;
 
         const uv2 = cornerIdx * 2;
-        if (ay >= ax && ay >= az) {
+        if (ay >= maxAxis - UV_AXIS_EPS) {
           uvs[uv2] = p[0];
           uvs[uv2 + 1] = p[2];
-        } else if (ax >= ay && ax >= az) {
+        } else if (ax >= maxAxis - UV_AXIS_EPS) {
           uvs[uv2] = p[2];
           uvs[uv2 + 1] = p[1];
         } else {

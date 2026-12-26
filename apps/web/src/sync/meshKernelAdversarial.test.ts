@@ -14,6 +14,7 @@ import type { MeshEditOp, PrimitiveSpec } from "./yjsSceneBinding";
 import {
   initSync,
   evaluate_mesh_ops_wasm,
+  evaluate_mesh_ops_wasm_packed,
 } from "../wasm/mesh-kernel/wasm_mesh_kernel";
 
 // ---------------------------------------------------------------------------
@@ -1279,18 +1280,66 @@ const wasmKernelCurrent = (() => {
       rawBevel.edge_count === tsBevel.edgeCount &&
       rawBevel.face_count === tsBevel.faceCount &&
       rawBevel.triangle_count === tsBevel.triangleCount;
-    return cornerTouchOk && bevelOk;
+
+    // Rebuilt Wave-3/5 defaults: sphere 32x24, torus 20x48.
+    const rawDefaultSphere = callWasm({ type: "sphere", params: {} }, []);
+    const rawDefaultTorus = callWasm({ type: "torus", params: {} }, []);
+    const defaultsOk =
+      rawDefaultSphere.vertex_count === 1 + 23 * 32 + 1 &&
+      rawDefaultSphere.face_count === 32 * 24 &&
+      rawDefaultTorus.vertex_count === 20 * 48 &&
+      rawDefaultTorus.face_count === 20 * 48;
+
+    // Valence>3 fan fix: bevel all valence-8 pole edges on an 8x6 sphere.
+    const poleSphere: PrimitiveSpec = {
+      type: "sphere",
+      params: { widthSegments: 8, heightSegments: 6 },
+    };
+    const poleEdgeIds = EditableMeshTs.fromPrimitive(poleSphere)
+      .extractEdges()
+      .map((edge, i) => ({ edge, i }))
+      .filter(({ edge }) => edge[0] === 0 || edge[1] === 0)
+      .map(({ i }) => i);
+    const poleOps: MeshEditOp[] = [
+      { op: "bevel_edges", edge_ids: poleEdgeIds, offset: 0.12 },
+    ];
+    const tsPole = evaluateEditableMesh(poleSphere, poleOps);
+    const rawPole = callWasm(poleSphere, poleOps);
+    const poleOk =
+      rawPole.vertex_count === tsPole.vertexCount &&
+      rawPole.edge_count === tsPole.edgeCount &&
+      rawPole.face_count === tsPole.faceCount &&
+      rawPole.triangle_count === tsPole.triangleCount;
+
+    // Packed TMEB entrypoint present and emitting the right magic/version.
+    const packed = evaluate_mesh_ops_wasm_packed(
+      JSON.stringify(box2),
+      JSON.stringify(bevelOps)
+    );
+    const packedOk =
+      packed instanceof Uint8Array &&
+      packed.byteLength >= 24 &&
+      packed[0] === 0x54 &&
+      packed[1] === 0x4d &&
+      packed[2] === 0x45 &&
+      packed[3] === 0x42;
+
+    return cornerTouchOk && bevelOk && defaultsOk && poleOk && packedOk;
   } catch {
     return false;
   }
 })();
 
-const wasmIt = wasmReady ? it : it.skip;
+const wasmIt = it;
 
 describe("bundled WASM initSync differential parity", () => {
   wasmIt("loads the bundled wasm kernel in Node", () => {
     expect(wasmLoadError).toBeNull();
     expect(wasmReady).toBe(true);
+    expect(
+      wasmKernelCurrent,
+      "bundled WASM must include rebuilt corner-touch extrude + valence>3 bevel behavior"
+    ).toBe(true);
   });
 
   wasmIt("matches explicit-param adversarial chains against bundled WASM", () => {
@@ -1377,19 +1426,16 @@ describe("bundled WASM initSync differential parity", () => {
         evaluateEditableMesh(c.primitive, c.ops),
         callWasm(c.primitive, c.ops),
         c.label,
-        wasmKernelCurrent
+        true
       );
     }
   });
 
   wasmIt("matches newer corner-touch/bevel chains once bundled WASM is rebuilt", () => {
-    if (!wasmKernelCurrent) {
-      // Bundled .wasm predates the wave-3/5/9 kernel rebuild (corner-touch
-      // extrude walls and valence>3 bevel fan lattice); the supported explicit
-      // chain differential above still runs against it, while TS/Rust golden
-      // invariants cover the newer topology.
-      return;
-    }
+    expect(
+      wasmKernelCurrent,
+      "bundled WASM must include Wave-3/5/9 corner-touch + bevel fan fixes"
+    ).toBe(true);
     const checkerOps: MeshEditOp[] = [
       { op: "extrude_faces", face_ids: [0, 2, 5, 7, 8, 10, 13, 15], distance: 0.5 },
     ];

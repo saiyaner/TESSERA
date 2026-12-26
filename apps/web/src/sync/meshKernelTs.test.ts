@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -27,6 +28,7 @@ import type { MeshWorkerRequest, MeshWorkerResponse } from "./wasmMeshWorker";
 import {
   initSync,
   evaluate_mesh_ops_wasm,
+  evaluate_mesh_ops_wasm_packed,
 } from "../wasm/mesh-kernel/wasm_mesh_kernel";
 import type {
   MeshEditOp,
@@ -146,6 +148,14 @@ function allEdgeIds(spec: PrimitiveSpec): number[] {
   return EditableMeshTs.fromPrimitive(spec)
     .extractEdges()
     .map((_, i) => i);
+}
+
+function poleEdgeIds(spec: PrimitiveSpec): number[] {
+  return EditableMeshTs.fromPrimitive(spec)
+    .extractEdges()
+    .map((edge, i) => ({ edge, i }))
+    .filter(({ edge }) => edge[0] === 0 || edge[1] === 0)
+    .map(({ i }) => i);
 }
 
 function meshToBuffers(mesh: EditableMeshTs): EvaluatedMeshData {
@@ -659,9 +669,18 @@ function expectParity(
 const wasmDefaultsCurrent = (() => {
   if (!wasmReady) return false;
   try {
-    const raw = callWasm({ type: "sphere", params: {} }, []);
-    const ts = evaluateEditableMesh({ type: "sphere", params: {} }, []);
-    return raw.vertex_count === ts.vertexCount && raw.face_count === ts.faceCount;
+    // Wave-3/Wave-5 rebuilt defaults: sphere 32x24, torus 20x48, cylinder 32.
+    const sphere = callWasm({ type: "sphere", params: {} }, []);
+    const torus = callWasm({ type: "torus", params: {} }, []);
+    const cylinder = callWasm({ type: "cylinder", params: {} }, []);
+    return (
+      sphere.vertex_count === 1 + 23 * 32 + 1 &&
+      sphere.face_count === 32 * 24 &&
+      torus.vertex_count === 20 * 48 &&
+      torus.face_count === 20 * 48 &&
+      cylinder.vertex_count === 32 * 2 &&
+      cylinder.face_count === 32 + 2
+    );
   } catch {
     return false;
   }
@@ -691,21 +710,67 @@ function isManifoldData(data: EvaluatedMeshData): boolean {
 const wasmBevelFixed = (() => {
   if (!wasmReady) return false;
   try {
-    const raw = callWasm(BOX2, [
-      { op: "bevel_edges", edge_ids: [0], offset: 0.12 },
-    ]);
-    return isManifoldData(rawToData(raw));
+    // Wave-3/5 valence>3 fan fix: bevel all pole edges (valence 8) of an 8x6 sphere.
+    const sphere: PrimitiveSpec = {
+      type: "sphere",
+      params: { widthSegments: 8, heightSegments: 6 },
+    };
+    const ops: MeshEditOp[] = [
+      { op: "bevel_edges", edge_ids: poleEdgeIds(sphere), offset: 0.12 },
+    ];
+    const ts = evaluateEditableMesh(sphere, ops);
+    const raw = rawToData(callWasm(sphere, ops));
+    return (
+      raw.vertexCount === ts.vertexCount &&
+      raw.edgeCount === ts.edgeCount &&
+      raw.faceCount === ts.faceCount &&
+      raw.triangleCount === ts.triangleCount &&
+      isManifoldData(raw)
+    );
   } catch {
     return false;
   }
 })();
 
-const wasmIt = wasmReady ? it : it.skip;
+const wasmIt = it;
 
 describe("WASM-vs-TS differential parity (Node initSync)", () => {
   wasmIt("loads the bundled wasm kernel in Node", () => {
     expect(wasmLoadError).toBeNull();
     expect(wasmReady).toBe(true);
+    expect(
+      wasmDefaultsCurrent,
+      "bundled WASM must expose rebuilt default segments (32x24 sphere / 20x48 torus / 32 radial cylinder)"
+    ).toBe(true);
+    expect(
+      wasmBevelFixed,
+      "bundled WASM must include Wave-3/5 valence>3 bevel fan fix"
+    ).toBe(true);
+    expect(
+      typeof evaluate_mesh_ops_wasm_packed,
+      "bundled WASM must expose evaluate_mesh_ops_wasm_packed (TMEB)"
+    ).toBe("function");
+  });
+
+  wasmIt("bundled mesh-kernel wasm matches infra/wasm-checksums.sha256", () => {
+    const wasmPath = fileURLToPath(
+      new URL("../wasm/mesh-kernel/wasm_mesh_kernel_bg.wasm", import.meta.url)
+    );
+    const actual = createHash("sha256").update(readFileSync(wasmPath)).digest("hex");
+    const manifest = readFileSync(
+      fileURLToPath(new URL("../../../../infra/wasm-checksums.sha256", import.meta.url)),
+      "utf8"
+    );
+    const entry = manifest
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .find((line) =>
+        line.endsWith("apps/web/src/wasm/mesh-kernel/wasm_mesh_kernel_bg.wasm")
+      );
+    expect(entry, "mesh-kernel entry in infra/wasm-checksums.sha256").toBeDefined();
+    const expected = /^([0-9a-f]{64})\s/.exec(entry ?? "")?.[1];
+    expect(expected, "valid sha256 entry for bundled mesh-kernel wasm").toBeDefined();
+    expect(actual, "bundled mesh-kernel wasm checksum freshness").toBe(expected);
   });
 
   wasmIt("matches box/sphere/torus + extrude/inset/subdivide buffers", () => {
@@ -738,13 +803,11 @@ describe("WASM-vs-TS differential parity (Node initSync)", () => {
       { type: "plane", params: { width: 2, height: 2, widthSegments: 2, heightSegments: 2 } },
       { type: "capsule", params: { radius: 0.35, length: 0.8, capSegments: 4, radialSegments: 8 } },
     ];
-    // Older checked-in .wasm builds used f32 intermediates, which can flip
-    // planar UV projection ties on symmetric faces; once rebuilt from the
-    // f64 Rust kernel (wasmDefaultsCurrent) UVs are compared too.
+    // Rebuilt f64 Rust kernel: all buffers including UVs must match TS.
     for (const primitive of explicitPrimitives) {
       const ts = evaluateEditableMesh(primitive, []);
       const raw = callWasm(primitive, []);
-      expectParity(ts, raw, `${primitive.type} explicit`, wasmDefaultsCurrent);
+      expectParity(ts, raw, `${primitive.type} explicit`, true);
     }
 
     const opCases: Array<{ label: string; primitive: PrimitiveSpec; ops: MeshEditOp[] }> = [
@@ -785,7 +848,7 @@ describe("WASM-vs-TS differential parity (Node initSync)", () => {
         evaluateEditableMesh(c.primitive, c.ops),
         callWasm(c.primitive, c.ops),
         c.label,
-        wasmDefaultsCurrent
+        true
       );
     }
 
@@ -809,12 +872,19 @@ describe("WASM-vs-TS differential parity (Node initSync)", () => {
   });
 
   wasmIt("matches default primitive segments when wasm is rebuilt", () => {
-    if (!wasmDefaultsCurrent) {
-      // Bundled .wasm predates the default-segment update; explicit-param
-      // parity above still runs against it.
-      return;
-    }
-    for (const type of ["box", "sphere", "torus"] as PrimitiveType[]) {
+    expect(
+      wasmDefaultsCurrent,
+      "bundled WASM must expose rebuilt default segments (32x24 sphere / 20x48 torus)"
+    ).toBe(true);
+    for (const type of [
+      "box",
+      "sphere",
+      "torus",
+      "cylinder",
+      "cone",
+      "plane",
+      "capsule",
+    ] as PrimitiveType[]) {
       const primitive: PrimitiveSpec = { type, params: {} };
       expectParity(
         evaluateEditableMesh(primitive, []),
@@ -829,11 +899,10 @@ describe("WASM-vs-TS differential parity (Node initSync)", () => {
   });
 
   wasmIt("matches bevel_edges / bevel->subdivide when wasm has fan fix", () => {
-    if (!wasmBevelFixed) {
-      // Bundled .wasm predates wasm-pack rebuild for the valence>3 cyclic
-      // corner fan; TS manifold invariants are asserted above.
-      return;
-    }
+    expect(
+      wasmBevelFixed,
+      "bundled WASM must include Wave-3/5 valence>3 bevel fan fix"
+    ).toBe(true);
     const smallSphere: PrimitiveSpec = {
       type: "sphere",
       params: { widthSegments: 12, heightSegments: 8 },
@@ -875,7 +944,97 @@ describe("WASM-vs-TS differential parity (Node initSync)", () => {
       const ts = evaluateEditableMesh(c.spec, c.ops);
       assertManifold(ts, `TS ${c.label}`);
       const raw = callWasm(c.spec, c.ops);
-      expectParity(ts, raw, c.label, wasmDefaultsCurrent);
+      expectParity(ts, raw, c.label, true);
+    }
+
+    // Valence-8 pole fan bevel (sphere 8x6) must be watertight in both engines.
+    const poleSphere: PrimitiveSpec = {
+      type: "sphere",
+      params: { widthSegments: 8, heightSegments: 6 },
+    };
+    const poleOps: MeshEditOp[] = [
+      { op: "bevel_edges", edge_ids: poleEdgeIds(poleSphere), offset: 0.12 },
+    ];
+    const poleTs = evaluateEditableMesh(poleSphere, poleOps);
+    assertManifold(poleTs, "TS valence>3 pole bevel");
+    expectParity(poleTs, callWasm(poleSphere, poleOps), "valence>3 pole bevel", true);
+  });
+
+  wasmIt("matches packed TMEB buffers on defaults, valence>3 bevel, and UV tie-break chain", () => {
+    expect(typeof evaluate_mesh_ops_wasm_packed).toBe("function");
+    const poleSphere: PrimitiveSpec = {
+      type: "sphere",
+      params: { widthSegments: 8, heightSegments: 6 },
+    };
+    // Regression chain that previously flipped a symmetric torus face's UV
+    // projection axis between JS trig and Rust WASM trig.
+    const tieTorus: PrimitiveSpec = {
+      type: "torus",
+      params: {
+        radius: 0.6488776521058753,
+        tube: 0.12369169379584491,
+        radialSegments: 8,
+        tubularSegments: 12,
+      },
+    };
+    const tieOps: MeshEditOp[] = [
+      { op: "extrude_faces", face_ids: [40], distance: 0.5336480502039194 },
+      {
+        op: "move_vertices",
+        vertex_ids: [37, 52],
+        delta: [0.2836239088326693, -0.19988834373652936, 0.20238273032009602],
+      },
+      { op: "extrude_faces", face_ids: [16], distance: -0.29020784199237826 },
+    ];
+    const cases: Array<{ label: string; primitive: PrimitiveSpec; ops: MeshEditOp[] }> = [
+      { label: "packed default sphere", primitive: { type: "sphere", params: {} }, ops: [] },
+      { label: "packed default torus", primitive: { type: "torus", params: {} }, ops: [] },
+      {
+        label: "packed sphere8x6 valence>3 pole bevel",
+        primitive: poleSphere,
+        ops: [{ op: "bevel_edges", edge_ids: poleEdgeIds(poleSphere), offset: 0.12 }],
+      },
+      { label: "packed torus UV tie-break chain", primitive: tieTorus, ops: tieOps },
+    ];
+    for (const c of cases) {
+      const ts = evaluateEditableMesh(c.primitive, c.ops);
+      const raw = callWasm(c.primitive, c.ops);
+      expectParity(ts, raw, c.label, true);
+      const packed = evaluate_mesh_ops_wasm_packed(
+        JSON.stringify(c.primitive),
+        JSON.stringify(c.ops)
+      );
+      expect(packed, `${c.label}: Uint8Array`).toBeInstanceOf(Uint8Array);
+      expect(Array.from(packed.subarray(0, 4)), `${c.label}: TMEB magic`).toEqual([
+        0x54, 0x4d, 0x45, 0x42,
+      ]);
+      const decoded = decodePackedMeshBuffers(packed);
+      const unpacked = rawToData(raw);
+      expect(decoded.vertexCount, `${c.label}: TMEB vertexCount`).toBe(unpacked.vertexCount);
+      expect(decoded.edgeCount, `${c.label}: TMEB edgeCount`).toBe(unpacked.edgeCount);
+      expect(decoded.faceCount, `${c.label}: TMEB faceCount`).toBe(unpacked.faceCount);
+      expect(decoded.triangleCount, `${c.label}: TMEB triangleCount`).toBe(
+        unpacked.triangleCount
+      );
+      const exactKeys = [
+        "positions",
+        "normals",
+        "uvs",
+        "indices",
+        "triFaceIds",
+        "controlVertices",
+        "edgeSegments",
+        "edgeVertexPairs",
+        "faceCenters",
+        "faceNormals",
+        "faceVertOffsets",
+        "faceVertIndices",
+      ] as const;
+      for (const key of exactKeys) {
+        expect(Array.from(decoded[key]), `${c.label}: TMEB ${key} == JSON wasm`).toEqual(
+          Array.from(unpacked[key])
+        );
+      }
     }
   });
 });
